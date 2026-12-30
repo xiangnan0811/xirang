@@ -222,6 +222,20 @@ describe("backup asset processing API", () => {
     }]);
   });
 
+  it("sends a scan handle only when continuing it and rejects a malformed one", async () => {
+    const requester = vi.fn(async (_path: string, _options: { body?: unknown }) => queuedProduct());
+    const api = createBackupAssetProcessingApi(requester);
+    await api.createPreview("token", ref, "thumbnail", undefined, undefined, jobId);
+    await api.createPreview("token", ref, "thumbnail");
+
+    expect(requester.mock.calls.map((call) => call[1].body)).toEqual([
+      { schema_version: 1, representation: "thumbnail", scan_interest_id: jobId },
+      { schema_version: 1, representation: "thumbnail" },
+    ]);
+    await expect(api.createPreview("token", ref, "thumbnail", undefined, undefined, "../x")).rejects.toThrow();
+    expect(requester).toHaveBeenCalledTimes(2);
+  });
+
   it("uses exact scoped routes and returns the mapped job handle", async () => {
     const calls: Array<{ path: string; options: unknown }> = [];
     const requester = vi.fn(async (path: string, options: unknown) => {

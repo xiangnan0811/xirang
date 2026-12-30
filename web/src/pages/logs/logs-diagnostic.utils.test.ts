@@ -94,6 +94,13 @@ function fact(key: string, value: string) {
 describe("logs diagnostic report", () => {
   afterEach(() => setLanguage("zh"));
 
+  it.each(["zh", "en"] as const)("directs an unconfirmed write to recovery point review in %s", async (language) => {
+    await setLanguage(language);
+    const text = build([run({ diagnostic: { stage: "verification", reason: "publication_unconfirmed" } })]);
+    expect(text).toContain(language === "zh" ? "请先核对本次运行的恢复点状态" : "Check this run’s recovery point");
+    expect(text).not.toContain(i18n.t("logs.diagnostic.outcome.transfer_failed.next"));
+  });
+
   it("reports a missing duration as not recorded and keeps a finished 0 ms run", () => {
     const text = build([run({ id: 78, durationMs: undefined }), run({ id: 77, durationMs: 0 })]);
     expect(runBlock(text, 78)).toContain(fact("duration", i18n.t("logs.diagnostic.notRecorded")));

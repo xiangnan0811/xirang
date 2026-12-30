@@ -26,6 +26,7 @@ type providerRunResult struct {
 	// ExecutorNotInvoked is authoritative only for exits before the selected
 	// executor's Run/RunWithPublication method is called.
 	ExecutorNotInvoked bool
+	PreparationFailed  bool
 	SuppressRetry      bool
 	Managed            bool
 	WarningCode        backupasset.PublicationFailureCode
@@ -158,11 +159,7 @@ func (m *Manager) executeProviderWithCapture(
 		}
 		if abandonErr := session.Abandon(backupasset.ErrPublicationSessionAbandoned); abandonErr != nil {
 			providerResult.WarningCode = backupasset.FailurePublicationSessionAbandoned
-			if providerResult.Err == nil {
-				providerResult.Err = abandonErr
-			} else {
-				providerResult.Err = errors.Join(providerResult.Err, abandonErr)
-			}
+			providerResult.Err = &publicationOutcomeError{"恢复点发布会话收尾失败", errors.Join(providerResult.Err, abandonErr)}
 		}
 	}()
 
@@ -270,7 +267,11 @@ func (m *Manager) executeProviderWithCapture(
 		if err := m.validateReservedRuntimeOperand(commandCtx, input.ManagedRoot, "备份目标路径"); err != nil {
 			return rejectPrecondition(providerRunResult{ExitCode: -1, Err: err, Managed: true})
 		}
-		if !composed {
+		if composed {
+			if err := provider.CheckComposedPublicationRoot(commandCtx, input.ManagedRoot, rsyncAttempt); err != nil {
+				return rejectPrecondition(providerRunResult{ExitCode: -1, Err: err, Managed: true, PreparationFailed: true})
+			}
+		} else {
 			if recorder, ok := session.(interface {
 				RecordRsyncNamespace(context.Context, backupsource.NamespaceEvidence) error
 			}); ok {
@@ -359,7 +360,10 @@ func rejectPublicationPrecondition(ctx context.Context, session publication.Exec
 		ctx = context.Background()
 	}
 	if err := session.Reject(ctx, backupasset.FailurePublicationPreconditionMissing); err != nil {
-		if result.Err == nil {
+		if result.PreparationFailed {
+			result.SuppressRetry = true
+			result.Err = &publicationOutcomeError{result.Err.Error() + "，拒绝发布未确认", errors.Join(result.Err, err)}
+		} else if result.Err == nil {
 			result.Err = err
 		} else {
 			result.Err = errors.Join(result.Err, err)
@@ -376,55 +380,86 @@ func (m *Manager) finishPublicationExecutionState(ctx context.Context, session p
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	managed := true
-	if attempt := session.Attempt(); attempt != nil && attempt.Provider == backupasset.ProviderRclone &&
+	attempt := session.Attempt()
+	if attempt != nil && attempt.Provider == backupasset.ProviderRclone &&
 		(runErr != nil || result.Completion != backupasset.CompletionKnownExitZero || result.ExitCode != 0 || result.ProviderCommit == nil || result.EvidenceCode != "") {
 		return finishRclonePublicationFailure(ctx, session, result, runErr)
 	}
-	switch result.Completion {
-	case backupasset.CompletionKnownExitZero:
-		if result.ExitCode != 0 {
-			return rejectPublicationPrecondition(ctx, session, providerRunResult{ExitCode: result.ExitCode, Err: fmt.Errorf("%w: known exit-zero result has nonzero exit", backupasset.ErrInvalidState), Managed: managed})
-		}
-		if runErr != nil {
-			return rejectPublicationPrecondition(ctx, session, providerRunResult{ExitCode: result.ExitCode, Err: runErr, Managed: managed})
-		}
-		if result.ProviderCommit != nil && result.EvidenceCode == "" {
-			if err := recordPublicationCommit(ctx, session, *result.ProviderCommit); err != nil {
-				return publicationFinalization{result: providerRunResult{ExitCode: 0, Managed: managed, WarningCode: backupasset.FailurePublicationSessionAbandoned}}
-			}
-			return publicationFinalization{result: providerRunResult{ExitCode: 0, Managed: managed}, finalized: true}
-		}
-		if result.ProviderCommit != nil || result.EvidenceCode == "" {
-			return rejectPublicationPrecondition(ctx, session, providerRunResult{ExitCode: 0, Err: fmt.Errorf("%w: inconsistent known exit-zero evidence", backupasset.ErrInvalidState), Managed: managed})
-		}
-		if err := session.Defer(ctx, publication.Deferral{Completion: backupasset.CompletionKnownExitZero, Code: result.EvidenceCode}); err != nil {
-			return publicationFinalization{result: providerRunResult{ExitCode: 0, Err: err, Managed: managed, WarningCode: backupasset.FailurePublicationSessionAbandoned}}
-		}
-		return publicationFinalization{result: providerRunResult{ExitCode: 0, Managed: managed, WarningCode: result.EvidenceCode}, finalized: true}
-	case backupasset.CompletionKnownNonzero:
-		if result.ExitCode <= 0 || runErr == nil {
-			return rejectPublicationPrecondition(ctx, session, providerRunResult{ExitCode: result.ExitCode, Err: fmt.Errorf("%w: inconsistent known nonzero evidence", backupasset.ErrInvalidState), Managed: managed})
-		}
-		if err := session.Fail(ctx, backupasset.FailureProviderNonzeroExit); err != nil {
-			return publicationFinalization{result: providerRunResult{ExitCode: result.ExitCode, Err: errors.Join(runErr, err), Managed: managed}}
-		}
-		return publicationFinalization{result: providerRunResult{ExitCode: result.ExitCode, Err: runErr, Managed: managed}, finalized: true}
-	case backupasset.CompletionOutcomeUnknown:
-		if result.ExitCode != provider.UnknownProviderExitCode {
-			return rejectPublicationPrecondition(ctx, session, providerRunResult{ExitCode: result.ExitCode, Err: fmt.Errorf("%w: inconsistent unknown-outcome evidence", backupasset.ErrInvalidState), Managed: managed, SuppressRetry: true})
-		}
-		code := publicationUnknownOutcomeCode(runErr)
-		if err := session.Defer(ctx, publication.Deferral{Completion: backupasset.CompletionOutcomeUnknown, Code: code}); err != nil {
-			return publicationFinalization{result: providerRunResult{ExitCode: result.ExitCode, Err: err, Managed: managed, SuppressRetry: true, WarningCode: backupasset.FailurePublicationSessionAbandoned}}
-		}
-		if runErr == nil {
-			runErr = fmt.Errorf("provider command outcome is unknown")
-		}
-		return publicationFinalization{result: providerRunResult{ExitCode: result.ExitCode, Err: runErr, Managed: managed, SuppressRetry: true, WarningCode: code}, finalized: true}
-	default:
-		return rejectPublicationPrecondition(ctx, session, providerRunResult{ExitCode: result.ExitCode, Err: fmt.Errorf("%w: invalid evidence completion", backupasset.ErrInvalidState), Managed: managed})
+	if result.PreparationFailed(runErr) {
+		base := providerResultFromExecutor(result.ExitCode, runErr)
+		base.Managed, base.PreparationFailed = true, true
+		return rejectPublicationPrecondition(ctx, session, base)
 	}
+	base := providerRunResult{ExitCode: result.ExitCode, Managed: true}
+	if result.Completion == backupasset.CompletionKnownExitZero && result.ExitCode == 0 {
+		if runErr == nil && result.ProviderCommit != nil && result.EvidenceCode == "" {
+			if err := recordPublicationCommit(ctx, session, *result.ProviderCommit); err != nil {
+				if attempt != nil && attempt.Provider == backupasset.ProviderRsync {
+					return unconfirmedRsyncCommit(base, err)
+				}
+				base.WarningCode = backupasset.FailurePublicationSessionAbandoned
+				return publicationFinalization{result: base}
+			}
+			return publicationFinalization{result: base, finalized: true}
+		}
+		if runErr == nil && result.ProviderCommit == nil && attempt != nil && attempt.Provider == backupasset.ProviderRestic &&
+			backupasset.ValidatePublicationDeferral(result.Completion, result.EvidenceCode) == nil {
+			if err := session.Defer(ctx, publication.Deferral{Completion: result.Completion, Code: result.EvidenceCode}); err != nil {
+				base.Err = err
+				base.WarningCode = backupasset.FailurePublicationSessionAbandoned
+				base.SuppressRetry = true
+				return publicationFinalization{result: base}
+			}
+			base.WarningCode = result.EvidenceCode
+			return publicationFinalization{result: base, finalized: true}
+		}
+		// A successful copy can still fail after rename. Leave its original
+		// lease for reconciliation without inventing a transfer failure.
+		if runErr != nil && attempt != nil && attempt.Provider == backupasset.ProviderRsync && result.ProviderCommit == nil &&
+			(result.EvidenceCode == "" || result.EvidenceCode == backupasset.FailureManifestUnavailable) {
+			return unconfirmedRsyncCommit(base, runErr)
+		}
+	}
+	if result.Completion == backupasset.CompletionKnownNonzero && result.ExitCode > 0 && runErr != nil && result.ProviderCommit == nil &&
+		(result.EvidenceCode == "" || result.EvidenceCode == backupasset.FailureProviderNonzeroExit) {
+		base.Err = runErr
+		if err := session.Fail(ctx, backupasset.FailureProviderNonzeroExit); err != nil {
+			base.Err = errors.Join(runErr, err)
+			return publicationFinalization{result: base}
+		}
+		return publicationFinalization{result: base, finalized: true}
+	}
+
+	// Missing and contradictory evidence cannot prove the writer did not run.
+	if result.Completion != backupasset.CompletionOutcomeUnknown || result.ExitCode != provider.UnknownProviderExitCode ||
+		result.ProviderCommit != nil || result.EvidenceCode != "" {
+		runErr = errors.Join(backupasset.ErrInvalidState, runErr)
+	}
+	base.ExitCode = provider.UnknownProviderExitCode
+	base.SuppressRetry = true
+	base.WarningCode = publicationUnknownOutcomeCode(runErr)
+	deferErr := session.Defer(ctx, publication.Deferral{Completion: backupasset.CompletionOutcomeUnknown, Code: base.WarningCode})
+	if deferErr != nil {
+		base.WarningCode = backupasset.FailurePublicationSessionAbandoned
+	}
+	base.Err = &publicationOutcomeError{"恢复点写入结果未确认，已停止自动重试", errors.Join(runErr, deferErr)}
+	return publicationFinalization{result: base, finalized: deferErr == nil}
+}
+
+// Keep the diagnostic safe even when a provider and cleanup both return errors.
+type publicationOutcomeError struct {
+	message string
+	cause   error
+}
+
+func (e *publicationOutcomeError) Error() string { return e.message }
+func (e *publicationOutcomeError) Unwrap() error { return e.cause }
+
+func unconfirmedRsyncCommit(base providerRunResult, cause error) publicationFinalization {
+	base.Err = &publicationOutcomeError{"Rsync 传输已结束，恢复点提交未确认", cause}
+	base.WarningCode = backupasset.FailurePublicationSessionAbandoned
+	base.SuppressRetry = true
+	return publicationFinalization{result: base}
 }
 
 func finishRclonePublicationFailure(ctx context.Context, session publication.Execution, result executor.PublicationExecutionResult, runErr error) publicationFinalization {

@@ -168,20 +168,24 @@ func (service *PublicationService) PublishImportedRsyncBaseline(ctx context.Cont
 	}
 	result, runErr := strategy.Execute(commandCtx, prepared, provider.PublicationProgress{})
 	transferObserved = true
+	// Execute may have renamed the tree even when it could not return a
+	// commit. Only an unambiguous process failure can terminalize the point.
+	copied := result.Completion == backupasset.CompletionKnownExitZero && result.ExitCode == 0
+	nonzero := result.Completion == backupasset.CompletionKnownNonzero && result.ExitCode > 0 && result.ProviderCommit == nil &&
+		(result.EvidenceCode == "" || result.EvidenceCode == backupasset.FailureProviderNonzeroExit)
+	if !copied && !nonzero {
+		result = provider.ProviderExecutionResult{ExitCode: provider.UnknownProviderExitCode, Completion: backupasset.CompletionOutcomeUnknown}
+	}
 	if err := service.recordImportedRsyncBaselineTaskRun(context.Background(), run.Task.ID, run.TaskRunID, result, runErr); err != nil {
-		_ = session.Abandon(backupasset.ErrPublicationSessionAbandoned)
 		return publication.Outcome{}, err
 	}
-	if runErr != nil || result.Completion != backupasset.CompletionKnownExitZero || result.ExitCode != 0 || result.EvidenceCode != "" || result.ProviderCommit == nil {
-		switch result.Completion {
-		case backupasset.CompletionKnownNonzero:
-			_ = session.Fail(ctx, backupasset.FailureProviderNonzeroExit)
-		case backupasset.CompletionOutcomeUnknown:
-			_ = session.Defer(ctx, publication.Deferral{Completion: backupasset.CompletionOutcomeUnknown, Code: backupasset.FailureProviderOutcomeUnknown})
-		default:
-			_ = session.Reject(ctx, backupasset.FailurePublicationPreconditionMissing)
+	if !copied || runErr != nil || result.EvidenceCode != "" || result.ProviderCommit == nil {
+		switch {
+		case nonzero:
+			resolved = session.Fail(ctx, backupasset.FailureProviderNonzeroExit) == nil
+		case !copied:
+			resolved = session.Defer(ctx, publication.Deferral{Completion: backupasset.CompletionOutcomeUnknown, Code: backupasset.FailureProviderOutcomeUnknown}) == nil
 		}
-		resolved = true
 		return publication.Outcome{}, fmt.Errorf("%w: imported Rsync baseline provider completion is not proven", backupasset.ErrConflict)
 	}
 	commit, err := strategy.RecordCommit(commandCtx, prepared, result)
@@ -252,7 +256,7 @@ func (service *PublicationService) recordImportedRsyncBaselineTaskRun(ctx contex
 }
 
 func importedRsyncBaselineTaskRunOutcome(result provider.ProviderExecutionResult, runErr error) (string, string) {
-	if runErr == nil && result.Completion == backupasset.CompletionKnownExitZero && result.ExitCode == 0 {
+	if result.Completion == backupasset.CompletionKnownExitZero && result.ExitCode == 0 {
 		return "success", ""
 	}
 	if errors.Is(runErr, context.Canceled) {

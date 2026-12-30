@@ -165,6 +165,10 @@ func prepareComposedPublicationTables(t *testing.T, db *gorm.DB) {
 
 func composedPublicationManager(t *testing.T, db *gorm.DB, setup *Service, cron *scheduler.CronScheduler) (*task.Manager, *PublicationService) {
 	t.Helper()
+	strategy, err := provider.NewLocalRsyncTreePublicationStrategy(time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
 	// Shared-cache SQLite returns table-lock errors when fixture publication
 	// races the run's asynchronous log flush. Queue these independent writes.
 	if db.Name() == "sqlite" {
@@ -174,10 +178,11 @@ func composedPublicationManager(t *testing.T, db *gorm.DB, setup *Service, cron 
 		}
 		sqlDB.SetMaxOpenConns(1)
 	}
-	strategy, err := provider.NewLocalRsyncTreePublicationStrategy(time.Now)
-	if err != nil {
-		t.Fatal(err)
-	}
+	return composedManagerWithStrategy(t, db, setup, cron, strategy)
+}
+
+func composedManagerWithStrategy(t *testing.T, db *gorm.DB, setup *Service, cron *scheduler.CronScheduler, strategy provider.PublicationStrategy) (*task.Manager, *PublicationService) {
+	t.Helper()
 	registry := provider.NewRegistry()
 	if err := registry.Register(backupasset.ProviderRsync, provider.Registration{
 		Prober: &scriptedProber{}, PublicationStrategy: strategy,

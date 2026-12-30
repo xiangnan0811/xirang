@@ -291,11 +291,12 @@ type WorkerArtifactSink interface {
 }
 
 type WorkerProtocolService struct {
-	protocol    *ProtocolService
-	coordinator *Coordinator
-	grants      *GrantService
-	input       WorkerInputBroker
-	sink        WorkerArtifactSink
+	protocol     *ProtocolService
+	coordinator  *Coordinator
+	grants       *GrantService
+	input        WorkerInputBroker
+	previewInput func(string, string, content.AttemptInputSession) (content.AttemptInputSession, error)
+	sink         WorkerArtifactSink
 
 	inputMu       sync.Mutex
 	inputSessions map[string]workerInputSession
@@ -531,6 +532,12 @@ func (service *WorkerProtocolService) endCall() {
 	service.lifecycleMu.Unlock()
 }
 
+// SetPreviewInputCheck installs the local preview verifier before workers start.
+// It wraps an already authorized, budgeted session and grants no additional reads.
+func (service *WorkerProtocolService) SetPreviewInputCheck(check func(string, string, content.AttemptInputSession) (content.AttemptInputSession, error)) {
+	service.previewInput = check
+}
+
 func (service *WorkerProtocolService) ActivateInput(ctx context.Context, identity WorkerTransportIdentity, request WorkerInputActivateRequest) (WorkerInputActivation, error) {
 	if service == nil {
 		return WorkerInputActivation{}, ErrProtocolInvalid
@@ -551,6 +558,7 @@ func (service *WorkerProtocolService) ActivateInput(ctx context.Context, identit
 	var activated ActivatedGrant
 	var binding content.AttemptSourceBinding
 	var transitionRevision int64
+	var pngOwners int64
 	err := service.coordinator.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var job model.BackupAssetProcessingJob
 		result := tx.WithContext(ctx).Clauses(clause.Locking{Strength: "UPDATE"}).
@@ -569,6 +577,15 @@ func (service *WorkerProtocolService) ActivateInput(ctx context.Context, identit
 		}
 		if err := authorizeProtectedDatabaseInput(tx, descriptor, job.ID); err != nil {
 			return err
+		}
+		// PNG previews of mutable sources are process-bound. The existing
+		// workspace owner identifies these jobs even after Core restarts.
+		if descriptor.EntryFingerprint == "" && (descriptor.Capability == capabilityspec.CapabilityMalwareScan || descriptor.Capability == capabilityspec.CapabilityImageThumbnail) {
+			if err := tx.Model(&model.BackupAssetProcessingInterest{}).
+				Where("job_id = ? AND owner_kind = ? AND owner_key LIKE ? AND active = ?", job.ID, InterestWorkspace, "workspace:png:%", true).
+				Count(&pngOwners).Error; err != nil {
+				return err
+			}
 		}
 		modes, err := service.inputModesTx(ctx, tx, request.WorkerID, descriptor)
 		if err != nil {
@@ -617,6 +634,24 @@ func (service *WorkerProtocolService) ActivateInput(ctx context.Context, identit
 		return WorkerInputActivation{}, errors.Join(ErrGrantDenied, err)
 	}
 	session, info, err := service.input.OpenSession(ctx, binding)
+	if err == nil && pngOwners > 0 {
+		var checked content.AttemptInputSession
+		err = content.ErrAttemptSourceChanged
+		if service.previewInput != nil {
+			checked, err = service.previewInput(request.JobID, request.AttemptID, session)
+		}
+		if err != nil {
+			_ = session.Close()
+			cleanup, cancel := workerProtocolCleanupContext(ctx)
+			defer cancel()
+			_, finishErr := service.coordinator.TransitionAttempt(cleanup, AttemptTransitionRequest{
+				JobID: request.JobID, AttemptID: request.AttemptID, WorkerID: request.WorkerID,
+				ExpectedRevision: transitionRevision, To: ProcessingFailed, ErrorCode: ProcessingErrorSourceExpired,
+			})
+			return WorkerInputActivation{}, errors.Join(ErrGrantDenied, err, finishErr)
+		}
+		session, info = checked, checked.Info()
+	}
 	if err != nil {
 		cleanupCtx, cancel := workerProtocolCleanupContext(ctx)
 		defer cancel()

@@ -955,6 +955,13 @@ func New(dependencies Dependencies) (*Runtime, error) {
 			if processingManager == nil {
 				return false, content.ErrDerivedRepresentationUnavailable
 			}
+			if asset.MutableRsync && asset.MediaType == "" {
+				if asset.PNGArtifactID == "" {
+					return false, content.ErrDerivedRepresentationUnavailable
+				}
+				_, err := processingManager.png.delivery(ctx, asset, [32]byte{})
+				return err == nil, err
+			}
 			decision, safetyErr := processingManager.malwareSafetyForAsset(ctx, asset)
 			return safetyErr == nil && decision.Safe, safetyErr
 		},
@@ -1203,6 +1210,8 @@ func New(dependencies Dependencies) (*Runtime, error) {
 	if err != nil {
 		return nil, err
 	}
+	processingManager.png.broker = contentBroker
+	contentBroker.SetPNGDeliveryCheck(processingManager.png.delivery)
 	contentAuthorizer.historicalScan = processingManager.requireHistoricalCleanScan
 	exportManager, err := newManagedExportRuntime(managedExportRuntimeDependencies{
 		DB: dependencies.DB, Foundation: foundation, Keyring: keyring,
@@ -4085,6 +4094,7 @@ func (authorizer *runtimeContentAuthorizer) load(
 	return content.AuthorizedAsset{
 		Ref: ref, CatalogGenerationID: record.CatalogGenerationID, RepositoryID: record.RepositoryID,
 		Provider: providerKind, ProviderCapabilityRevision: int64(record.PointCapability), SourceFingerprint: record.GenerationSourceFingerprint,
+		MutableRsync:     providerKind == backupasset.ProviderRsync && record.PointSemantics == string(backupasset.PointMutableHead),
 		EntryFingerprint: record.EntryFingerprint, FingerprintStrength: string(strength),
 		Size: record.EntrySize, ModifiedAt: modifiedAt, MediaType: record.EntryMediaType,
 		Path: record.EntryPath, Name: record.EntryName, RangeProven: capabilities.OpenRange,

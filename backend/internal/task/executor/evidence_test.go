@@ -2,6 +2,8 @@ package executor
 
 import (
 	"context"
+	"errors"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -10,6 +12,33 @@ import (
 	"xirang/backend/internal/backupasset/provider"
 	"xirang/backend/internal/model"
 )
+
+func TestPublicationPreparationRequiresExactEvidence(t *testing.T) {
+	secret := &os.PathError{Op: "open", Path: "/FAKE_PRIVATE_PATH\n-----BEGIN PRIVATE KEY-----\nFAKE_SECRET", Err: os.ErrPermission}
+	result, err := preparationFailure(context.Background(), "检查来源", secret)
+	if !result.PreparationFailed(err) || !errors.Is(err, secret) || err.Error() != "恢复点发布准备失败：检查来源（权限不足）" {
+		t.Fatalf("unsafe or unclassified preparation failure: %v", err)
+	}
+	if result.PreparationFailed(errors.Join(err, errors.New("another error"))) || (PublicationExecutionResult{}).PreparationFailed(err) {
+		t.Fatal("incomplete preparation evidence accepted")
+	}
+	result.Completion = backupasset.CompletionOutcomeUnknown
+	if result.PreparationFailed(err) {
+		t.Fatal("conflicting completion accepted as pre-execution failure")
+	}
+	ctx, cancel := context.WithCancelCause(context.Background())
+	cancel(backupasset.ErrLeaseFenceLost)
+	_, err = preparationFailure(ctx, "检查来源", ctx.Err())
+	if !errors.Is(err, backupasset.ErrLeaseFenceLost) || errors.Is(err, context.Canceled) {
+		t.Fatalf("lease loss misclassified as user cancellation: %v", err)
+	}
+	for _, cause := range []error{context.Canceled, context.DeadlineExceeded} {
+		_, err := preparationFailure(context.Background(), "检查来源", cause)
+		if !errors.Is(err, cause) {
+			t.Fatalf("lost interruption cause: %v", err)
+		}
+	}
+}
 
 func TestFactoryInjectsResticStrategyOnlyIntoPublicationLane(t *testing.T) {
 	publisher := &evidencePublisher{}
@@ -72,8 +101,8 @@ func TestResticPublicationExecutorRejectsTaskAttemptProviderAndRunIdentityMismat
 		{Task: taskEntity, TaskRunID: 9, Attempt: provider.TaggedPublicationAttempt{Provider: backupasset.ProviderRsync, Version: 1}},
 		{Task: taskEntity, TaskRunID: 9, Attempt: evidenceResticAttempt(8, 9)},
 	} {
-		if _, err := executor.RunWithPublication(context.Background(), request, nil, nil); err == nil {
-			t.Fatalf("invalid evidence request was accepted: %+v", request)
+		if result, err := executor.RunWithPublication(context.Background(), request, nil, nil); !result.PreparationFailed(err) {
+			t.Fatalf("invalid evidence request was not rejected before execution: %+v", request)
 		}
 	}
 	if publisher.input.Source != "" || len(publisher.input.Excludes) != 0 {

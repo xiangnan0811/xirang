@@ -20623,6 +20623,10 @@ const docTemplate = `{
                         }
                     ]
                 },
+                "require_derived": {
+                    "description": "When true, action must be preview with renderer safe_raster and profile raster_v1, without preview_intent. False is accepted for other valid requests; null is not accepted.",
+                    "type": "boolean"
+                },
                 "schema_version": {
                     "type": "integer",
                     "maximum": 1,
@@ -20836,6 +20840,11 @@ const docTemplate = `{
                             "$ref": "#/definitions/xirang_backend_internal_backupasset_processing.PreviewRepresentation"
                         }
                     ]
+                },
+                "scan_interest_id": {
+                    "description": "Optional completed PNG scan interest for thumbnail continuation; only valid with representation thumbnail. Must be a 32-character lowercase hexadecimal opaque ID; null is not accepted.",
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{32}$"
                 },
                 "schema_version": {
                     "type": "integer",

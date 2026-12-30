@@ -740,7 +740,25 @@ func (capability productionWorkerCapability) executeExternal(ctx context.Context
 	if capability.toolRunner == nil {
 		return nil, workerCapabilities.ErrSecureWorkspaceUnavailable
 	}
-	if err := capability.preflightExternalInput(ctx, job.Input); err != nil {
+	// Feed libvips exactly the payload inspected below. A second read of a
+	// mutable source could otherwise present different bytes to the tool.
+	var raster []byte
+	if capability.profile.Capability == capabilityspec.CapabilityImageThumbnail {
+		info := job.Input.Info()
+		limits := capability.profile.Limits
+		if !info.Range || info.Size <= 0 || info.Size > limits.MaxInputBytes || info.MaxBytesPerRequest <= 0 {
+			return nil, workerCapabilities.ErrInputLimit
+		}
+		var err error
+		raster, err = readProductionCapabilityInput(ctx, job.Input, limits.MaxInputBytes)
+		defer clear(raster)
+		if err != nil {
+			return nil, err
+		}
+		if _, err = workerCapabilities.InspectRaster(raster, info.MediaType, limits.MaxInputBytes, limits.MaxPixels, int(limits.MaxFrames)); err != nil {
+			return nil, err
+		}
+	} else if err := capability.preflightExternalInput(ctx, job.Input); err != nil {
 		return nil, err
 	}
 	if capability.profile.Capability == capabilityspec.CapabilityImageOCR {
@@ -757,13 +775,17 @@ func (capability productionWorkerCapability) executeExternal(ctx context.Context
 	if err != nil {
 		return nil, err
 	}
-	input, err := newProductionCapabilityInputReader(ctx, job.Input, capability.profile.Limits.MaxInputBytes)
-	if err != nil {
-		return nil, err
+	var toolInput io.Reader
+	if raster != nil {
+		toolInput = bytes.NewReader(raster)
+	} else {
+		toolInput, err = newProductionCapabilityInputReader(ctx, job.Input, capability.profile.Limits.MaxInputBytes)
+		if err != nil {
+			return nil, err
+		}
 	}
-	var toolInput io.Reader = input
 	if capability.profile.Capability == capabilityspec.CapabilityMalwareScan && job.Input.Info().FingerprintStrong {
-		toolInput, err = newMalwareVerifiedInput(input, job.Input.Info().Size, job.EntryFingerprint)
+		toolInput, err = newMalwareVerifiedInput(toolInput, job.Input.Info().Size, job.EntryFingerprint)
 		if err != nil {
 			return nil, err
 		}
@@ -940,7 +962,7 @@ func (capability productionWorkerCapability) preflightExternalInput(ctx context.
 		return payload, nil
 	}
 	switch capability.profile.Capability {
-	case capabilityspec.CapabilityImageThumbnail, capabilityspec.CapabilityImageOCR:
+	case capabilityspec.CapabilityImageOCR:
 		payload, err := readProductionCapabilityInput(ctx, input, capability.profile.Limits.MaxInputBytes)
 		if err != nil {
 			return err

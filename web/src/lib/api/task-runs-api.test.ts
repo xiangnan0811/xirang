@@ -185,8 +185,9 @@ describe("taskRunsApi", () => {
         { ...row, id: 3, diagnostic: { reason: "timeout", protection_reason: "managed_link", app_profile: "redis" } },
         { ...row, id: 2, diagnostic: { stage: "/private/secret" } },
         { ...row, id: 1 },
+        { ...row, id: 5, diagnostic: { stage: "verification", reason: "publication_unconfirmed" } },
       ],
-      total: 4,
+      total: 5,
       page: 1,
       page_size: 100,
     })));
@@ -201,5 +202,6 @@ describe("taskRunsApi", () => {
     expect(items[1].diagnostic).toEqual({ reason: "timeout", appProfile: "redis" });
     expect(items[2]).not.toHaveProperty("diagnostic");
     expect(items[3]).not.toHaveProperty("diagnostic");
+    expect(items[4].diagnostic).toEqual({ stage: "verification", reason: "publication_unconfirmed" });
   });
 });

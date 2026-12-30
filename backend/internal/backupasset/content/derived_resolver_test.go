@@ -243,6 +243,63 @@ func TestDerivedResolverRejectsMultipleActiveTerminalPublications(t *testing.T) 
 	}
 }
 
+func TestDerivedResolverMutablePNGSelectsVerifiedArtifact(t *testing.T) {
+	db, fixture := derivedResolverFixture(t)
+	duplicateDerivedResolverPublication(t, db, fixture)
+	contract, _ := derivedContractForIntent(derivedIntentImageThumbnail)
+	for _, id := range []string{fixture.jobID, strings.Repeat("0", 32)} {
+		if err := db.Model(&model.BackupAssetProcessingJob{}).Where("id = ?", id).Updates(map[string]any{
+			"capability": contract.capability, "capability_schema": contract.capabilitySchema, "output_profile": contract.outputProfile,
+		}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, id := range []string{fixture.artifactID, strings.Repeat("3", 32)} {
+		if err := db.Model(&model.BackupAssetDerivedArtifact{}).Where("id = ?", id).Updates(map[string]any{
+			"role": "thumbnail", "media_type": "image/png",
+		}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	payload := encodeRasterForTest(t, "png", 1, 1)
+	configureDerivedResolverPayload(t, db, fixture, payload)
+	reader := &derivedArtifactReaderFake{artifactID: fixture.artifactID, payload: payload}
+	resolver, err := NewDerivedRepresentationResolver(db, reader.Read,
+		derivedResolverTestActivePipeline, derivedResolverTestMalwareSafe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := derivedResolverTestRequest(fixture)
+	request.Provider, request.SourceMediaType = backupasset.ProviderRsync, ""
+	request.Renderer, request.Profile = RendererSafeRaster, ProfileRasterV1
+	request.intent, request.mutablePNG, request.expectedArtifactID = derivedIntentImageThumbnail, true, fixture.artifactID
+	resolved, err := resolver.Resolve(context.Background(), request)
+	if err != nil || resolved.artifactID != fixture.artifactID {
+		t.Fatalf("selected artifact=%q error=%v", resolved.artifactID, err)
+	}
+	if err := resolver.Revalidate(context.Background(), resolved); err != nil {
+		t.Fatal(err)
+	}
+	source, err := resolver.Open(context.Background(), resolved, SourceRequest{
+		Ref: fixture.ref, CatalogGenerationID: fixture.catalogGenerationID, ExpectedSource: fixture.sourceFingerprint,
+		ExpectedEntry: resolved.EntryFingerprint, Mode: SourceModeSequential, MaxBytes: resolved.Size,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(source.Reader())
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("real derived read=%x error=%v", got, err)
+	}
+	if err := source.Close(); err != nil {
+		t.Fatal(err)
+	}
+	request.expectedArtifactID = strings.Repeat("9", 32)
+	if _, err := resolver.Resolve(context.Background(), request); !errors.Is(err, ErrDerivedRepresentationUnavailable) {
+		t.Fatalf("unmatched artifact error=%v", err)
+	}
+}
+
 func TestDerivedResolverDocumentPagesSelectsOnlyOrdinalZero(t *testing.T) {
 	for _, mediaType := range []string{"image/png", "image/jpeg", "image/webp"} {
 		t.Run(mediaType, func(t *testing.T) {

@@ -464,10 +464,12 @@ export function createBackupAssetProcessingApi(requester: ProcessingRequester = 
       ref: AssetRef,
       representation: BackupProcessingRepresentation,
       profile?: string,
-      signal?: AbortSignal
+      signal?: AbortSignal,
+      scanInterestId?: string
     ) {
       const body: Record<string, unknown> = { schema_version: 1, representation };
       if (profile !== undefined) body.profile = identifier(profile);
+      if (scanInterestId !== undefined) body.scan_interest_id = lowerHex(scanInterestId, LOWER_HEX_32);
       return mapProcessingProduct(await requester(`${scopedPath(ref)}/preview-jobs`, {
         method: "POST",
         token,

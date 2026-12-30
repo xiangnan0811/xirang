@@ -3304,6 +3304,72 @@ describe("useBackupAssetsState", () => {
     expect(preparePreviewSourceMock).toHaveBeenCalledTimes(1);
   });
 
+  it("keeps a server-confirmed thumbnail bound to the derived image until the original is chosen again", async () => {
+    const typeless = { ...asset, mimeType: "" };
+    const raster = buildContentTicket("safe_raster", { profile: "raster_v1", contentType: "image/png", range: "single" });
+    prepareSelectedAssetRequests(typeless);
+    issueTicketMock.mockResolvedValue({ status: "available", value: raster });
+    const { result } = renderHook(() => useBackupAssetsState({
+      token: "test-token",
+      role: "operator",
+      route: selectedAssetRoute(typeless),
+    }));
+    const ready = (count: number) => waitFor(() => {
+      expect(issueTicketMock).toHaveBeenCalledTimes(count);
+      expect(result.current.content.status).toBe("ready");
+    });
+    await ready(1);
+    act(() => result.current.actions.renewPreview());
+    await ready(2);
+    act(() => result.current.actions.loadExactPreview(typeless, "derived"));
+    await ready(3);
+    act(() => result.current.actions.renewPreview());
+    await ready(4);
+    act(() => result.current.actions.loadExactPreview(typeless, "native"));
+    await ready(5);
+    act(() => result.current.actions.renewPreview());
+    await ready(6);
+
+    const signal = expect.any(AbortSignal);
+    const safe = { schemaVersion: 1, action: "preview", previewIntent: "safePreviewV1", signal };
+    const original = { schemaVersion: 1, action: "preview", renderer: "safe_raster", profile: "raster_v1", signal };
+    const derived = { ...original, requireDerived: true };
+    expect(issueTicketMock.mock.calls.map((call) => call[2])).toEqual([
+      safe, original, derived, derived, safe, original,
+    ]);
+    expect(result.current.selectedEntry.value?.mimeType).toBe("");
+  });
+
+  it("keeps requiring the derived image through step-up and a manual retry", async () => {
+    const ensureStepUpProof = vi.fn().mockResolvedValue("proof-secret");
+    const typeless = { ...asset, mimeType: "" };
+    prepareSelectedAssetRequests(typeless);
+    issueTicketMock
+      .mockResolvedValueOnce({ status: "available", value: buildContentTicket("plain_text") })
+      .mockRejectedValueOnce(secretRevealRequiredError())
+      .mockRejectedValueOnce(new ApiError(503, "temporarily unavailable"))
+      .mockResolvedValue({ status: "available", value: buildContentTicket("safe_raster", {
+        profile: "raster_v1", contentType: "image/png", range: "single", classification: "unknown",
+      }) });
+    const { result } = renderHook(() => useBackupAssetsState({
+      token: "test-token",
+      role: "admin",
+      route: selectedAssetRoute(typeless),
+      ensureStepUpProof,
+      totpEnabled: true,
+      authTransitioning: false,
+    }));
+    await waitFor(() => expect(result.current.content.status).toBe("ready"));
+    act(() => result.current.actions.loadExactPreview(typeless, "derived"));
+    await waitFor(() => expect(result.current.content.status).toBe("error"));
+    act(() => result.current.actions.retryPreview());
+    await waitFor(() => expect(result.current.content.status).toBe("ready"));
+
+    expect(issueTicketMock.mock.calls.slice(1).map((call) => [call[2].requireDerived, call[2].stepUpProof])).toEqual([
+      [true, undefined], [true, "proof-secret"], [true, "proof-secret"],
+    ]);
+  });
+
   it("prompts Admin once and retries the same safe-preview intent once", async () => {
     const ensureStepUpProof = vi.fn().mockResolvedValue("proof-secret");
     prepareSelectedAssetRequests(asset);

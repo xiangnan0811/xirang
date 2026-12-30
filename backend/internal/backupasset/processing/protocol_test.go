@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"xirang/backend/internal/backupasset/content"
+	"xirang/backend/internal/backupasset/processing/capabilityspec"
 	"xirang/backend/internal/model"
 
 	"gorm.io/driver/sqlite"
@@ -775,6 +776,61 @@ func TestWorkerProtocolShutdownWaitsForInFlightCalls(t *testing.T) {
 	}
 	if !input.closed {
 		t.Fatal("Shutdown did not close the drained input session")
+	}
+}
+
+func TestPNGInputMissingAfterRestartRetiresAttempt(t *testing.T) {
+	for _, expired := range []bool{false, true} {
+		t.Run(fmt.Sprintf("expired=%t", expired), func(t *testing.T) {
+			h := newCoordinatorHarness(t)
+			ad := productionCapabilityForTest(t, capabilityspec.CapabilityMalwareScan, capabilityspec.ProfileSignatureScanV1)
+			registerCapabilityForTest(t, h, ad)
+			d := validWorkDescriptor()
+			d.EntryFingerprint = ""
+			d.Capability, d.CapabilitySchema, d.PipelineFingerprint, d.OutputProfile = ad.Capability, ad.CapabilitySchema, ad.PipelineFingerprint, ad.OutputProfile
+			profile, _ := capabilityspec.Lookup(d.Capability, d.OutputProfile, false)
+			d.Parameters = CanonicalProductionParameters(profile)
+			owner := pngOwnerKey(content.DeliveryActor{UserID: 1}, content.DeliverySession{JTI: strings.Repeat("7", 32)})
+			work, err := h.coordinator.RequestWork(t.Context(), WorkRequest{Descriptor: d, Interest: InterestRequest{OwnerKind: InterestWorkspace, OwnerKey: owner, PriorityClass: PriorityInteractive, Priority: 1000}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			protocol, err := NewProtocolService(h.db, NewProductionCapabilityRegistry(), h.clock.Now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			grants, err := NewGrantService(h.db, h.coordinator.leaseService, h.clock.Now, GrantConfig{TTL: 30 * time.Second, MaxRequests: 8, MaxBytesPerRequest: 64, MaxCumulativeBytes: 256, MaxInFlight: 2})
+			if err != nil {
+				t.Fatal(err)
+			}
+			input := &workerInputBrokerCapture{session: workerInputSessionStub{}}
+			svc, err := NewWorkerProtocolService(protocol, h.coordinator, grants, input, workerArtifactSinkStub{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if expired {
+				svc.SetPreviewInputCheck(func(string, string, content.AttemptInputSession) (content.AttemptInputSession, error) {
+					return nil, content.ErrAttemptSourceChanged
+				})
+			}
+			identity := WorkerTransportIdentity{Kind: WorkerTransportLocal, Fingerprint: strings.Repeat("9", 64), PeerUID: 1000}
+			worker, instance := strings.Repeat("9", 32), strings.Repeat("8", 32)
+			lease, err := svc.Pull(t.Context(), identity, WorkerPullRequest{SchemaVersion: 1, WorkerID: worker, InstanceID: instance})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = svc.ActivateInput(t.Context(), identity, WorkerInputActivateRequest{SchemaVersion: 1, WorkerID: worker, InstanceID: instance, JobID: work.JobID, AttemptID: lease.AttemptID, ExpectedRevision: lease.TransitionRevision, GrantID: lease.InputActivation.GrantID, Secret: lease.InputActivation.Secret})
+			if !errors.Is(err, ErrGrantDenied) {
+				t.Fatalf("missing proof allowed input: %v", err)
+			}
+			var job model.BackupAssetProcessingJob
+			if e := h.db.First(&job, "id = ?", work.JobID).Error; e != nil {
+				t.Fatal(e)
+			}
+			if job.State != string(ProcessingFailed) || job.ErrorCode != string(ProcessingErrorSourceExpired) || job.IsCurrent || job.CurrentAttemptID != nil || len(svc.inputSessions) > 0 {
+				t.Fatalf("unbound work left active: %s/%s: %v", job.State, job.ErrorCode, err)
+			}
+		})
 	}
 }
 

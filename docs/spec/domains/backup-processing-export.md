@@ -121,6 +121,16 @@ Updater 的注册 wire 是签名离线包经过 inbox 验证后生成的 `InboxR
 
 Worker、沙箱或匹配运行证据不可用时，Catalog、metadata Search、workspace 和获准的原生预览/download 保持可用。受控 Recovery 另须满足其自身 malware evidence 要求，不能以通用“可回退”绕过[恢复合同](task-execution-recovery.md)。停用独立 profile 时暂停 backfill、关该 profile 的 Worker/updater 并停止服务，保留 Provider/point/Catalog/source；Derived 可交调和或重建。
 
+## 空媒体类型的传统 Rsync PNG
+
+仅对已授权的可变 Rsync 普通文件，在原始 MIME 为空、当前会话持有精确的原生 PNG 预览及完整成功读取证据时，开放缩略图。保留 Catalog 原始指纹及媒体类型。文件名、客户端传入的类型和上次成功运行均不构成内容证明。
+
+`GET /recovery-points/:id/entries/:entryId/processing` 对此来源只读观察，不申请交互工作。显式 `POST .../preview-jobs` 选择 `thumbnail`。缺少当前扫描时返回 `queued`，`capability=malware.scan`，`job_id` 为本会话的扫描 interest。查询只使用原句柄。当前定义、完整覆盖、字节数及 `no_finding` 均通过后，扫描终态为 `native`，仅同一有效操作可用 `scan_interest_id` 发起一次缩略图续接。扫描结果不代表缩略图已生成。取消只移除当前所有者的兴趣。过期、断开、切换身份或选择后不自动重放。已有后台暂停、额度和槽位规则不变。
+
+原件成功 GET、扫描和缩略图输入按本次完整字节摘要关联，保留真实 attempt 的租约、输入授权、预算及关闭校验。缩略图工具使用已检查的同一份输入。仅使用当前进程能证明属于这些字节的成功 attempt 和有效产物。重启、到期、来源或安全身份改变后，旧数据库记录不能单独恢复可信关联。摘要不回填 Catalog，处理不会新增持久化结构。
+
+内置 Worker 按串行领取模型限制 Go 并行度最多为 2。Linux 的进程限额按真实 UID 统计线程，宿主 CPU 较多时，Worker 自身线程可能耗尽缩略图工具的限额。沙箱只为缩略图工具固定单线程，沿用原有进程数、内存、文件、CPU 与隔离限制，其他工具不继承该设置。
+
 ## 有界 backfill 与管理 UI
 
 - Runtime 收集按 Catalog `entry_id` keyset 遍历，每次最多 100 个 descriptor（另受配置批次及准入约束），以 system-owned background interest、数值 priority `100` 经真实 `RequestWork` 入队。共享 job 的 active interest 先选择 interactive class，再取该 class 的最大 priority；不同 job 的 pull 先按数值 priority 降序，数值相同时 interactive 优先，再按排队时间及 ID。background 只用后台槽位，interactive 先用保留交互槽位，再借后台槽位；槽位占用由该 Worker 的持久 current active attempts 计算。

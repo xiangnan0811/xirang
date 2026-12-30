@@ -10,6 +10,7 @@ import type {
 
 import {
   createBackupAssetsProcessingState,
+  isThumbnailScan,
   processingStateReducer,
   type BackupAssetsProcessingState,
 } from "./backup-assets-processing-state";
@@ -21,7 +22,8 @@ export type BackupAssetProcessingClient = {
     ref: AssetRef,
     representation: BackupProcessingRepresentation,
     profile?: string,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    scanInterestId?: string
   ): Promise<BackupProcessingProduct>;
   pollPreview(
     token: string,
@@ -37,6 +39,8 @@ type LoadProcessingApi = () => Promise<BackupAssetProcessingClient>;
 type UseBackupAssetProcessingInput = {
   token: string | null;
   ref: AssetRef;
+  /** Read again right before a clean scan continues to its thumbnail. */
+  canContinue?: boolean;
   loadApi?: LoadProcessingApi;
 };
 
@@ -44,6 +48,8 @@ type UseBackupAssetProcessingResult = {
   state: BackupAssetsProcessingState;
   request(representation: BackupProcessingRepresentation, profile?: string): Promise<void>;
   cancel(): Promise<void>;
+  /** Re-reads the server state unless a request or poll already owns it. */
+  refresh(): Promise<void>;
 };
 
 type AssetScope = {
@@ -67,6 +73,13 @@ type PollSession = {
   attempts: number;
   paused: boolean;
   controller: AbortController | null;
+  /** Set only when the user's own thumbnail request started with a scan. */
+  scan: {
+    interestId: string;
+    continuation: "pending" | "sending" | "done";
+    /** The user canceled while the continuation was unanswered; its handle is canceled once it arrives. */
+    cancelRequested: boolean;
+  } | null;
 };
 
 const pollMaxAttempts = 30;
@@ -103,6 +116,28 @@ function boundedRetrySeconds(error: unknown): number | null {
     : null;
 }
 
+/** A client-error reply means the server accepted nothing. Any other failure leaves the outcome unknown. */
+function isRefusal(error: unknown): boolean {
+  return error instanceof ApiError && error.status >= 400 && error.status < 500;
+}
+
+// A user-requested cancellation belongs to its accepted handle, even when
+// the inspector switches files. Bound the request separately from view reads.
+async function cancelAcceptedPreview(
+  client: BackupAssetProcessingClient,
+  token: string,
+  ref: AssetRef,
+  jobId: string
+) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), pollMaxDurationMs);
+  try {
+    await client.cancelPreview(token, ref, jobId, controller.signal);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function canPollNow(): boolean {
   if (typeof document !== "undefined" && document.hidden) return false;
   return typeof navigator === "undefined" || navigator.onLine !== false;
@@ -111,6 +146,7 @@ function canPollNow(): boolean {
 export function useBackupAssetProcessing({
   token,
   ref,
+  canContinue = true,
   loadApi = loadDefaultApi,
 }: UseBackupAssetProcessingInput): UseBackupAssetProcessingResult {
   const [state, dispatch] = useReducer(processingStateReducer, undefined, () =>
@@ -124,10 +160,15 @@ export function useBackupAssetProcessing({
   const pollRef = useRef<PollSession | null>(null);
   const productsRef = useRef<BackupProcessingProduct[]>([]);
   const activeRef = useRef<BackupProcessingProduct | null>(null);
+  const cancelingRef = useRef<AssetScope | null>(null);
+  /** Set once a scan replaced the product that offered the thumbnail, so a cancel must read it back. */
+  const scannedRef = useRef<AssetScope | null>(null);
   const loadApiRef = useRef(loadApi);
+  const canContinueRef = useRef(canContinue);
   const recoveryPointId = ref.recoveryPointId;
   const entryId = ref.entryId;
   useLayoutEffect(() => { loadApiRef.current = loadApi; }, [loadApi]);
+  useLayoutEffect(() => { canContinueRef.current = canContinue; }, [canContinue]);
 
   const loadClient = useCallback(() => loadApiRef.current(), []);
 
@@ -147,6 +188,12 @@ export function useBackupAssetProcessing({
   const stopPoll = useCallback((scope?: AssetScope) => {
     const session = pollRef.current;
     if (scope && session?.scope !== scope) return;
+    if (session?.scan?.cancelRequested) {
+      // The pending cancel still needs this request's handle. Its own deadline timer keeps it bounded.
+      timerRef.current = null;
+      pollRef.current = null;
+      return;
+    }
     clearPoll();
     if (session) {
       session.controller?.abort();
@@ -158,6 +205,8 @@ export function useBackupAssetProcessing({
   const pausePoll = useCallback((scope: AssetScope) => {
     const session = pollRef.current;
     if (session?.scope !== scope) return;
+    // Aborting the one continuation request would leave its outcome unknown with no safe way to resend it.
+    if (session.scan?.continuation === "sending") return;
     session.paused = true;
     clearPoll();
     session.controller?.abort();
@@ -212,6 +261,8 @@ export function useBackupAssetProcessing({
   const failPoll = useCallback((scope: AssetScope, session: PollSession, error: Error) => {
     if (!isCurrent(scope) || pollRef.current !== session) return;
     stopPoll(scope);
+    const cancelUnknown = session.scan?.cancelRequested === true;
+    if (cancelUnknown) cancelingRef.current = null;
     productsRef.current = productsRef.current.filter(
       (item) => item.jobId !== session.product.jobId || item.state !== "queued"
     );
@@ -222,8 +273,100 @@ export function useBackupAssetProcessing({
       products: productsRef.current,
       active: null,
     });
-    dispatch({ type: "failed", revision: scope.revision, error });
+    dispatch({
+      type: "failed",
+      revision: scope.revision,
+      error,
+      ...(cancelUnknown ? { cancel: "unknown" as const } : {}),
+    });
   }, [isCurrent, stopPoll]);
+
+  /** Cancels one accepted product, or only reads the state back when nothing was accepted. */
+  const finishCancel = useCallback(async (
+    scope: AssetScope,
+    currentToken: string,
+    currentRef: AssetRef,
+    product: BackupProcessingProduct | null
+  ) => {
+    const action = beginAction(scope);
+    const jobId = product?.jobId ?? null;
+    let canceled = jobId === null;
+    try {
+      const client = scope.client ?? await loadClient();
+      if (!isCurrentAction(action)) return;
+      scope.client = client;
+      let fresh: BackupAssetProcessingState | null = null;
+      if (jobId !== null) {
+        try {
+          await cancelAcceptedPreview(client, currentToken, currentRef, jobId);
+        } catch (error) {
+          if (!isCurrentAction(action)) return;
+          if (!(error instanceof ApiError) || error.status !== 404) throw error;
+          // Either the work already ended, or this session lost access to it. The server still
+          // recognizing the file tells the two apart.
+          fresh = await client.getState(currentToken, currentRef, action.controller.signal);
+          if (!fresh.representations.some((item) =>
+            item.representation === product?.representation && item.capability !== null
+          )) throw error;
+        }
+        if (!isCurrentAction(action)) return;
+        canceled = true;
+        productsRef.current = productsRef.current.filter(
+          (item) => item.jobId !== jobId || item.state !== "queued"
+        );
+      }
+      activeRef.current = null;
+      if (scannedRef.current === scope) {
+        fresh ??= await client.getState(currentToken, currentRef, action.controller.signal);
+        if (!isCurrentAction(action)) return;
+      }
+      if (fresh) productsRef.current = [...fresh.representations];
+      dispatch({ type: "resolved", revision: scope.revision, products: productsRef.current, active: null });
+    } catch (error) {
+      if (!isCurrentAction(action)) return;
+      if (canceled) {
+        dispatch({ type: "failed", revision: scope.revision, error: asError(error) });
+        return;
+      }
+      dispatch({
+        type: "resolved",
+        revision: scope.revision,
+        products: productsRef.current,
+        active: product,
+        cancel: "failed",
+      });
+    } finally {
+      finishAction(action);
+      if (cancelingRef.current === scope) cancelingRef.current = null;
+    }
+  }, [beginAction, finishAction, isCurrentAction, loadClient]);
+
+  /** The continuation the user canceled has been answered: `thumbnail` is its reply, or null if it failed. */
+  const settleCanceledContinuation = useCallback(async (
+    scope: AssetScope,
+    session: PollSession,
+    client: BackupAssetProcessingClient,
+    thumbnail: BackupProcessingProduct | null,
+    error: unknown
+  ) => {
+    const accepted = thumbnail?.state === "queued" && thumbnail.jobId !== null ? thumbnail : null;
+    if (!isCurrent(scope)) {
+      // The user canceled and then left. Release that work; there is no view left to report to.
+      if (accepted?.jobId) {
+        await cancelAcceptedPreview(client, session.token, session.ref, accepted.jobId).catch(() => undefined);
+      }
+      return;
+    }
+    if (pollRef.current !== session) return;
+    if (thumbnail === null && !isRefusal(error)) {
+      failPoll(scope, session, asError(error));
+      return;
+    }
+    stopPoll(scope);
+    if (thumbnail) productsRef.current = mergeProduct(productsRef.current, thumbnail);
+    activeRef.current = accepted;
+    await finishCancel(scope, session.token, session.ref, accepted);
+  }, [failPoll, finishCancel, isCurrent, stopPoll]);
 
   const schedulePoll = useCallback(function schedulePoll(
     scope: AssetScope,
@@ -280,16 +423,53 @@ export function useBackupAssetProcessing({
             controller.signal
           );
           if (controller.signal.aborted || pollRef.current !== session || !isCurrent(scope)) return;
-          clearPollTimer(deadlineTimer);
-          session.controller = null;
           session.product = next;
           resolveProduct(scope, next);
+          const scan = session.scan;
+          if (
+            scan?.continuation === "pending" &&
+            canContinueRef.current &&
+            next.state === "native" &&
+            next.scanStatus === "no_finding" &&
+            next.jobId === scan.interestId &&
+            isThumbnailScan(next)
+          ) {
+            scan.continuation = "sending";
+            dispatch({ type: "loading", revision: scope.revision, continuing: true });
+            let thumbnail: BackupProcessingProduct;
+            try {
+              thumbnail = await client.createPreview(
+                session.token,
+                session.ref,
+                "thumbnail",
+                undefined,
+                controller.signal,
+                scan.interestId
+              );
+            } catch (error) {
+              if (!scan.cancelRequested) throw error;
+              clearTimeout(deadlineTimer);
+              await settleCanceledContinuation(scope, session, client, null, error);
+              return;
+            }
+            if (scan.cancelRequested) {
+              clearTimeout(deadlineTimer);
+              await settleCanceledContinuation(scope, session, client, thumbnail, null);
+              return;
+            }
+            if (controller.signal.aborted || pollRef.current !== session || !isCurrent(scope)) return;
+            scan.continuation = "done";
+            session.product = thumbnail;
+            resolveProduct(scope, thumbnail);
+          }
+          clearPollTimer(deadlineTimer);
+          session.controller = null;
           schedulePoll(scope, session);
         } catch (error) {
           clearPollTimer(deadlineTimer);
           if (session.controller === controller) session.controller = null;
           if (controller.signal.aborted || pollRef.current !== session || !isCurrent(scope)) return;
-          const retrySeconds = boundedRetrySeconds(error);
+          const retrySeconds = session.scan?.continuation === "sending" ? null : boundedRetrySeconds(error);
           if (retrySeconds !== null) {
             schedulePoll(scope, session, retrySeconds);
             return;
@@ -307,13 +487,14 @@ export function useBackupAssetProcessing({
       timerRef.current = null;
       runPoll();
     }, delayMs);
-  }, [clearPoll, clearPollTimer, failPoll, isCurrent, loadClient, pausePoll, resolveProduct, stopPoll]);
+  }, [clearPoll, clearPollTimer, failPoll, isCurrent, loadClient, pausePoll, resolveProduct, settleCanceledContinuation, stopPoll]);
 
   const startPoll = useCallback((
     scope: AssetScope,
     currentToken: string,
     currentRef: AssetRef,
-    product: BackupProcessingProduct
+    product: BackupProcessingProduct,
+    continueAfterScan = false
   ) => {
     stopPoll();
     if (product.state !== "queued" || product.jobId === null || !isCurrent(scope)) return;
@@ -326,7 +507,11 @@ export function useBackupAssetProcessing({
       attempts: 0,
       paused: false,
       controller: null,
+      scan: continueAfterScan && isThumbnailScan(product)
+        ? { interestId: product.jobId, continuation: "pending", cancelRequested: false }
+        : null,
     };
+    if (session.scan) scannedRef.current = scope;
     pollRef.current = session;
     schedulePoll(scope, session);
   }, [isCurrent, schedulePoll, stopPoll]);
@@ -380,7 +565,7 @@ export function useBackupAssetProcessing({
         dispatch({ type: "resolved", revision, products: productsRef.current, active: queued });
         if (queued) startPoll(scope, token, currentRef, queued);
       } catch (error) {
-        if (!isCurrent(scope)) return;
+        if (!isCurrent(scope) || actionRevisionRef.current !== initialActionRevision) return;
         dispatch({ type: "failed", revision, error: asError(error) });
       }
     })();
@@ -401,7 +586,7 @@ export function useBackupAssetProcessing({
     profile?: string
   ) => {
     const scope = scopeRef.current;
-    if (!scope || !token) return;
+    if (!scope || !token || cancelingRef.current === scope) return;
     const action = beginAction(scope);
     stopPoll(scope);
     dispatch({ type: "loading", revision: scope.revision });
@@ -418,7 +603,7 @@ export function useBackupAssetProcessing({
       );
       if (!isCurrentAction(action)) return;
       resolveProduct(scope, product);
-      startPoll(scope, token, ref, product);
+      startPoll(scope, token, ref, product, representation === "thumbnail" && profile === undefined);
     } catch (error) {
       if (!isCurrentAction(action)) return;
       dispatch({ type: "failed", revision: scope.revision, error: asError(error) });
@@ -429,47 +614,55 @@ export function useBackupAssetProcessing({
 
   const cancel = useCallback(async () => {
     const scope = scopeRef.current;
-    if (!scope || !token) return;
-    const action = beginAction(scope);
+    if (!scope || !token || cancelingRef.current === scope) return;
+    const session = pollRef.current?.scope === scope ? pollRef.current : null;
+    if (session?.scan?.continuation === "sending") {
+      // The server may already have accepted the thumbnail, so wait for its handle instead of dropping it.
+      cancelingRef.current = scope;
+      session.scan.cancelRequested = true;
+      dispatch({ type: "canceling", revision: scope.revision });
+      return;
+    }
     const active = (activeRef.current?.state === "queued" ? activeRef.current : null) ?? productsRef.current.find(
       (product) => product.state === "queued" && product.jobId !== null
     ) ?? null;
     stopPoll(scope);
-    if (active?.jobId === null || active?.jobId === undefined) {
-      if (isCurrentAction(action)) {
-        dispatch({
-          type: "resolved",
-          revision: scope.revision,
-          products: productsRef.current,
-          active: activeRef.current,
-        });
-      }
-      finishAction(action);
-      return;
-    }
-    try {
-      const client = scope.client ?? await loadClient();
-      if (!isCurrentAction(action)) return;
-      scope.client = client;
-      await client.cancelPreview(token, ref, active.jobId, action.controller.signal);
-      if (!isCurrentAction(action)) return;
-      productsRef.current = productsRef.current.filter(
-        (product) => product.jobId !== active.jobId || product.state !== "queued"
-      );
-      activeRef.current = null;
+    if (active === null && scannedRef.current !== scope) {
+      invalidateAction(scope);
       dispatch({
         type: "resolved",
         revision: scope.revision,
         products: productsRef.current,
-        active: null,
+        active: activeRef.current,
       });
+      return;
+    }
+    cancelingRef.current = scope;
+    dispatch({ type: "canceling", revision: scope.revision });
+    await finishCancel(scope, token, ref, active);
+  }, [finishCancel, invalidateAction, ref, stopPoll, token]);
+
+  const refresh = useCallback(async () => {
+    const scope = scopeRef.current;
+    if (!scope || !token || actionRef.current || pollRef.current) return;
+    const action = beginAction(scope);
+    dispatch({ type: "loading", revision: scope.revision });
+    try {
+      const client = scope.client ?? await loadClient();
+      if (!isCurrentAction(action)) return;
+      scope.client = client;
+      const fresh = await client.getState(token, ref, action.controller.signal);
+      if (!isCurrentAction(action)) return;
+      productsRef.current = [...fresh.representations];
+      activeRef.current = null;
+      dispatch({ type: "resolved", revision: scope.revision, products: productsRef.current, active: null });
     } catch (error) {
       if (!isCurrentAction(action)) return;
       dispatch({ type: "failed", revision: scope.revision, error: asError(error) });
     } finally {
       finishAction(action);
     }
-  }, [beginAction, finishAction, isCurrentAction, loadClient, ref, stopPoll, token]);
+  }, [beginAction, finishAction, isCurrentAction, loadClient, ref, token]);
 
-  return { state, request, cancel };
+  return { state, request, cancel, refresh };
 }

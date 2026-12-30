@@ -1104,6 +1104,25 @@ func TestLinuxBundledClamLandlockReadsOnlySelectedGeneration(t *testing.T) {
 	}
 }
 
+func TestLinuxSandboxBoundsThumbnailThreadsWithoutInheritingHostOverrides(t *testing.T) {
+	t.Setenv("VIPS_CONCURRENCY", "128")
+	for _, profile := range []ToolArgProfile{ArgsVipsThumbnail, ArgsVipsNormalize, ArgsClamScan} {
+		var overrides []string
+		for _, entry := range sandboxExecEnvironment(SandboxExecution{Profile: profile}) {
+			if strings.HasPrefix(entry, "VIPS_CONCURRENCY=") {
+				overrides = append(overrides, entry)
+			}
+		}
+		if profile == ArgsVipsThumbnail {
+			if len(overrides) != 1 || overrides[0] != "VIPS_CONCURRENCY=1" {
+				t.Fatalf("unbounded thumbnail pool: %v", overrides)
+			}
+		} else if len(overrides) != 0 {
+			t.Fatalf("thumbnail override applied to %s", profile)
+		}
+	}
+}
+
 func TestLinuxSandboxEnvironmentScopesToolTemporaryFilesToPrivateHome(t *testing.T) {
 	officeHome := "/run/xirang/asset-jobs/job-office/home"
 	office := SandboxExecution{

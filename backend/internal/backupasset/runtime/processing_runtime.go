@@ -209,6 +209,7 @@ type managedProcessingRuntime struct {
 	invalidation      processingPipelineInvalidator
 	malwareEvidence   processingMalwareEvidenceReader
 	malwareWork       processingMalwareWorkRequester
+	png               *pngPreviewGate
 	protocol          *processing.ProtocolService
 	workerProtocol    *processing.WorkerProtocolService
 	capabilityService *processing.CapabilityService
@@ -295,13 +296,15 @@ func newProcessingRuntime(dependencies processingRuntimeDependencies) (*managedP
 	if dependencies.Metrics == nil {
 		dependencies.Metrics = processing.NoopMetrics{}
 	}
-	return &managedProcessingRuntime{
+	manager := &managedProcessingRuntime{
 		db: dependencies.DB, foundation: dependencies.Foundation, settings: dependencies.Settings, keyring: dependencies.Keyring,
 		lease: dependencies.Lease, source: dependencies.Source, authorize: dependencies.Authorize, validateRoot: dependencies.ValidateRoot,
 		revalidateSource: dependencies.RevalidateSource, projection: dependencies.Projection, metrics: dependencies.Metrics, now: dependencies.Now,
 		bundledProcessingFingerprint: dependencies.BundledProcessingFingerprint,
 		bundledResult:                make(chan struct{}), bundledChanges: make(chan struct{}, 1), wake: make(chan struct{}, 1),
-	}, nil
+	}
+	manager.png = newPNGPreviewGate(manager)
+	return manager, nil
 }
 
 func (runtime *managedProcessingRuntime) Startup(ctx context.Context) error {
@@ -545,6 +548,7 @@ func (runtime *managedProcessingRuntime) buildControlPlane(
 		ActivePipeline:         runtime.activePipelineFingerprint,
 		PublicationIdentityTx:  runtime.activePublicationIdentityTx,
 		MalwareSafety:          runtime.malwareSafetyForAsset,
+		PNGPreviewGate:         runtime.png,
 		PollAfterSeconds:       2,
 	})
 	if err != nil {
@@ -742,9 +746,16 @@ func (runtime *managedProcessingRuntime) currentMalwareEvidence(
 	profile capabilityspec.Profile,
 	pipeline string,
 ) (processingMalwareEvidence, bool, error) {
+	return runtime.malwareEvidenceFor(ctx, asset, profile, pipeline, "", "")
+}
+
+func (runtime *managedProcessingRuntime) malwareEvidenceFor(ctx context.Context, asset content.AuthorizedAsset, profile capabilityspec.Profile, pipeline, jobID, attemptID string) (processingMalwareEvidence, bool, error) {
 	var rows []processingMalwareEvidence
-	query := runtime.db.WithContext(ctx).
-		Table("backup_asset_processing_jobs AS jobs").
+	base := runtime.db.WithContext(ctx).Table("backup_asset_processing_jobs AS jobs")
+	if jobID != "" {
+		base = base.Where("jobs.id = ? AND attempts.id = ?", jobID, attemptID)
+	}
+	query := base.
 		Select("artifacts.id AS artifact_id, artifacts.plaintext_size AS plaintext_size").
 		Joins(`JOIN backup_asset_derived_artifact_sets AS artifact_sets
 			ON artifact_sets.id = jobs.current_artifact_set_id AND artifact_sets.job_id = jobs.id`).
@@ -1131,6 +1142,9 @@ func (runtime *managedProcessingRuntime) initialize(ctx context.Context, config 
 	workerProtocol, err := processing.NewWorkerProtocolService(protocol, coordinator, grants, attemptBroker, sink)
 	if err != nil {
 		return err
+	}
+	if runtime.png != nil {
+		workerProtocol.SetPreviewInputCheck(runtime.png.bindInput)
 	}
 	runtime.coordinator = coordinator
 	runtime.grants = grants

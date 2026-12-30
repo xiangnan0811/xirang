@@ -257,7 +257,17 @@ func TestComposedCaptureFailureTaskOutcomes(t *testing.T) {
 				t.Fatal(err)
 			}
 			runID := createTestTaskRun(t, db, taskEntity.ID, "manual")
-			session := &publicationExecutionFake{mode: publication.ModeEvidence, attempt: publicationRsyncAttempt(taskEntity.ID, runID), rsyncInput: &provider.RsyncTreePublicationInput{}}
+			attempt := publicationRsyncAttempt(taskEntity.ID, runID)
+			root := filepath.Join(t.TempDir(), "managed")
+			bootstrap, err := provider.BootstrapRsyncManagedRoot(context.Background(), provider.RsyncManagedRootBootstrapRequest{
+				ManagedRoot: root, RepositoryID: attempt.RsyncTree.RepositoryID, MarkerKey: []byte("FAKE_RSYNC_TREE_MARKER_KEY_32_BYTES"), CreatedAt: time.Now().UTC(),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			attempt.RsyncTree.RepositoryMarkerDigest = bootstrap.RepositoryMarkerDigest
+			attempt.RsyncTree.ManagedRootIdentityDigest = bootstrap.ManagedRootIdentityDigest
+			session := &publicationExecutionFake{mode: publication.ModeEvidence, attempt: attempt, rsyncInput: &provider.RsyncTreePublicationInput{ManagedRoot: root}}
 			// The session context is the execution context supplied to Prepare.
 			coordinator := &composedFailureCoordinator{session: session}
 			worker := &evidenceExecutorFake{}

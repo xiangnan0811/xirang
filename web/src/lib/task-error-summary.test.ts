@@ -59,6 +59,7 @@ describe("task error summary", () => {
   it("uses the recorded reason when the error is unrecognised, and adds nothing to a normal outcome", async () => {
     await setLanguage("zh");
     expect(taskRunErrorSummary({ ...failedRun, lastError: "/private", diagnostic: { reason: "transfer_failed" } })).toBe("传输失败");
+    expect(taskRunErrorSummary({ ...failedRun, lastError: "/private", diagnostic: { reason: "publication_unconfirmed" } })).toBe("恢复点发布未确认");
     expect(taskRunErrorSummary({ ...failedRun, status: "canceled", lastError: "任务已取消" })).toBeUndefined();
     expect(taskRunErrorSummary({ ...failedRun, status: "success" })).toBeUndefined();
   });

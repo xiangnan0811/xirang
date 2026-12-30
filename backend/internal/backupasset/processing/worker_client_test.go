@@ -529,6 +529,32 @@ func TestProductionImageCapabilityReencodesStaticThumbnail(t *testing.T) {
 	}
 }
 
+type replacingPNGInput struct {
+	workerCapabilityMemoryInput
+}
+
+func (input *replacingPNGInput) ReadRange(ctx context.Context, offset, length int64) ([]byte, error) {
+	value, err := input.workerCapabilityMemoryInput.ReadRange(ctx, offset, length)
+	if offset+length == input.info.Size {
+		// Model an in-place equal-size rewrite between validation and libvips.
+		clear(input.content)
+	}
+	return value, err
+}
+
+func TestProductionImageUsesInspectedBytesAfterMutableRewrite(t *testing.T) {
+	original := advertisedRasterFixture(t, "image/png")
+	input := &replacingPNGInput{workerCapabilityMemoryInput{content: bytes.Clone(original), info: WorkerInputSourceInfo{
+		Size: int64(len(original)), MediaType: "image/png", Range: true, MaxBytesPerRequest: 17,
+	}}}
+	runner := &productionToolRunnerFake{result: workerCapabilities.ToolResult{Outputs: map[string][]byte{"thumbnail.png": original}}}
+	capability := productionCapabilityWithRunnerForTest(t, capabilityspec.CapabilityImageThumbnail, runner)
+	_, err := capability.Execute(t.Context(), WorkerCapabilityJob{Input: input, Parameters: validWorkDescriptor().Parameters})
+	if err != nil || !bytes.Equal(runner.input, original) || bytes.Equal(input.content, original) {
+		t.Fatalf("renderer did not receive the inspected PNG: %v", err)
+	}
+}
+
 func TestAdvertisedImageMIMEsHaveClosedExecutablePaths(t *testing.T) {
 	var thumbnail bytes.Buffer
 	if err := png.Encode(&thumbnail, image.NewRGBA(image.Rect(0, 0, 2, 2))); err != nil {

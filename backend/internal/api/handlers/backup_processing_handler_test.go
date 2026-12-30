@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"xirang/backend/internal/backupasset"
 	"xirang/backend/internal/backupasset/processing"
@@ -44,7 +45,7 @@ func TestBackupProcessingHandlerBindsQueuedLocationPollCancelAndAuditToInterest(
 	createPath := "/api/v1/recovery-points/" + pointID + "/entries/" + entryID + "/preview-jobs"
 	create := httptest.NewRecorder()
 	createRequest := httptest.NewRequest(http.MethodPost, createPath,
-		strings.NewReader(`{"schema_version":1,"representation":"thumbnail","profile":"raster_thumbnail_v1"}`))
+		strings.NewReader(`{"schema_version":1,"representation":"thumbnail","profile":"raster_thumbnail_v1","scan_interest_id":"`+interestID+`"}`))
 	createRequest.Header.Set("Content-Type", "application/json")
 	router.ServeHTTP(create, createRequest)
 	pollPath := createPath + "/" + interestID
@@ -73,6 +74,8 @@ func TestBackupProcessingHandlerBindsQueuedLocationPollCancelAndAuditToInterest(
 
 	ref := backupasset.AssetRef{RecoveryPointID: pointID, EntryID: entryID}
 	if len(service.creates) != 1 || service.creates[0].Ref != ref || service.creates[0].Actor.UserID != 42 ||
+		service.creates[0].ScanInterestID != interestID || service.creates[0].Session.JTI != strings.Repeat("a", 32) ||
+		service.polls[0].Session != service.creates[0].Session || service.cancels[0].Session != service.creates[0].Session ||
 		service.polls[0].Ref != ref || service.polls[0].Actor.UserID != 42 || service.cancels[0].Ref != ref {
 		t.Fatalf("exact processing requests create=%+v poll=%+v cancel=%+v", service.creates, service.polls, service.cancels)
 	}
@@ -155,6 +158,23 @@ func TestValidBackupProcessingCreateUsesClosedRepresentationProfilePairs(t *test
 	}
 }
 
+func TestBackupProcessingCreateRejectsInvalidScanInterest(t *testing.T) {
+	for _, raw := range []string{"null", `""`, "123", `"bad"`} {
+		var id optionalScanInterestID
+		if err := json.Unmarshal([]byte(raw), &id); err == nil {
+			t.Fatalf("accepted scan interest JSON %s", raw)
+		}
+	}
+	for _, payload := range []backupProcessingCreatePayload{
+		{SchemaVersion: 1, Representation: processing.PreviewThumbnail, ScanInterestID: "bad"},
+		{SchemaVersion: 1, Representation: processing.PreviewText, ScanInterestID: optionalScanInterestID(strings.Repeat("a", 32))},
+	} {
+		if validBackupProcessingCreate(payload) {
+			t.Fatalf("accepted invalid continuation: %+v", payload)
+		}
+	}
+}
+
 func TestBackupProcessingHandlerReturnsMalwareBlockedTerminalThenRejectsReplay(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	pointID, entryID, interestID := strings.Repeat("1", 32), strings.Repeat("2", 64), strings.Repeat("3", 32)
@@ -232,6 +252,7 @@ func TestBackupProcessingHandlerReturnsExactAssetStateWithoutCreatingWork(t *tes
 	router.ServeHTTP(response, httptest.NewRequest(http.MethodGet,
 		"/api/v1/recovery-points/"+pointID+"/entries/"+entryID+"/processing", nil))
 	if response.Code != http.StatusOK || len(service.states) != 1 || len(service.creates) != 0 ||
+		service.states[0].Session.JTI != strings.Repeat("a", 32) ||
 		service.states[0].Ref != (backupasset.AssetRef{RecoveryPointID: pointID, EntryID: entryID}) {
 		t.Fatalf("state status=%d requests=%+v creates=%+v body=%s", response.Code, service.states, service.creates, response.Body.String())
 	}
@@ -324,6 +345,7 @@ func backupProcessingActorForTest() gin.HandlerFunc {
 		c.Set(middleware.CtxUserID, uint(42))
 		c.Set(middleware.CtxUsername, "operator")
 		c.Set(middleware.CtxRole, "operator")
+		c.Set(middleware.CtxSessionBinding, middleware.SessionBinding{JTI: strings.Repeat("a", 32), UserID: 42, Role: "operator", TokenVersion: 3, ExpiresAt: time.Unix(2000000000, 0).UTC()})
 		c.Next()
 	}
 }

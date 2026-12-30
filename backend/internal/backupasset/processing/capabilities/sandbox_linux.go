@@ -126,6 +126,11 @@ func sandboxExecEnvironment(request SandboxExecution) []string {
 		"XIRANG_OUTPUT_DIR=" + request.OutputDir,
 		"XIRANG_INPUT_MODE=" + string(request.InputMode),
 	}
+	// libvips otherwise sizes its pool from host CPUs, which can exhaust
+	// the per-UID thread limit before the first thumbnail is written.
+	if request.Profile == ArgsVipsThumbnail {
+		environment = append(environment, "VIPS_CONCURRENCY=1")
+	}
 	if request.Profile == ArgsOfficePDF || request.Profile == ArgsClamScan {
 		environment = append(environment, "TMPDIR="+request.HomeDir)
 	}

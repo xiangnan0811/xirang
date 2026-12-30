@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"runtime"
 	"time"
 
 	"xirang/backend/internal/backupasset/processing"
@@ -16,6 +17,12 @@ var errBundledChannel = errors.New("bundled worker channel unavailable")
 // This mode is entered only through the single-threaded, confined launcher.
 // Its sole protocol authority is the root-created socket inherited as fd 3.
 func runBundledWorker(ctx context.Context) error {
+	// This worker pulls one job at a time. Linux charges its own Go threads
+	// against the sandboxed tools' per-UID process limit too. Leave room for
+	// the thumbnail tool on many-core hosts without raising RLIMIT_NPROC.
+	if runtime.GOMAXPROCS(0) > 2 {
+		runtime.GOMAXPROCS(2)
+	}
 	options, err := parseAssetWorkerOptionsForTransport(nil, true)
 	if err != nil {
 		return err

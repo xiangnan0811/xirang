@@ -14,6 +14,9 @@ import (
 	"time"
 
 	"gorm.io/gorm"
+	"xirang/backend/internal/backupasset"
+	"xirang/backend/internal/backupasset/provider"
+	"xirang/backend/internal/backupasset/publication"
 	"xirang/backend/internal/model"
 	"xirang/backend/internal/policy"
 	"xirang/backend/internal/profile"
@@ -525,6 +528,45 @@ func TestProfileExportRedisTaskResult(t *testing.T) {
 			}
 			if _, err := os.Stat(filepath.Join(task.RsyncTarget, "ordinary")); !os.IsNotExist(err) {
 				t.Fatal("failed database export fell back to live transfer")
+			}
+		})
+	}
+}
+
+func TestManagedExportRetainsUnconfirmedPublicationDiagnostic(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		cause  error
+		status string
+	}{
+		{"lost commit", nil, "failed"},
+		{"timeout", context.DeadlineExceeded, "failed"},
+		{"cancel", context.Canceled, "canceled"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := openManagerTestDB(t)
+			pre, post, err := profile.RenderHooks("mysql", map[string]any{"host": "127.0.0.1"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			entity := profileTaskFixture(t, db, model.Node{Host: "192.0.2.10", AuthType: "key"}, "mysql", `{"host":"127.0.0.1"}`, pre, post)
+			if err := db.Model(&entity).Update("executor_config", `{"version":1,"publication_mode":"versioned_hardlink"}`).Error; err != nil {
+				t.Fatal(err)
+			}
+			runID := createTestTaskRun(t, db, entity.ID, "manual")
+			session := &publicationExecutionFake{mode: publication.ModeEvidence, attempt: publicationRsyncAttempt(entity.ID, runID), rsyncInput: &provider.RsyncTreePublicationInput{ManagedRoot: t.TempDir()}, recordErr: backupasset.ErrConflict}
+			worker := &evidenceExecutorFake{err: tc.cause, result: executor.PublicationExecutionResult{ExitCode: -1, Completion: backupasset.CompletionOutcomeUnknown}}
+			if tc.cause == nil {
+				worker.result = executor.PublicationExecutionResult{Completion: backupasset.CompletionKnownExitZero, ProviderCommit: &provider.ProviderCommit{}}
+			}
+			manager := NewManager(db, executorFactoryFake{executor: worker}, nil, nil, nil, nil, 8, 90)
+			shutdownManagerOnCleanup(t, manager)
+			manager.publicationCoordinator = &publicationCoordinatorFake{execution: session}
+			manager.runTask(entity.ID, runID, "manual", generateChainRunID())
+			_, run := loadSourceCompletionState(t, db, entity.ID, runID)
+			diagnostic := model.DecodeTaskRunDiagnostic(run.DiagnosticJSON)
+			if worker.request.RsyncTreeInput == nil || worker.request.RsyncTreeInput.DatabaseExport == nil || run.Status != tc.status || diagnostic == nil || diagnostic.Reason != "publication_unconfirmed" {
+				t.Fatalf("export outcome: %s %s %+v", run.Status, run.LastError, diagnostic)
 			}
 		})
 	}
