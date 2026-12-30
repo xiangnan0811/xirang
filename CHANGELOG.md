@@ -24,6 +24,15 @@
 - 修复浅色主题下日志筛选无结果时，提示文字和重置按钮在深色终端背景上难以辨认的问题。
 - 从 0.85.0 升级无需调整配置或迁移数据库。替换同版服务和前端资源后，刷新已打开的页面即可使用新版本。回退到 0.85.0 会恢复原来的加载方式。
 
+## [0.85.1](https://github.com/xiangnan0811/xirang/compare/v0.85.0...v0.85.1) (2026-12-30)
+
+
+### 🐛 Bug Fixes
+
+* **backup:** 修复缺少媒体类型的 PNG 预览和备份发布失败处理 ([#866](https://github.com/xiangnan0811/xirang/issues/866)) ([7419762](https://github.com/xiangnan0811/xirang/commit/741976227de080940a1afbd54e61b604c3b01396))
+* **web:** 升级 lint 工具链的 minimatch 至 11.0.31 ([#867](https://github.com/xiangnan0811/xirang/issues/867)) ([38d259f](https://github.com/xiangnan0811/xirang/commit/38d259fe7dee84078ac6cf550356f11cd36320f6))
+* **web:** 按需加载概览图表和日志样式 ([#864](https://github.com/xiangnan0811/xirang/issues/864)) ([02d9ec1](https://github.com/xiangnan0811/xirang/commit/02d9ec1b429b4a5117cb5b427dc9cb022f7386cf))
+
 ## [0.85.0](https://github.com/xiangnan0811/xirang/compare/v0.84.0...v0.85.0) (2026-12-29)
 
 ### 找回恢复计划并安全续办
