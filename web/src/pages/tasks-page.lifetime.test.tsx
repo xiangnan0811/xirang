@@ -162,6 +162,10 @@ function createContext(overrides?: Record<string, unknown>) {
     pauseTask: vi.fn().mockResolvedValue(undefined),
     resumeTask: vi.fn().mockResolvedValue(undefined),
     skipNextTask: vi.fn().mockResolvedValue(undefined),
+    ...(overrides?.tasks !== undefined ? { tasks: overrides.tasks } : {}),
+    ...(overrides?.cancelTask !== undefined ? { cancelTask: overrides.cancelTask } : {}),
+    ...(overrides?.pauseTask !== undefined ? { pauseTask: overrides.pauseTask } : {}),
+    ...(overrides?.updateTask !== undefined ? { updateTask: overrides.updateTask } : {}),
     ...(overrides?.deleteTask !== undefined ? { deleteTask: overrides.deleteTask } : {}),
     ...(overrides?.triggerTask !== undefined ? { triggerTask: overrides.triggerTask } : {}),
     ...(overrides?.refreshTasks !== undefined ? { refreshTasks: overrides.refreshTasks } : {}),
@@ -359,5 +363,159 @@ describe("TasksPage confirm and batch lifetime", () => {
     });
     expect(toastMock.success).not.toHaveBeenCalled();
     expect(toastMock.error).not.toHaveBeenCalled();
+  });
+
+  it("confirms stop with real AlertDialog, restores focus on cancel/Escape, and submits once on confirm", async () => {
+    const cancelTask = vi.fn().mockResolvedValue(undefined);
+    const pauseTask = vi.fn().mockResolvedValue(undefined);
+    const updateTask = vi.fn().mockResolvedValue(undefined);
+    createContext({
+      cancelTask,
+      pauseTask,
+      updateTask,
+      tasks: [
+        {
+          id: 203,
+          name: "计划备份任务",
+          policyName: "计划备份任务",
+          nodeId: 1,
+          nodeName: "node-prod-1",
+          status: "running" as const,
+          hasActiveRun: true,
+          activeProgress: 42,
+          progress: 42,
+          startedAt: "2026-04-01 01:00:00",
+          speedMbps: 12,
+          enabled: true,
+          cronSpec: "0 2 * * *",
+        },
+      ],
+    });
+    const user = userEvent.setup();
+    render(pageTree(true));
+
+    const stopButton = screen.getByRole("button", { name: "停止" });
+    await user.click(stopButton);
+    expect(cancelTask).not.toHaveBeenCalled();
+
+    const dialog = await screen.findByRole("alertdialog");
+    expect(within(dialog).getByText("停止当前执行？")).toBeInTheDocument();
+    expect(dialog).toHaveTextContent("将停止「计划备份任务」（#203）正在进行和已排队的执行，本次已写入的内容可能不完整。定时计划不变。");
+
+    await user.click(within(dialog).getByRole("button", { name: "继续运行" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument());
+    expect(cancelTask).not.toHaveBeenCalled();
+    await waitFor(() => expect(stopButton).toHaveFocus());
+
+    await user.click(stopButton);
+    await screen.findByRole("alertdialog");
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument());
+    expect(cancelTask).not.toHaveBeenCalled();
+    await waitFor(() => expect(stopButton).toHaveFocus());
+
+    await user.click(stopButton);
+    const confirmDialog = await screen.findByRole("alertdialog");
+    await user.click(within(confirmDialog).getByRole("button", { name: "停止执行" }));
+    await waitFor(() => expect(cancelTask).toHaveBeenCalledWith(203));
+    expect(cancelTask).toHaveBeenCalledTimes(1);
+    expect(pauseTask).not.toHaveBeenCalled();
+    expect(updateTask).not.toHaveBeenCalled();
+  });
+
+  it("cancels the real stop confirm on role change without sending a request", async () => {
+    const cancelTask = vi.fn().mockResolvedValue(undefined);
+    createContext({
+      cancelTask,
+      tasks: [
+        {
+          id: 204,
+          name: "运行中任务",
+          policyName: "运行中任务",
+          nodeId: 1,
+          nodeName: "node-prod-1",
+          status: "running" as const,
+          hasActiveRun: true,
+          progress: 20,
+          startedAt: "2026-04-01 01:00:00",
+          speedMbps: 12,
+          enabled: true,
+        },
+      ],
+    });
+    const user = userEvent.setup();
+    const view = render(pageTree(true));
+
+    await user.click(screen.getByRole("button", { name: "停止" }));
+    await screen.findByRole("alertdialog");
+
+    authRef.current.role = "viewer";
+    view.rerender(pageTree(true));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument());
+    expect(cancelTask).not.toHaveBeenCalled();
+  });
+
+  it("confirms queued-only cancel with real AlertDialog, restores focus on keep/Escape, and cancels once without pause/update", async () => {
+    const cancelTask = vi.fn().mockResolvedValue(undefined);
+    const pauseTask = vi.fn().mockResolvedValue(undefined);
+    const updateTask = vi.fn().mockResolvedValue(undefined);
+    const refreshTasks = vi.fn().mockResolvedValue(undefined);
+    createContext({
+      cancelTask,
+      pauseTask,
+      updateTask,
+      refreshTasks,
+      tasks: [
+        {
+          id: 205,
+          name: "排队定时任务",
+          policyName: "排队定时任务",
+          nodeId: 1,
+          nodeName: "node-prod-1",
+          status: "failed" as const,
+          hasActiveRun: false,
+          hasQueuedExecution: true,
+          progress: 0,
+          startedAt: "-",
+          speedMbps: 0,
+          enabled: true,
+          cronSpec: "0 2 * * *",
+          nextRunAt: "2026-04-02 02:00:00",
+        },
+      ],
+    });
+    const user = userEvent.setup();
+    render(pageTree(true));
+    refreshTasks.mockClear();
+
+    const stopButton = screen.getByRole("button", { name: "停止" });
+    await user.click(stopButton);
+    expect(cancelTask).not.toHaveBeenCalled();
+
+    const dialog = await screen.findByRole("alertdialog");
+    expect(within(dialog).getByText("取消排队中的执行？")).toBeInTheDocument();
+    expect(dialog).toHaveTextContent("「排队定时任务」（#205）尚未开始，将取消已排队的执行。定时计划不变。");
+
+    await user.click(within(dialog).getByRole("button", { name: "保留排队" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument());
+    expect(cancelTask).not.toHaveBeenCalled();
+    await waitFor(() => expect(stopButton).toHaveFocus());
+
+    await user.click(stopButton);
+    await screen.findByRole("alertdialog");
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument());
+    expect(cancelTask).not.toHaveBeenCalled();
+    await waitFor(() => expect(stopButton).toHaveFocus());
+
+    await user.click(stopButton);
+    const confirmDialog = await screen.findByRole("alertdialog");
+    await user.click(within(confirmDialog).getByRole("button", { name: "取消执行" }));
+    await waitFor(() => expect(cancelTask).toHaveBeenCalledWith(205));
+    expect(cancelTask).toHaveBeenCalledTimes(1);
+    expect(refreshTasks).toHaveBeenCalledTimes(1);
+    expect(pauseTask).not.toHaveBeenCalled();
+    expect(updateTask).not.toHaveBeenCalled();
+    expect(screen.getByText("2026-04-02 02:00:00")).toBeInTheDocument();
   });
 });

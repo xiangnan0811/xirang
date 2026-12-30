@@ -1,16 +1,47 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { InlineAlert } from "@/components/ui/inline-alert";
 import { Skeleton } from "@/components/ui/skeleton";
 import { apiClient } from "@/lib/api/client";
 import { createEscalationApi } from "@/lib/api/escalation";
-import type { AnomalyDetector, AnomalyEvent, EscalationEvent, EscalationPolicy } from "@/types/domain";
+import { formatTime } from "@/lib/date-utils";
+import { getSeverityMeta } from "@/lib/status";
+import type { AnomalyDetector, AnomalyEvent, EscalationEvent } from "@/types/domain";
 
 const escalationApi = createEscalationApi();
+
+function severityLabel(severity: string): string {
+  if (severity === "info" || severity === "warning" || severity === "critical") {
+    return getSeverityMeta(severity).label;
+  }
+  return severity;
+}
+
+/** A detail section reads on its own: its failure and retry never touch the alert or its siblings. */
+function RecordReadFailure({ title, failedAt, repeated, onRetry }: {
+  title: string;
+  failedAt: string;
+  repeated: boolean;
+  onRetry: () => void;
+}) {
+  const { t } = useTranslation();
+  return (
+    <InlineAlert tone="warning" title={title}>
+      <p className="tabular-nums">
+        {t(repeated ? "notifications.recordFailedAgainAt" : "notifications.recordFailedAt", { time: failedAt })}
+      </p>
+      <Button size="sm" variant="outline" className="mt-2" onClick={onRetry}>{t("common.retry")}</Button>
+    </InlineAlert>
+  );
+}
 
 type AlertEscalationTimelineProps = {
   token: string;
   alertId: number;
+  /** Channel names keyed by "int-<n>"; ids stand in while the channel list is unknown. */
+  integrationNameMap?: ReadonlyMap<string, string>;
 };
 
 function EscalationEventItem({
@@ -18,11 +49,11 @@ function EscalationEventItem({
   integrationNameMap,
 }: {
   event: EscalationEvent;
-  integrationNameMap: Map<number, string>;
+  integrationNameMap?: ReadonlyMap<string, string>;
 }) {
   const { t } = useTranslation();
   const levelLabel = t("escalation.timeline.levelLabel", { n: event.levelIndex + 1 });
-  const firedAt = new Date(event.firedAt).toLocaleString();
+  const firedAt = formatTime(event.firedAt);
   const silenced = event.integrationIds.length === 0;
 
   return (
@@ -38,15 +69,15 @@ function EscalationEventItem({
         <p className="mt-1 text-xs text-muted-foreground">
           {t("escalation.timeline.integrations")}:{" "}
           {event.integrationIds
-            .map((id) => integrationNameMap.get(id) ?? String(id))
+            .map((id) => integrationNameMap?.get(`int-${id}`) ?? `#${id}`)
             .join(", ")}
         </p>
       )}
       {event.severityBefore !== event.severityAfter && (
         <p className="mt-0.5 text-xs">
           {t("escalation.timeline.severityChange", {
-            before: event.severityBefore,
-            after: event.severityAfter,
+            before: severityLabel(event.severityBefore),
+            after: severityLabel(event.severityAfter),
           })}
         </p>
       )}
@@ -64,60 +95,47 @@ function EscalationEventItem({
 export function AlertEscalationTimeline({
   token,
   alertId,
+  integrationNameMap,
 }: AlertEscalationTimelineProps) {
   const { t } = useTranslation();
-  const [events, setEvents] = useState<EscalationEvent[]>([]);
-  const [timelineLoading, setTimelineLoading] = useState(true);
-  const [policies, setPolicies] = useState<EscalationPolicy[]>([]);
-
-  // Load policies once to resolve integration names via policy levels
-  useEffect(() => {
-    let cancelled = false;
-    escalationApi.listEscalationPolicies(token).then(
-      (list) => { if (!cancelled) setPolicies(list); },
-      () => {},
-    );
-    return () => { cancelled = true; };
-  }, [token]);
+  const [attempt, setAttempt] = useState(0);
+  const request = useMemo(() => ({ token, alertId, attempt }), [token, alertId, attempt]);
+  const [result, setResult] = useState<
+    | { request: typeof request; events: EscalationEvent[] }
+    | { request: typeof request; events: null; failedAt: string }
+    | null
+  >(null);
 
   useEffect(() => {
-    let cancelled = false;
-    escalationApi.listAlertEscalationEvents(token, alertId).then(
-      (evs) => {
-        if (!cancelled) {
-          setEvents(evs);
-          setTimelineLoading(false);
-        }
-      },
+    const controller = new AbortController();
+    escalationApi.listAlertEscalationEvents(request.token, request.alertId, { signal: controller.signal }).then(
+      (events) => { if (!controller.signal.aborted) setResult({ request, events }); },
       () => {
-        if (!cancelled) setTimelineLoading(false);
+        if (!controller.signal.aborted) setResult({ request, events: null, failedAt: formatTime(new Date().toISOString()) });
       },
     );
-    return () => { cancelled = true; };
-  }, [token, alertId]);
+    return () => controller.abort();
+  }, [request]);
 
-  // Build integration id → name map from all policy levels
-  const integrationNameMap = new Map<number, string>();
-  for (const policy of policies) {
-    for (const level of policy.levels) {
-      for (const id of level.integrationIds) {
-        if (!integrationNameMap.has(id)) {
-          integrationNameMap.set(id, `#${id}`);
-        }
-      }
-    }
-  }
+  const settled = result?.request === request ? result : null;
 
   return (
     <section className="mt-3 space-y-2">
       <h3 className="text-sm font-medium">{t("escalation.timeline.header")}</h3>
-      {timelineLoading ? (
+      {!settled ? (
         <Skeleton className="h-10 w-full" />
-      ) : events.length === 0 ? (
+      ) : settled.events === null ? (
+        <RecordReadFailure
+          title={t("notifications.recordEscalationLoadFailed")}
+          failedAt={settled.failedAt}
+          repeated={attempt > 0}
+          onRetry={() => setAttempt((value) => value + 1)}
+        />
+      ) : settled.events.length === 0 ? (
         <p className="text-sm text-muted-foreground">{t("escalation.timeline.empty")}</p>
       ) : (
         <ol className="space-y-2">
-          {events.map((e) => (
+          {settled.events.map((e) => (
             <EscalationEventItem
               key={e.id}
               event={e}
@@ -150,28 +168,26 @@ export function AnomalyAlertContext({
 }: AnomalyAlertContextProps) {
   const { t } = useTranslation();
   const detector = detectAnomalyDetector(errorCode);
-  const [event, setEvent] = useState<AnomalyEvent | null | undefined>(undefined);
-  const [loading, setLoading] = useState(detector != null && nodeId > 0);
+  const [attempt, setAttempt] = useState(0);
+  const request = useMemo(() => ({ token, detector, nodeId, attempt }), [token, detector, nodeId, attempt]);
+  const [result, setResult] = useState<
+    | { request: typeof request; event: AnomalyEvent | null }
+    | { request: typeof request; failedAt: string }
+    | null
+  >(null);
 
   useEffect(() => {
-    if (!detector || !nodeId) return;
+    if (!request.detector || !request.nodeId) return;
     let cancelled = false;
-    apiClient.listAnomalyEvents(token, { nodeId: nodeId, detector, pageSize: 1 }).then(
-      (res) => {
-        if (!cancelled) {
-          setEvent(res.data[0] ?? null);
-          setLoading(false);
-        }
-      },
-      () => {
-        if (!cancelled) {
-          setEvent(null);
-          setLoading(false);
-        }
-      },
+    apiClient.listAnomalyEvents(request.token, { nodeId: request.nodeId, detector: request.detector, pageSize: 1 }).then(
+      (res) => { if (!cancelled) setResult({ request, event: res.data[0] ?? null }); },
+      () => { if (!cancelled) setResult({ request, failedAt: formatTime(new Date().toISOString()) }); },
     );
     return () => { cancelled = true; };
-  }, [token, detector, nodeId]);
+  }, [request]);
+
+  const settled = result?.request === request ? result : null;
+  const event = settled && "event" in settled ? settled.event : null;
 
   if (!detector) return null;
 
@@ -187,8 +203,15 @@ export function AnomalyAlertContext({
         <Badge tone="neutral">{badge}</Badge>
       </div>
 
-      {loading ? (
+      {!settled && nodeId > 0 ? (
         <Skeleton className="h-8 w-full" />
+      ) : settled && "failedAt" in settled ? (
+        <RecordReadFailure
+          title={t("notifications.recordAnomalyLoadFailed")}
+          failedAt={settled.failedAt}
+          repeated={attempt > 0}
+          onRetry={() => setAttempt((value) => value + 1)}
+        />
       ) : event == null ? (
         <p className="text-xs text-muted-foreground">{t("anomaly.alertDetail.noEvent")}</p>
       ) : (

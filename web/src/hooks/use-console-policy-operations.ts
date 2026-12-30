@@ -50,7 +50,8 @@ export function usePolicyOperations({
     void refreshTasks?.({ force: true });
   }, [markTasksMutated, refreshTasks]);
 
-  const createPolicy = useCallback(async (input: NewPolicyInput) => {
+  /** Resolves to the ID of the created policy. */
+  const createPolicy = useCallback(async (input: NewPolicyInput): Promise<number> => {
     const lifetime = lifetimeRef.current;
     const session = getAuthSessionGeneration();
     const current = () => mountedRef.current && lifetimeRef.current === lifetime && !isAuthTransitionActive() && getAuthSessionGeneration() === session;
@@ -58,23 +59,23 @@ export function usePolicyOperations({
     const result = await exec(i18n.t("policies.actions.createPolicy"), (t) => apiClient.createPolicy(t, input), current);
     if (!current() || (result && !result.ok)) throw new Error(i18n.t("policyRecovery.writeUnknown"));
     if (result) {
-      if (result.ok) {
-        setPolicies((prev) => [{
-          ...result.data,
-          criticalThreshold: input.criticalThreshold,
-          naturalLanguage: cronToNatural(result.data.cron)
-        }, ...prev]);
-        // 后端 SyncPolicyTasks 会自动创建关联任务，需刷新任务列表
-        if (input.nodeIds.length > 0) {
-          refreshAfterWrite();
-        }
+      setPolicies((prev) => [{
+        ...result.data,
+        criticalThreshold: input.criticalThreshold,
+        naturalLanguage: cronToNatural(result.data.cron)
+      }, ...prev]);
+      // 后端 SyncPolicyTasks 会自动创建关联任务，需刷新任务列表
+      if (input.nodeIds.length > 0) {
+        refreshAfterWrite();
       }
-      return;
+      return result.data.id;
     }
     // Demo builders must not enter the production startup chunk (same as mock.ts).
     const { buildDemoPolicy } = await import("@/hooks/use-console-data.demo");
     if (!current()) throw new Error(i18n.t("policyRecovery.writeUnknown"));
-    setPolicies((prev) => [buildDemoPolicy(input, policies), ...prev]);
+    const demoPolicy = buildDemoPolicy(input, policies);
+    setPolicies((prev) => [demoPolicy, ...prev]);
+    return demoPolicy.id;
   }, [exec, policies, refreshAfterWrite, setPolicies]);
 
   const updatePolicy = useCallback(async (policyID: number, input: NewPolicyInput) => {

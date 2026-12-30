@@ -454,6 +454,7 @@ export function IntegrationCreateDialog({
           </label>
           <Input
             id="create-integration-fail-threshold"
+            aria-describedby="create-integration-fail-threshold-dynamic create-integration-fail-threshold-hint"
             type="number"
             min={1}
             max={10}
@@ -465,6 +466,14 @@ export function IntegrationCreateDialog({
               }))
             }
           />
+          <p id="create-integration-fail-threshold-dynamic" className="mt-1 text-xs font-medium text-foreground">
+            {draft.failThreshold <= 1
+              ? t("integration.alertThresholdDynamicSingle")
+              : t("integration.alertThresholdDynamicMultiple", { count: draft.failThreshold })}
+          </p>
+          <p id="create-integration-fail-threshold-hint" className="mt-1 text-xs text-muted-foreground">
+            {t("integration.alertThresholdHint")}
+          </p>
         </div>
 
         <div>

@@ -5,7 +5,7 @@ import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import userEvent, { type UserEvent } from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { RecoveryEnrollmentError } from "@/lib/api/auth-api";
-import { bumpAuthSessionGeneration } from "@/lib/api/core";
+import { bumpAuthSessionGeneration, dismissTOTPActivationFailure, publishTOTPActivationFailure } from "@/lib/api/core";
 import { LoginPage } from "./login-page";
 
 const { navigateMock, loginMock, apiLoginMock, apiTotpLoginMock, apiCompleteRecoveryMock, getCaptchaMock, ApiErrorClass } = vi.hoisted(() => {
@@ -103,19 +103,31 @@ describe("LoginPage", () => {
 
     renderLoginPage();
 
-    expect(screen.getByText("演示模式仅使用 mock 数据")).toBeInTheDocument();
+    const demoStatus = screen.getByRole("status");
+    expect(demoStatus).toHaveTextContent("演示模式仅使用模拟数据");
+    expect(demoStatus).toHaveTextContent("不会连接真实服务器、SSH 密钥或备份存储。");
+    expect(demoStatus).not.toHaveTextContent(/mock|Fleet Doctor/i);
+    expect(demoStatus.className).toContain("text-[hsl(var(--warning-text))]");
     await user.click(screen.getByRole("button", { name: "进入演示控制台" }));
 
     expect(navigateMock).toHaveBeenCalledWith("/app/overview", { replace: true });
     expect(apiLoginMock).not.toHaveBeenCalled();
   });
 
-  it("renders exactly one level-1 heading", () => {
+  it("renders exactly one level-1 heading without promotional cards or slogan", () => {
     renderLoginPage();
 
+    const main = screen.getByRole("main");
     const h1s = screen.getAllByRole("heading", { level: 1 });
     expect(h1s).toHaveLength(1);
     expect(h1s[0]).toHaveTextContent("息壤集中备份管理平台");
+    expect(main).toContainElement(h1s[0]);
+    expect(main).toContainElement(screen.getByLabelText("用户名"));
+    expect(main).toContainElement(screen.getByRole("button", { name: "登录控制台" }));
+    expect(screen.queryByText(/如神话中的/)).not.toBeInTheDocument();
+    expect(screen.queryByText("实时监控")).not.toBeInTheDocument();
+    expect(screen.queryByText("统一编排")).not.toBeInTheDocument();
+    expect(screen.queryByText("安全合规")).not.toBeInTheDocument();
   });
 
   beforeEach(() => {
@@ -687,6 +699,126 @@ describe("LoginPage", () => {
   });
 });
 
+describe("LoginPage required fields", () => {
+  beforeEach(() => {
+    vi.unstubAllEnvs();
+    navigateMock.mockReset();
+    loginMock.mockReset();
+    apiLoginMock.mockReset();
+    apiTotpLoginMock.mockReset();
+    getCaptchaMock.mockReset();
+    getCaptchaMock.mockResolvedValue({ enabled: false, secondRequired: false });
+  });
+
+  it("空提交逐项提示、聚焦首个错误项且不发请求，输入后只清除该项", async () => {
+    getCaptchaMock.mockResolvedValue({
+      enabled: true,
+      id: "cap-1",
+      question: "2 + 3 = ?",
+      secondRequired: true,
+      secondId: "sec-1",
+      secondQuestion: "9 + 1 = ?",
+    });
+    const user = userEvent.setup();
+    renderLoginPage();
+    await screen.findByLabelText("二次验证码");
+
+    await user.click(screen.getByRole("button", { name: "登录控制台" }));
+
+    const username = screen.getByLabelText("用户名");
+    const password = screen.getByLabelText("密码");
+    expect(username).toHaveFocus();
+    expect(username).toHaveAccessibleDescription("请输入用户名");
+    expect(password).toHaveAccessibleDescription("请输入密码");
+    expect(screen.getByLabelText("验证码")).toHaveAccessibleDescription("请输入验证码的计算结果 2 + 3 = ?");
+    expect(screen.getByLabelText("二次验证码")).toHaveAccessibleDescription("请输入二次验证码的计算结果 9 + 1 = ?");
+    expect(screen.getAllByRole("alert")).toHaveLength(4);
+    expect(apiLoginMock).not.toHaveBeenCalled();
+
+    await user.type(username, "admin");
+    expect(username).toHaveAttribute("aria-invalid", "false");
+    expect(username).not.toHaveAccessibleDescription();
+    expect(password).toHaveAttribute("aria-invalid", "true");
+
+    await user.keyboard("{Enter}");
+    expect(password).toHaveFocus();
+    expect(apiLoginMock).not.toHaveBeenCalled();
+  });
+
+  it("用户名只含空白时拒绝，密码中的空白原样提交", async () => {
+    apiLoginMock.mockResolvedValue({
+      token: "jwt-token",
+      user: { id: 1, username: "admin", role: "admin" },
+    });
+    const user = userEvent.setup();
+    renderLoginPage();
+
+    await user.type(screen.getByLabelText("用户名"), "   ");
+    await user.type(screen.getByLabelText("密码"), "  ");
+    await user.click(screen.getByRole("button", { name: "登录控制台" }));
+
+    expect(screen.getByRole("alert")).toHaveTextContent("请输入用户名");
+    expect(screen.getByLabelText("用户名")).toHaveFocus();
+    expect(apiLoginMock).not.toHaveBeenCalled();
+
+    await user.clear(screen.getByLabelText("用户名"));
+    await user.type(screen.getByLabelText("用户名"), "admin");
+    await user.click(screen.getByRole("button", { name: "登录控制台" }));
+
+    await waitFor(() => {
+      expect(apiLoginMock).toHaveBeenCalledWith("admin", "  ", expect.anything());
+    });
+  });
+
+  it("凭据被拒后清空密码再提交，字段提示取代旧的表单错误", async () => {
+    apiLoginMock.mockRejectedValue(new ApiErrorClass(401, "用户名或密码错误。"));
+    const user = userEvent.setup();
+    renderLoginPage();
+    await user.type(screen.getByLabelText("用户名"), "admin");
+    await user.type(screen.getByLabelText("密码"), "wrong");
+    await user.click(screen.getByRole("button", { name: "登录控制台" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("用户名或密码错误。");
+
+    await user.clear(screen.getByLabelText("密码"));
+    await user.click(screen.getByRole("button", { name: "登录控制台" }));
+
+    expect(screen.getByRole("alert")).toHaveTextContent("请输入密码");
+    expect(screen.getByLabelText("用户名")).toHaveAttribute("aria-invalid", "false");
+    expect(apiLoginMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("两步验证空提交按当前模式提示，切换模式时清除且不消耗登录步骤", async () => {
+    apiLoginMock.mockResolvedValue({ requires2FA: true, loginToken: "temp-login-token" });
+    apiTotpLoginMock.mockResolvedValue({
+      token: "jwt-token-2fa",
+      user: { id: 2, username: "admin", role: "admin", totpEnabled: true },
+    });
+    const user = userEvent.setup();
+    renderLoginPage();
+    await reachAuthenticatorStep(user);
+
+    await user.click(screen.getByRole("button", { name: "验证" }));
+    expect(screen.getByRole("alert")).toHaveTextContent("请输入验证器 App 中的验证码");
+    expect(screen.getByLabelText("验证码")).toHaveFocus();
+
+    await user.click(screen.getByRole("button", { name: "使用恢复码" }));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    await user.type(screen.getByLabelText("恢复码"), "  ");
+    await user.click(screen.getByRole("button", { name: "验证" }));
+    expect(screen.getByRole("alert")).toHaveTextContent("请输入恢复码");
+    expect(apiTotpLoginMock).not.toHaveBeenCalled();
+
+    await user.clear(screen.getByLabelText("恢复码"));
+    await user.type(screen.getByLabelText("恢复码"), "AbCd2345");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "验证" }));
+    await waitFor(() => {
+      expect(apiTotpLoginMock).toHaveBeenCalledWith("temp-login-token", "AbCd2345");
+    });
+  });
+});
+
 const RECOVERY_SECRET = "JBSWY3DPEHPK3PXP";
 const RECOVERY_TOKEN = "recovery.token.value";
 const NEW_RECOVERY_CODES = ["AAAA1111", "BBBB2222", "CCCC3333", "DDDD4444", "EEEE5555", "FFFF6666", "GGGG7777", "HHHH8888"];
@@ -1128,5 +1260,104 @@ describe("LoginPage offline-recovery enrollment", () => {
     expect(loginMock).not.toHaveBeenCalled();
     expect(navigateMock).not.toHaveBeenCalled();
     expect(storageDump()).not.toContain(RECOVERY_SECRET);
+  });
+});
+
+describe("LoginPage session expired notice", () => {
+  beforeEach(() => {
+    vi.unstubAllEnvs();
+    sessionStorage.clear();
+    dismissTOTPActivationFailure();
+    navigateMock.mockReset();
+    loginMock.mockReset();
+    apiLoginMock.mockReset();
+    apiTotpLoginMock.mockReset();
+    apiCompleteRecoveryMock.mockReset();
+    getCaptchaMock.mockReset();
+    getCaptchaMock.mockResolvedValue({ enabled: false, secondRequired: false });
+  });
+
+  afterEach(() => {
+    dismissTOTPActivationFailure();
+    sessionStorage.clear();
+  });
+
+  it("shows the localized accessible notice once (even under StrictMode) and clears it on next mount", () => {
+    sessionStorage.setItem("xirang-session-expired-notice", "1");
+
+    const first = renderLoginPageStrict();
+    const alert = screen.getByTestId("session-expired-notice");
+    expect(alert).toHaveTextContent("登录已过期，请重新登录。");
+    expect(screen.getByRole("alert")).toHaveTextContent("登录已过期，请重新登录。");
+    expect(sessionStorage.getItem("xirang-session-expired-notice")).toBeNull();
+    first.unmount();
+
+    renderLoginPage();
+    expect(screen.queryByTestId("session-expired-notice")).not.toBeInTheDocument();
+  });
+
+  it("clears the notice on the next submit before showing validation or credential errors", async () => {
+    sessionStorage.setItem("xirang-session-expired-notice", "1");
+    apiLoginMock.mockRejectedValueOnce(new ApiErrorClass(401, "用户名或密码错误。"));
+    const user = userEvent.setup();
+
+    renderLoginPage();
+    expect(screen.getByTestId("session-expired-notice")).toHaveTextContent("登录已过期，请重新登录。");
+
+    await user.type(screen.getByLabelText("用户名"), "admin");
+    await user.type(screen.getByLabelText("密码"), "wrong");
+    await user.click(screen.getByRole("button", { name: "登录控制台" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("用户名或密码错误。");
+    expect(screen.queryByTestId("session-expired-notice")).not.toBeInTheDocument();
+  });
+
+  it("clears the notice on an empty submit as well", async () => {
+    sessionStorage.setItem("xirang-session-expired-notice", "1");
+    const user = userEvent.setup();
+
+    renderLoginPage();
+    expect(screen.getByTestId("session-expired-notice")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "登录控制台" }));
+
+    expect(screen.queryByTestId("session-expired-notice")).not.toBeInTheDocument();
+    expect(screen.getByText("请输入用户名")).toBeInTheDocument();
+  });
+
+  it("does not show the notice on normal unauthenticated visits or redirects without the marker", () => {
+    renderLoginPageWithEntries(["/login?redirect=%2Fapp%2Ftasks"]);
+
+    expect(screen.queryByTestId("session-expired-notice")).not.toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("suppresses and clears the marker when a TOTP activation failure notice is active", () => {
+    sessionStorage.setItem("xirang-session-expired-notice", "1");
+    publishTOTPActivationFailure("uncertain");
+    // publishTOTPActivationFailure clears the marker; restore it to simulate the race after /auth/2fa/verify 401.
+    sessionStorage.setItem("xirang-session-expired-notice", "1");
+
+    renderLoginPage();
+
+    expect(screen.queryByTestId("session-expired-notice")).not.toBeInTheDocument();
+    expect(sessionStorage.getItem("xirang-session-expired-notice")).toBeNull();
+  });
+
+  it("replaces the session expired notice instead of stacking it with a recovery notice", async () => {
+    sessionStorage.setItem("xirang-session-expired-notice", "1");
+    const user = userEvent.setup();
+
+    renderLoginPage();
+    expect(screen.getByTestId("session-expired-notice")).toBeInTheDocument();
+
+    await reachRecoveryEnrollment(user);
+    expect(screen.queryByTestId("session-expired-notice")).not.toBeInTheDocument();
+
+    act(() => {
+      bumpAuthSessionGeneration();
+    });
+    expect(screen.getByTestId("recovery-enrollment-notice")).toHaveTextContent("绑定二维码已清除");
+    expect(screen.queryByTestId("session-expired-notice")).not.toBeInTheDocument();
   });
 });

@@ -3,7 +3,7 @@ import { StrictMode, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, useLocation } from "react-router-dom";
 import { http, HttpResponse } from "msw";
 import i18n from "@/i18n";
 import { rawBackupGaReadiness } from "@/test/mocks/backup-ga-readiness";
@@ -13,6 +13,7 @@ import { ApiError } from "@/lib/api/core";
 import { toast } from "@/components/ui/toast-sonner";
 import { StepUpPrerequisiteError } from "@/lib/step-up-prerequisite";
 import { isSavedScheduleSyncUnavailableError, taskBackupLinkState, taskPreviewConnectEligibility } from "./tasks-page.utils";
+import { createNodeBackupIntent } from "@/lib/node-backup-intent";
 import { TasksPage } from "./tasks-page";
 
 const confirmMock = vi.fn().mockResolvedValue(true);
@@ -160,7 +161,9 @@ function MockEditDialogBody({
   onUpdate,
   onReloadTask,
   onOpenChange,
+  onManageVersions,
 }: {
+  onManageVersions?: () => void;
   editingTask: { id: number; name?: string; revision?: string };
   onUpdate?: (input: Record<string, unknown>) => Promise<void>;
   onReloadTask?: (taskId: number) => Promise<{ revision?: string } | null>;
@@ -216,6 +219,7 @@ function MockEditDialogBody({
       >
         重载
       </button>
+      {onManageVersions ? <button type="button" onClick={onManageVersions}>mock manage versions</button> : null}
       <button type="button" data-testid="edit-close-btn" onClick={() => onOpenChange?.(false)}>
         关闭
       </button>
@@ -225,13 +229,17 @@ function MockEditDialogBody({
 
 vi.mock("@/components/task-create-dialog", () => ({
   TaskCreateDialog: () => null,
-  TaskEditorDialog: ({ open, onCreate, onUpdate, onReloadTask, editingTask, onOpenChange }: {
+  TaskEditorDialog: ({ open, onCreate, onUpdate, onReloadTask, editingTask, onOpenChange, onCloseAutoFocus, initialBackup, onCreatePolicy, onManageVersions }: {
     open: boolean;
+    initialBackup?: Record<string, unknown>;
+    onCreatePolicy?: () => void;
+    onManageVersions?: () => void;
     onCreate?: (input: Record<string, unknown>) => Promise<void>;
     onUpdate?: (input: Record<string, unknown>) => Promise<void>;
     onReloadTask?: (taskId: number) => Promise<{ revision?: string } | null>;
     editingTask?: { id: number; name?: string; revision?: string } | null;
     onOpenChange?: (open: boolean) => void;
+    onCloseAutoFocus?: (event: Event) => void;
   }) => {
     if (!open) return null;
     if (editingTask) {
@@ -242,11 +250,14 @@ vi.mock("@/components/task-create-dialog", () => ({
           onUpdate={onUpdate}
           onReloadTask={onReloadTask}
           onOpenChange={onOpenChange}
+          onManageVersions={onManageVersions}
         />
       );
     }
     return (
       <div data-testid="create-dialog">
+        <span data-testid="create-prefill">{JSON.stringify(initialBackup ?? null)}</span>
+        {onCreatePolicy ? <button type="button" onClick={onCreatePolicy}>mock new policy</button> : null}
         <button
           data-testid="create-save-btn"
           onClick={() => void onCreate?.({ name: "新任务", nodeId: 1 })}
@@ -265,7 +276,62 @@ vi.mock("@/components/task-create-dialog", () => ({
         >
           创建组合
         </button>
-        <button type="button" data-testid="create-close-btn" onClick={() => onOpenChange?.(false)}>
+        <button
+          type="button"
+          data-testid="create-scheduled-btn"
+          onClick={() => void onCreate?.({ name: "定时任务", nodeId: 1, cronSpec: "0 2 * * *" })}
+        >
+          创建定时
+        </button>
+        <button
+          type="button"
+          data-testid="create-dependency-btn"
+          onClick={() => void onCreate?.({ name: "依赖任务", nodeId: 1, dependsOnTaskId: 101 })}
+        >
+          创建依赖
+        </button>
+        <button
+          type="button"
+          data-testid="create-manual-disabled-policy-btn"
+          onClick={() => void onCreate?.({ name: "停用策略手动", nodeId: 1, policyId: 7 })}
+        >
+          创建停用策略手动
+        </button>
+        <button
+          type="button"
+          data-testid="create-scheduled-disabled-policy-btn"
+          onClick={() => void onCreate?.({ name: "停用策略定时", nodeId: 1, policyId: 7, cronSpec: "0 2 * * *" })}
+        >
+          创建停用策略定时
+        </button>
+        <button
+          type="button"
+          data-testid="create-dependency-disabled-policy-btn"
+          onClick={() => void onCreate?.({ name: "停用策略依赖", nodeId: 1, policyId: 7, dependsOnTaskId: 101 })}
+        >
+          创建停用策略依赖
+        </button>
+        <button
+          type="button"
+          data-testid="create-composed-disabled-policy-btn"
+          onClick={() => void onCreate?.({
+            name: "停用策略组合",
+            nodeId: 1,
+            policyId: 7,
+            executorType: "composed",
+            backupSources: { version: 1, sources: [{ id: "files-1", kind: "files", path: "/srv", output: "files", excludes: [] }] },
+          })}
+        >
+          创建停用策略组合
+        </button>
+        <button
+          type="button"
+          data-testid="create-close-btn"
+          onClick={() => {
+            onOpenChange?.(false);
+            onCloseAutoFocus?.(new Event("focus", { cancelable: true }));
+          }}
+        >
           关闭
         </button>
       </div>
@@ -375,6 +441,7 @@ vi.mock("@/components/ui/toast-sonner", () => ({
     success: vi.fn(),
     warning: vi.fn(),
     error: vi.fn(),
+    dismiss: vi.fn(),
   },
 }));
 
@@ -506,6 +573,7 @@ function createContext(overrides?: Record<string, unknown>) {
     togglePolicy: vi.fn(),
     updatePolicySchedule: vi.fn(),
     ...(overrides?.policies !== undefined ? { policies: overrides.policies } : {}),
+    ...(overrides?.policiesError !== undefined ? { policiesError: overrides.policiesError } : {}),
     ...(overrides?.refreshPolicies !== undefined ? { refreshPolicies: overrides.refreshPolicies } : {}),
   };
 }
@@ -691,7 +759,7 @@ describe("TasksPage", () => {
       : screen.getByRole("button", { name: "任务 焦点旧 Rsync 更多操作" });
 
     await user.click(moreTrigger);
-    await user.click(await screen.findByRole("menuitem", { name: "多版本恢复点…" }));
+    await user.click(await screen.findByRole("menuitem", { name: "保留多个版本…" }));
     fireEvent.click(screen.getByRole("button", { name: "mock close versioning" }));
     expect(screen.queryByTestId("rsync-versioning-dialog")).not.toBeInTheDocument();
     expect(moreTrigger).toHaveFocus();
@@ -702,7 +770,7 @@ describe("TasksPage", () => {
     expect(moreTrigger).toHaveFocus();
 
     await user.click(moreTrigger);
-    await user.click(await screen.findByRole("menuitem", { name: "多版本恢复点…" }));
+    await user.click(await screen.findByRole("menuitem", { name: "保留多个版本…" }));
     fireEvent.click(screen.getByRole("button", { name: "mock handoff to preview" }));
     expect(screen.queryByTestId("rsync-versioning-dialog")).not.toBeInTheDocument();
     expect(screen.getByTestId("task-preview-connect-dialog")).toHaveTextContent("741");
@@ -976,7 +1044,7 @@ describe("TasksPage", () => {
       "2"
     );
     expect(screen.getByText("当前筛选 0 / 2 条任务")).toBeInTheDocument();
-    expect(screen.getByText("当前筛选条件下没有任务")).toBeInTheDocument();
+    expect(screen.getByText("没有符合条件的任务")).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "重置" }));
     expect(screen.getByText("当前筛选 2 / 2 条任务")).toBeInTheDocument();
@@ -989,7 +1057,7 @@ describe("TasksPage", () => {
       </MemoryRouter>
     );
 
-    expect(screen.getByRole("link", { name: "查看 每日备份任务 (#101) 日志" }))
+    expect(screen.getByRole("link", { name: "查看日志：每日备份任务 (#101)" }))
       .toHaveAttribute("href", "/app/logs?task=101");
   });
 
@@ -1014,7 +1082,7 @@ describe("TasksPage", () => {
     );
 
     expect(screen.getByText("当前筛选 0 / 2 条任务")).toBeInTheDocument();
-    expect(screen.getByText("当前筛选条件下没有任务")).toBeInTheDocument();
+    expect(screen.getByText("没有符合条件的任务")).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "重置" }));
 
@@ -1132,24 +1200,21 @@ describe("TasksPage", () => {
       const scope = view === "list" ? within(screen.getByRole("table")) : screen;
 
       expect(scope.getByText("0 2 * * *")).toBeInTheDocument();
-      expect(scope.getByText("每天 02:00 执行")).toBeInTheDocument();
+      expect(scope.getByText("每天 02:00 执行（UTC）")).toBeInTheDocument();
       // DOM 与 DOW 同时受限：不得解释成“每周一 02:00”，只展示原表达式。
       expect(scope.getByText("0 2 1 * 1")).toBeInTheDocument();
       expect(scope.getAllByText(/0 2 1 \* 1/)).toHaveLength(1);
       expect(scope.queryByText(i18n.t("cron.weeklyDaysAtTime", { days: i18n.t("cron.weekdayNames.1"), time: "02:00" }))).not.toBeInTheDocument();
-      const explicitZone = i18n.t("tasks.scheduleTimezoneExplicit");
-      expect(scope.getAllByText(i18n.t("tasks.scheduleTimezoneUtc"))).toHaveLength(2);
-      expect(scope.getByText(explicitZone)).toBeInTheDocument();
+      expect(scope.getByText("UTC")).toBeInTheDocument();
+      expect(scope.getByText("每天 02:00 执行（Asia/Shanghai）")).toBeInTheDocument();
       // 服务端 nextRunAt 原样展示，不被前端估算覆盖。
       expect(scope.getByText(/2026-03-01 02:00:00/)).toBeInTheDocument();
 
       await act(async () => {
         await i18n.changeLanguage("en");
       });
-      expect(scope.getByText("Daily at 02:00")).toBeInTheDocument();
-      expect(scope.getAllByText(i18n.t("tasks.scheduleTimezoneUtc"))).toHaveLength(2);
-      expect(scope.getByText(i18n.t("tasks.scheduleTimezoneExplicit"))).toBeInTheDocument();
-      expect(scope.queryByText(explicitZone)).not.toBeInTheDocument();
+      expect(scope.getByText("Daily at 02:00 (UTC)")).toBeInTheDocument();
+      expect(scope.getByText("Daily at 02:00 (Asia/Shanghai)")).toBeInTheDocument();
     } finally {
       await act(async () => {
         await i18n.changeLanguage("zh");
@@ -1287,7 +1352,7 @@ describe("TasksPage", () => {
     const card = screen.getByRole("article", { name: "手动同步" });
     await user.click(within(card).getByRole("button", { name: /^(立即备份|立即执行)$/ }));
 
-    expect(triggerTaskMock).toHaveBeenCalledWith(102, expect.any(Function));
+    expect(triggerTaskMock).toHaveBeenCalledWith(102, expect.any(Function), { revision: "102", policyRevision: "202" });
     expect((triggerTaskMock.mock.calls[0]?.[1] as () => boolean)()).toBe(true);
   });
 
@@ -1308,7 +1373,7 @@ describe("TasksPage", () => {
 
     await user.click(within(screen.getByRole("article", { name: "手动同步" })).getByRole("button", { name: /^(立即备份|立即执行)$/ }));
 
-    expect(triggerTaskMock).toHaveBeenCalledWith(102, expect.any(Function));
+    expect(triggerTaskMock).toHaveBeenCalledWith(102, expect.any(Function), { revision: "102", policyRevision: "202" });
     expect((triggerTaskMock.mock.calls[0]?.[1] as () => boolean)()).toBe(true);
     await waitFor(() => expect(toast.success).toHaveBeenCalledWith(i18n.t("tasks.admittedRun", { id: 102, runId: 26 }), expect.objectContaining({ action: expect.anything() })));
     expect(screen.getByText(i18n.t("tasks.triggerPrerequisiteNotice"))).toBeInTheDocument();
@@ -1324,15 +1389,82 @@ describe("TasksPage", () => {
   });
 
   it.each(["admin", "operator", "viewer"] as const)("keeps remediation scoped to the failed task for %s", (role) => {
-    createContext({ policies: [{ id: 1, appCredentialId: 5 }] });
+    createContext({
+      policies: [{ id: 1, appCredentialId: 5 }],
+      tasks: [taskFixture({
+        id: 101,
+        name: "每日备份任务",
+        policyId: 1,
+        nodeId: 1,
+        status: "failed",
+        lastError: "SSH 连接失败: dial tcp 10.0.0.1:22",
+      })],
+    });
     authRef.current = { ...authRef.current, role };
     render(<MemoryRouter initialEntries={["/app/tasks?taskIds=101"]}><TasksPage /></MemoryRouter>);
     const task = within(screen.getByRole("article", { name: "每日备份任务" }));
     expect(task.getByRole("link", { name: "排查此节点的连接" })).toHaveAttribute("href", "/app/nodes?nodeId=1&returnTask=101");
+    expect(task.queryByRole("button", { name: i18n.t("tasks.viewFailureHistory") })).not.toBeInTheDocument();
     expect(task.getByRole("link", { name: i18n.t("tasks.viewPolicy") })).toHaveAttribute("href", "/app/policies?policyId=1&returnTask=101");
     const credential = task.queryByRole("link", { name: "应用凭据 #5" });
     if (role === "admin") expect(credential).toHaveAttribute("href", "/app/credentials?credentialId=5&returnTask=101");
     else expect(credential).toBeNull();
+  });
+
+  it.each(["zh", "en"] as const)("offers run history without raw error or node link for an unrecognized failure in %s", async (language) => {
+    const user = userEvent.setup();
+    const rawError = "open /secret/sqlite.db: no such file";
+    try {
+      await i18n.changeLanguage(language);
+      createContext({
+        policies: [{ id: 1, appCredentialId: 5 }],
+        tasks: [taskFixture({
+          id: 101,
+          name: "SQLite 组合任务",
+          policyId: 1,
+          nodeId: 1,
+          status: "failed",
+          lastError: rawError,
+        })],
+      });
+      nodesRef.current = { ...nodesRef.current, nodes: [], nodesError: "nodes down" };
+      render(<MemoryRouter><TasksPage /></MemoryRouter>);
+      const task = within(screen.getByRole("article", { name: "SQLite 组合任务" }));
+      expect(task.getByText(i18n.t("taskErrors.unknown"))).toBeInTheDocument();
+      expect(task.queryByText(rawError)).not.toBeInTheDocument();
+      expect(task.queryByText(/\/secret\/sqlite\.db/)).not.toBeInTheDocument();
+      expect(task.queryByRole("link", { name: i18n.t("accessRecovery.troubleshoot") })).not.toBeInTheDocument();
+      expect(task.getByRole("link", { name: i18n.t("tasks.viewPolicy") })).toHaveAttribute("href", "/app/policies?policyId=1&returnTask=101");
+      expect(task.getByRole("link", { name: i18n.t("accessRecovery.credential", { id: 5 }) })).toHaveAttribute("href", "/app/credentials?credentialId=5&returnTask=101");
+
+      const historyBtn = task.getByRole("button", { name: i18n.t("tasks.viewFailureHistory") });
+      await user.click(historyBtn);
+      const dialog = await screen.findByRole("dialog");
+      expect(within(dialog).getByTestId("task-run-history")).toBeInTheDocument();
+      await user.keyboard("{Escape}");
+      await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+      await waitFor(() => expect(historyBtn).toHaveFocus());
+    } finally {
+      await i18n.changeLanguage("zh");
+    }
+  });
+
+  it("shows node link only for classified SSH auth errors and neither link for disk space errors", () => {
+    createContext({
+      tasks: [
+        taskFixture({ id: 101, name: "认证失败任务", nodeId: 1, status: "failed", lastError: "SSH 认证失败: key rejected" }),
+        taskFixture({ id: 102, name: "空间不足任务", nodeId: 2, status: "failed", lastError: "目标目录可用空间不足: 10MB" }),
+      ],
+    });
+    render(<MemoryRouter><TasksPage /></MemoryRouter>);
+
+    const authCard = within(screen.getByRole("article", { name: "认证失败任务" }));
+    expect(authCard.getByRole("link", { name: "排查此节点的连接" })).toHaveAttribute("href", "/app/nodes?nodeId=1&returnTask=101");
+    expect(authCard.queryByRole("button", { name: i18n.t("tasks.viewFailureHistory") })).not.toBeInTheDocument();
+
+    const diskCard = within(screen.getByRole("article", { name: "空间不足任务" }));
+    expect(diskCard.queryByRole("link", { name: "排查此节点的连接" })).not.toBeInTheDocument();
+    expect(diskCard.queryByRole("button", { name: i18n.t("tasks.viewFailureHistory") })).not.toBeInTheDocument();
   });
   it("offers account security when a protected trigger needs two-factor enrollment", async () => {
     authRef.current.totpEnabled = false;
@@ -1398,6 +1530,9 @@ describe("TasksPage", () => {
     expect(confirmMock).toHaveBeenCalledWith(expect.objectContaining({
       title: "批量触发任务",
       description: expect.stringContaining("手动同步 (#102)"),
+    }));
+    expect(confirmMock).toHaveBeenCalledWith(expect.objectContaining({
+      description: expect.stringMatching(/共 2 个任务，涉及 \d 个节点；每个任务按当前配置完整运行一次/),
     }));
     expect(withStepUpMock).toHaveBeenCalledTimes(1);
     expect(useStepUpActionMock).toHaveBeenCalledWith(
@@ -1667,7 +1802,7 @@ describe("TasksPage", () => {
     render(<MemoryRouter><TasksPage /></MemoryRouter>);
 
     await openTaskMoreMenu(user, name);
-    await user.click(await screen.findByRole("menuitem", { name: "多版本恢复点…" }));
+    await user.click(await screen.findByRole("menuitem", { name: "保留多个版本…" }));
     expect(screen.getByTestId("rsync-versioning-dialog")).toHaveTextContent("601");
   });
 
@@ -1686,7 +1821,11 @@ describe("TasksPage", () => {
     for (const task of [remote, local, remoteTarget]) {
       await openTaskMoreMenu(user, task.name);
       expect(await screen.findByRole("menuitem", { name: "查看备份文件" })).toBeInTheDocument();
-      expect(screen.queryByRole("menuitem", { name: "多版本恢复点…" })).not.toBeInTheDocument();
+      const entry = screen.getByRole("menuitem", { name: "保留多个版本…" });
+      expect(entry).toHaveAttribute("aria-disabled", "true");
+      expect(entry).toHaveAccessibleDescription(i18n.t("tasks.versioningUnavailable.unsupported"));
+      await user.click(entry);
+      expect(screen.queryByTestId("rsync-versioning-dialog")).not.toBeInTheDocument();
       await user.keyboard("{Escape}");
     }
   });
@@ -1737,7 +1876,7 @@ describe("TasksPage", () => {
 
     expect(screen.getByText("已就绪")).toBeInTheDocument();
     await openTaskMoreMenu(user, "Rclone 归档任务");
-    await user.click(await screen.findByRole("menuitem", { name: "多版本恢复点…" }));
+    await user.click(await screen.findByRole("menuitem", { name: "保留多个版本…" }));
     expect(screen.getByTestId("rclone-versioning-dialog")).toHaveTextContent("611");
   });
 
@@ -1788,11 +1927,11 @@ describe("TasksPage", () => {
 
     const table = screen.getByRole("table");
     await openTaskMoreMenu(user, "Rclone 列表任务", table);
-    await user.click(await screen.findByRole("menuitem", { name: "多版本恢复点…" }));
+    await user.click(await screen.findByRole("menuitem", { name: "保留多个版本…" }));
     expect(screen.getByTestId("rclone-versioning-dialog")).toHaveTextContent("612");
   });
 
-  it("非管理员不会看到 Rsync 版本化迁移操作", async () => {
+  it("非管理员看到 Rsync 多版本需要管理员，不能打开", async () => {
     authRef.current = {
       token: "test-token",
       username: "operator",
@@ -1834,10 +1973,14 @@ describe("TasksPage", () => {
     );
 
     await openTaskMoreMenu(user, "受限 Rsync 任务");
-    expect(screen.queryByRole("menuitem", { name: "多版本恢复点…" })).not.toBeInTheDocument();
+    const entry = await screen.findByRole("menuitem", { name: "保留多个版本…" });
+    expect(entry).toHaveAttribute("aria-disabled", "true");
+    expect(entry).toHaveAccessibleDescription(i18n.t("tasks.versioningUnavailable.admin"));
+    await user.click(entry);
+    expect(screen.queryByTestId("rsync-versioning-dialog")).not.toBeInTheDocument();
   });
 
-  it("非管理员不会看到 Rclone 版本化管理操作", async () => {
+  it("非管理员看到 Rclone 多版本需要管理员，不能打开", async () => {
     authRef.current = {
       token: "test-token",
       username: "operator",
@@ -1888,7 +2031,11 @@ describe("TasksPage", () => {
     );
 
     await openTaskMoreMenu(user, "受限 Rclone 任务");
-    expect(screen.queryByRole("menuitem", { name: "多版本恢复点…" })).not.toBeInTheDocument();
+    const entry = await screen.findByRole("menuitem", { name: "保留多个版本…" });
+    expect(entry).toHaveAttribute("aria-disabled", "true");
+    expect(entry).toHaveAccessibleDescription(i18n.t("tasks.versioningUnavailable.admin"));
+    await user.click(entry);
+    expect(screen.queryByTestId("rclone-versioning-dialog")).not.toBeInTheDocument();
   });
 
   it("缺少安全 publication 摘要时隐藏旧 Rsync 恢复入口", async () => {
@@ -2034,11 +2181,11 @@ describe("TasksPage", () => {
     expect(pauseTask).toHaveBeenCalledWith(102, undefined);
 
     await user.click(screen.getByRole("button", { name: "重试" }));
-    expect(retryTask).toHaveBeenCalledWith(101, expect.any(Function));
+    expect(retryTask).toHaveBeenCalledWith(101, expect.any(Function), { revision: "101", policyRevision: "201" });
     expect((retryTask.mock.calls[0]?.[1] as () => boolean)()).toBe(true);
 
     await user.click(within(screen.getByRole("article", { name: "手动同步" })).getByRole("button", { name: /^(立即备份|立即执行)$/ }));
-    expect(triggerTask).toHaveBeenCalledWith(102, expect.any(Function));
+    expect(triggerTask).toHaveBeenCalledWith(102, expect.any(Function), { revision: "102", policyRevision: "202" });
     expect((triggerTask.mock.calls[0]?.[1] as () => boolean)()).toBe(true);
     expect(apiClientMock.requestTaskBatchTriggerCredentialGrant).not.toHaveBeenCalled();
   });
@@ -2375,7 +2522,7 @@ describe("TasksPage", () => {
 
     await user.click(within(screen.getByRole("article", { name: "手动同步" })).getByRole("button", { name: /^(立即备份|立即执行)$/ }));
     expect(triggerTask).toHaveBeenCalledTimes(1);
-    expect(triggerTask).toHaveBeenCalledWith(102, expect.any(Function));
+    expect(triggerTask).toHaveBeenCalledWith(102, expect.any(Function), { revision: "102", policyRevision: "202" });
     const triggerIsCurrent = triggerTask.mock.calls[0]?.[1] as () => boolean;
     expect(triggerIsCurrent()).toBe(true);
 
@@ -2416,16 +2563,46 @@ describe("TasksPage", () => {
     expect(cancelPendingMock).toHaveBeenCalled();
   });
 
-  it("shows em-dash in stat cards and hero meta during initial loading and initial error", () => {
+  it("shows em-dash in stat cards and hides filter summary during initial loading and initial error", () => {
     createContext({ tasks: [], tasksLoading: true, tasksLoaded: false, tasksError: null });
     const view = render(<MemoryRouter><TasksPage /></MemoryRouter>);
-    expect(screen.getByText("总计 —")).toBeInTheDocument();
     expect(screen.getAllByText("—").length).toBeGreaterThanOrEqual(5);
+    expect(screen.queryByText(/总计/)).not.toBeInTheDocument();
+    expect(screen.queryByText("已选 0")).not.toBeInTheDocument();
+    expect(screen.queryByText(/当前筛选/)).not.toBeInTheDocument();
 
     createContext({ tasks: [], tasksLoading: false, tasksLoaded: true, tasksError: "网络错误" });
     view.rerender(<MemoryRouter><TasksPage /></MemoryRouter>);
-    expect(screen.getByText("总计 —")).toBeInTheDocument();
+    expect(screen.getAllByText("—").length).toBeGreaterThanOrEqual(5);
+    expect(screen.queryByText(/当前筛选/)).not.toBeInTheDocument();
     expect(screen.getByRole("alert")).toHaveTextContent("网络错误");
+
+    createContext({
+      tasks: [taskFixture({ id: 1, name: "已有任务" })],
+      tasksLoading: true,
+      tasksLoaded: true,
+      tasksError: null,
+    });
+    view.rerender(<MemoryRouter><TasksPage /></MemoryRouter>);
+    expect(screen.getByText("当前筛选 1 / 1 条任务")).toBeInTheDocument();
+
+    createContext({
+      tasks: [taskFixture({ id: 1, name: "已有任务" })],
+      tasksLoading: false,
+      tasksLoaded: true,
+      tasksError: "刷新失败",
+    });
+    view.rerender(<MemoryRouter><TasksPage /></MemoryRouter>);
+    expect(screen.getByText("当前筛选 1 / 1 条任务")).toBeInTheDocument();
+  });
+
+  it("distinguishes empty task inventory from filtered empty results", () => {
+    createContext({ tasks: [], tasksLoading: false, tasksLoaded: true, tasksError: null });
+    render(<MemoryRouter><TasksPage /></MemoryRouter>);
+    expect(screen.getByText("还没有任务")).toBeInTheDocument();
+    expect(screen.getByText("当前筛选 0 / 0 条任务")).toBeInTheDocument();
+    expect(screen.queryByText("没有符合条件的任务")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "重置筛选" })).not.toBeInTheDocument();
   });
 
   it("supports clickable stat cards as quick-filter toggles and clears on second click", async () => {
@@ -2504,7 +2681,7 @@ describe("TasksPage", () => {
     expect(screen.getByText(/另有 20 个已选任务当前被筛选、分页或折叠隐藏/)).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "仅保留当前可见" }));
-    expect(screen.getByText("已选 0")).toBeInTheDocument();
+    expect(screen.queryByText("已选 0")).not.toBeInTheDocument();
   });
 
   it("handles partial and zero-success batch trigger results accurately", async () => {
@@ -2578,7 +2755,15 @@ describe("TasksPage", () => {
     // Task 203 shows Stop button even though status === "success" (active restore run)
     const stopBtn = screen.getByRole("button", { name: "停止" });
     await user.click(stopBtn);
-    expect(cancelTask).toHaveBeenCalledWith(203);
+    expect(confirmMock).toHaveBeenCalledWith({
+      title: "停止当前执行？",
+      description: "将停止「恢复任务C」（#203）正在进行和已排队的执行，本次已写入的内容可能不完整。定时计划不变。",
+      cancelText: "继续运行",
+      confirmText: "停止执行",
+      tone: "destructive",
+    });
+    await waitFor(() => expect(cancelTask).toHaveBeenCalledWith(203));
+    expect(cancelTask).toHaveBeenCalledTimes(1);
     expect(toast.success).toHaveBeenCalledWith("已请求取消任务 #203。");
     expect(refreshTasks).toHaveBeenCalledTimes(1);
     expect(within(screen.getByRole("article", { name: "恢复任务C" })).getByText("2026-04-01 02:00:00")).toBeInTheDocument();
@@ -2756,7 +2941,7 @@ describe("TasksPage", () => {
     fireEvent.click(triggerButtons[0]); // Task 303
     fireEvent.click(triggerButtons[0]); // Task 303 same tick
     expect(triggerTask).toHaveBeenCalledTimes(1);
-    expect(triggerTask).toHaveBeenCalledWith(303, expect.any(Function));
+    expect(triggerTask).toHaveBeenCalledWith(303, expect.any(Function), { revision: "100", policyRevision: "200" });
 
     // Selecting ONLY in-flight Task 303 and clicking Batch Trigger rejects overlapping trigger
     await user.click(screen.getByRole("checkbox", { name: "选择任务 任务丙" }));
@@ -2864,7 +3049,7 @@ describe("TasksPage", () => {
     // Verify exact parity between each stat card count and filtered list count
     const checks: Array<{ pattern: RegExp; expectedCount: number }> = [
       { pattern: /待执行.*1/, expectedCount: 1 },
-      { pattern: /运行中.*1/, expectedCount: 1 },
+      { pattern: /运行中或排队.*1/, expectedCount: 1 },
       { pattern: /成功.*1/, expectedCount: 1 },
       { pattern: /异常 \/ 失败.*2/, expectedCount: 2 },
       { pattern: /已暂停.*3/, expectedCount: 3 },
@@ -2942,7 +3127,7 @@ describe("TasksPage", () => {
 
     // 1. Live task updates inside open Rsync versioning dialog
     await openTaskMoreMenu(user, "实时Rsync");
-    await user.click(await screen.findByRole("menuitem", { name: "多版本恢复点…" }));
+    await user.click(await screen.findByRole("menuitem", { name: "保留多个版本…" }));
     expect(screen.getByTestId("rsync-live-enabled")).toHaveTextContent("true");
     expect(screen.getByTestId("rsync-preview-disabled")).toHaveTextContent("false");
 
@@ -2974,7 +3159,7 @@ describe("TasksPage", () => {
 
     // 3. Live task updates inside open Rclone versioning dialog and focus return via onCloseAutoFocus
     const rcloneTrigger = await openTaskMoreMenu(user, "实时Rclone");
-    await user.click(await screen.findByRole("menuitem", { name: "多版本恢复点…" }));
+    await user.click(await screen.findByRole("menuitem", { name: "保留多个版本…" }));
     expect(screen.getByTestId("rclone-live-enabled")).toHaveTextContent("true");
     createContext({
       tasks: [
@@ -3061,6 +3246,42 @@ describe("TasksPage", () => {
     expect(screen.getByRole("checkbox", { name: "选择任务 任务丙" })).toBeChecked();
     expect(screen.getByText("已选 2")).toBeInTheDocument();
   });
+  it("hands an eligible task from its editor to version setup and returns focus to the same control", async () => {
+    const user = userEvent.setup();
+    const unsupported = legacyRsyncTask(802, "不符合条件");
+    createContext({ tasks: [
+      legacyRsyncTask(801, "可设多版本"),
+      { ...unsupported, rsyncPublication: { ...unsupported.rsyncPublication, localVersioningSupported: false } },
+    ] });
+    render(<MemoryRouter><TasksPage /></MemoryRouter>);
+
+    const more = await openTaskMoreMenu(user, "可设多版本");
+    await user.click(await screen.findByRole("menuitem", { name: "编辑任务" }));
+    await user.click(await screen.findByRole("button", { name: "mock manage versions" }));
+    expect(screen.queryByTestId("edit-dialog")).not.toBeInTheDocument();
+    expect(screen.getByTestId("rsync-versioning-dialog")).toHaveTextContent("801");
+    await user.click(screen.getByRole("button", { name: "mock close versioning" }));
+    expect(more).toHaveFocus();
+
+    await openTaskMoreMenu(user, "不符合条件");
+    await user.click(await screen.findByRole("menuitem", { name: "编辑任务" }));
+    await screen.findByTestId("edit-dialog");
+    expect(screen.queryByRole("button", { name: "mock manage versions" })).not.toBeInTheDocument();
+  });
+
+  it("names what a rerun covers and the tasks it also starts", async () => {
+    createContext({ tasks: [
+      legacyRsyncTask(811, "上游", { status: "failed" }),
+      taskFixture({ id: 812, name: "会触发", dependsOnTaskId: 811 }),
+      taskFixture({ id: 813, name: "已暂停", dependsOnTaskId: 811, enabled: false }),
+    ] });
+    render(<MemoryRouter><TasksPage /></MemoryRouter>);
+    const retry = within(screen.getByRole("article", { name: "上游" })).getByRole("button", { name: "重试" });
+    expect(retry).toHaveAccessibleDescription(
+      "将在 node-prod-1 上按当前配置完整运行一次。 会更新现有副本。 成功或带警告完成后，还可能按顺序触发下游任务链：会触发 (#812)。",
+    );
+  });
+
   it("allows ordinary backup after failure without TOTP and keeps failed downstream waiting", async () => {
     authRef.current.totpEnabled = false;
     const triggerTask = vi.fn().mockResolvedValue(undefined);
@@ -3073,7 +3294,7 @@ describe("TasksPage", () => {
     render(<MemoryRouter><TasksPage /></MemoryRouter>);
     await openTaskMoreMenu(user, "失败备份");
     await user.click(await screen.findByRole("menuitem", { name: i18n.t("tasks.runCurrentConfiguration") }));
-    expect(triggerTask).toHaveBeenCalledWith(301, expect.any(Function));
+    expect(triggerTask).toHaveBeenCalledWith(301, expect.any(Function), { revision: "100", policyRevision: "200" });
     expect(screen.getByRole("button", { name: "重试" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "等待前置" })).toBeDisabled();
     expect(retryTask).not.toHaveBeenCalled();
@@ -3199,10 +3420,11 @@ describe("TasksPage", () => {
 
   it("does not refresh or announce a stop after the acting identity changes", async () => {
     const pendingCancel = createDeferred<void>();
+    const cancelTask = vi.fn().mockReturnValue(pendingCancel.promise);
     const refreshTasks = vi.fn().mockResolvedValue(undefined);
     createContext({
       refreshTasks,
-      cancelTask: vi.fn().mockReturnValue(pendingCancel.promise),
+      cancelTask,
       tasks: [taskFixture({ id: 203, name: "运行任务", status: "running", hasActiveRun: true })],
     });
     const user = userEvent.setup();
@@ -3210,11 +3432,345 @@ describe("TasksPage", () => {
     refreshTasks.mockClear();
     vi.mocked(toast.success).mockClear();
     await user.click(screen.getByRole("button", { name: "停止" }));
+    await waitFor(() => expect(cancelTask).toHaveBeenCalledWith(203));
     authRef.current.role = "viewer";
     view.rerender(<MemoryRouter><TasksPage /></MemoryRouter>);
     await act(async () => pendingCancel.resolve());
     expect(refreshTasks).not.toHaveBeenCalled();
     expect(toast.success).not.toHaveBeenCalled();
+  });
+
+  it("guards stop confirmation against cancel, duplicates, and late state or identity changes", async () => {
+    const cancelTask = vi.fn().mockResolvedValue(undefined);
+    const pauseTask = vi.fn().mockResolvedValue(undefined);
+    const updateTask = vi.fn().mockResolvedValue(undefined);
+    const runningTask = taskFixture({
+      id: 203,
+      name: "运行中手动任务",
+      status: "running",
+      hasActiveRun: true,
+      activeStartedAtIso: "2026-04-01T01:00:00Z",
+    });
+    createContext({ cancelTask, pauseTask, updateTask, tasks: [runningTask] });
+    const user = userEvent.setup();
+    const view = render(<MemoryRouter><TasksPage /></MemoryRouter>);
+    vi.mocked(toast.error).mockClear();
+
+    // Unscheduled task omits schedule-unchanged sentence; declining sends no request.
+    confirmMock.mockResolvedValueOnce(false);
+    await user.click(screen.getByRole("button", { name: "停止" }));
+    expect(confirmMock).toHaveBeenCalledWith({
+      title: "停止当前执行？",
+      description: "将停止「运行中手动任务」（#203）正在进行和已排队的执行，本次已写入的内容可能不完整。",
+      cancelText: "继续运行",
+      confirmText: "停止执行",
+      tone: "destructive",
+    });
+    expect(cancelTask).not.toHaveBeenCalled();
+
+    // Duplicate clicks while confirmation is open only trigger one dialog.
+    const pendingConfirm = createDeferred<boolean>();
+    confirmMock.mockClear();
+    confirmMock.mockImplementationOnce(() => pendingConfirm.promise);
+    const stopBtn = screen.getByRole("button", { name: "停止" });
+    await user.click(stopBtn);
+    await user.click(stopBtn);
+    expect(confirmMock).toHaveBeenCalledTimes(1);
+
+    // Task finishing before confirmation aborts cancel with actionChanged toast.
+    tasksRef.current.tasks = [{ ...runningTask, status: "success", hasActiveRun: false }];
+    view.rerender(<MemoryRouter><TasksPage /></MemoryRouter>);
+    await act(async () => pendingConfirm.resolve(true));
+    expect(cancelTask).not.toHaveBeenCalled();
+    expect(toast.error).toHaveBeenCalledWith(i18n.t("tasks.actionChanged"));
+
+    // Replacing activeStartedAtIso with a different run aborts cancel.
+    tasksRef.current.tasks = [runningTask];
+    view.rerender(<MemoryRouter><TasksPage /></MemoryRouter>);
+    vi.mocked(toast.error).mockClear();
+    const replacedConfirm = createDeferred<boolean>();
+    confirmMock.mockImplementationOnce(() => replacedConfirm.promise);
+    await user.click(screen.getByRole("button", { name: "停止" }));
+    tasksRef.current.tasks = [{ ...runningTask, activeStartedAtIso: "2026-04-01T02:00:00Z" }];
+    view.rerender(<MemoryRouter><TasksPage /></MemoryRouter>);
+    await act(async () => replacedConfirm.resolve(true));
+    expect(cancelTask).not.toHaveBeenCalled();
+    expect(toast.error).toHaveBeenCalledWith(i18n.t("tasks.actionChanged"));
+
+    // Identity change while confirmation is open aborts cancel without error toast.
+    tasksRef.current.tasks = [runningTask];
+    view.rerender(<MemoryRouter><TasksPage /></MemoryRouter>);
+    vi.mocked(toast.error).mockClear();
+    const identityConfirm = createDeferred<boolean>();
+    confirmMock.mockImplementationOnce(() => identityConfirm.promise);
+    await user.click(screen.getByRole("button", { name: "停止" }));
+    authRef.current.role = "viewer";
+    view.rerender(<MemoryRouter><TasksPage /></MemoryRouter>);
+    await act(async () => identityConfirm.resolve(true));
+    expect(cancelTask).not.toHaveBeenCalled();
+    expect(toast.error).not.toHaveBeenCalled();
+
+    // Missing initial activeStartedAtIso still proceeds when a timestamp arrives later, and list view cancels once.
+    authRef.current.role = "admin";
+    window.localStorage.setItem("xirang.tasks.view", JSON.stringify("list"));
+    const untimestamped = taskFixture({ id: 204, name: "列表运行任务", status: "running", hasActiveRun: true });
+    createContext({ cancelTask, pauseTask, updateTask, tasks: [untimestamped] });
+    view.unmount();
+    const listView = render(<MemoryRouter><TasksPage /></MemoryRouter>);
+    const listConfirm = createDeferred<boolean>();
+    confirmMock.mockImplementationOnce(() => listConfirm.promise);
+    const table = screen.getByRole("table");
+    await user.click(within(table).getByRole("button", { name: "停止" }));
+    tasksRef.current.tasks = [{ ...untimestamped, activeStartedAtIso: "2026-04-01T03:00:00Z" }];
+    listView.rerender(<MemoryRouter><TasksPage /></MemoryRouter>);
+    await act(async () => listConfirm.resolve(true));
+    await waitFor(() => expect(cancelTask).toHaveBeenCalledWith(204));
+    expect(cancelTask).toHaveBeenCalledTimes(1);
+    expect(pauseTask).not.toHaveBeenCalled();
+    expect(updateTask).not.toHaveBeenCalled();
+  });
+
+  it("renders queued-only state, distinguishes missing/false and mixed active across grid and list, and enforces viewer role", () => {
+    const queuedOnly = taskFixture({
+      id: 205,
+      name: "排队定时任务",
+      status: "failed",
+      lastError: "旧错误",
+      verifyStatus: "failed",
+      hasActiveRun: false,
+      hasQueuedExecution: true,
+      cronSpec: "0 2 * * *",
+      nextRunAt: "2026-04-02 02:00:00",
+      lastFinishedAt: "2026-04-01 02:00:00",
+      lastFinishedRunId: 24,
+      lastFinishedStatus: "failed",
+    });
+    const oldPending = taskFixture({ id: 206, name: "旧待执行任务", status: "pending", hasActiveRun: false });
+    const falsePending = taskFixture({ id: 207, name: "非排队任务", status: "pending", hasActiveRun: false, hasQueuedExecution: false });
+    const mixedActive = taskFixture({
+      id: 208,
+      name: "混合运行任务",
+      status: "failed",
+      hasActiveRun: true,
+      activeRunStatus: "running",
+      hasQueuedExecution: true,
+      activeProgress: 35,
+    });
+    createContext({ tasks: [queuedOnly, oldPending, falsePending, mixedActive] });
+
+    const assertView = (containerFor: (name: string) => HTMLElement, isList: boolean) => {
+      const queuedEl = containerFor("排队定时任务");
+      expect(within(queuedEl).getByText("等待执行")).toBeInTheDocument();
+      expect(within(queuedEl).queryByRole("progressbar")).not.toBeInTheDocument();
+      expect(within(queuedEl).queryByText("旧错误")).not.toBeInTheDocument();
+      expect(within(queuedEl).getByText("2026-04-02 02:00:00")).toBeInTheDocument();
+      expect(within(queuedEl).getByRole("button", { name: "停止" })).toBeInTheDocument();
+      expect(within(queuedEl).queryByRole("button", { name: /^(立即备份|立即执行|重试)$/ })).not.toBeInTheDocument();
+      if (isList) expect(queuedEl).not.toHaveAttribute("data-failed");
+
+      for (const idleName of ["旧待执行任务", "非排队任务"]) {
+        const idleEl = containerFor(idleName);
+        expect(within(idleEl).getByText("待执行")).toBeInTheDocument();
+        expect(within(idleEl).queryByText("等待执行")).not.toBeInTheDocument();
+        expect(within(idleEl).getByRole("button", { name: /^(立即备份|立即执行)$/ })).toBeInTheDocument();
+        expect(within(idleEl).queryByRole("button", { name: "停止" })).not.toBeInTheDocument();
+      }
+
+      const mixedEl = containerFor("混合运行任务");
+      expect(within(mixedEl).getByText("执行中")).toBeInTheDocument();
+      expect(within(mixedEl).queryByText("等待执行")).not.toBeInTheDocument();
+      expect(within(mixedEl).getByRole("progressbar")).toHaveAttribute("aria-valuenow", "35");
+      expect(within(mixedEl).getByRole("button", { name: "停止" })).toBeInTheDocument();
+    };
+
+    const gridView = render(<MemoryRouter><TasksPage /></MemoryRouter>);
+    assertView((name) => screen.getByRole("article", { name }), false);
+    gridView.unmount();
+
+    window.localStorage.setItem("xirang.tasks.view", JSON.stringify("list"));
+    const listView = render(<MemoryRouter><TasksPage /></MemoryRouter>);
+    assertView((name) => within(screen.getByRole("table")).getByText(name).closest("tr")!, true);
+    listView.unmount();
+
+    authRef.current.role = "viewer";
+    const viewerList = render(<MemoryRouter><TasksPage /></MemoryRouter>);
+    expect(within(screen.getByRole("table")).queryByRole("button", { name: "停止" })).not.toBeInTheDocument();
+    viewerList.unmount();
+
+    window.localStorage.setItem("xirang.tasks.view", JSON.stringify("cards"));
+    render(<MemoryRouter><TasksPage /></MemoryRouter>);
+    expect(screen.queryByRole("button", { name: "停止" })).not.toBeInTheDocument();
+  });
+
+  it("guards queued-only cancel against transition to running, active pending, cleared, and identity change, and keeps mixed active on stopConfirm", async () => {
+    const cancelTask = vi.fn().mockResolvedValue(undefined);
+    const pauseTask = vi.fn().mockResolvedValue(undefined);
+    const updateTask = vi.fn().mockResolvedValue(undefined);
+    const refreshTasks = vi.fn().mockResolvedValue(undefined);
+    const queuedTask = taskFixture({
+      id: 205,
+      name: "排队任务",
+      status: "success",
+      hasActiveRun: false,
+      hasQueuedExecution: true,
+    });
+    createContext({ cancelTask, pauseTask, updateTask, refreshTasks, tasks: [queuedTask] });
+    const user = userEvent.setup();
+    const view = render(<MemoryRouter><TasksPage /></MemoryRouter>);
+    vi.mocked(toast.error).mockClear();
+
+    // Unscheduled queued-only omits schedule-unchanged sentence; declining sends nothing.
+    confirmMock.mockResolvedValueOnce(false);
+    await user.click(screen.getByRole("button", { name: "停止" }));
+    expect(confirmMock).toHaveBeenCalledWith({
+      title: "取消排队中的执行？",
+      description: "「排队任务」（#205）尚未开始，将取消已排队的执行。",
+      cancelText: "保留排队",
+      confirmText: "取消执行",
+      tone: "destructive",
+    });
+    expect(cancelTask).not.toHaveBeenCalled();
+
+    // queue -> running aborts with actionChanged.
+    const toRunningConfirm = createDeferred<boolean>();
+    confirmMock.mockImplementationOnce(() => toRunningConfirm.promise);
+    await user.click(screen.getByRole("button", { name: "停止" }));
+    tasksRef.current.tasks = [{ ...queuedTask, hasQueuedExecution: false, hasActiveRun: true, activeRunStatus: "running" }];
+    view.rerender(<MemoryRouter><TasksPage /></MemoryRouter>);
+    await act(async () => toRunningConfirm.resolve(true));
+    expect(cancelTask).not.toHaveBeenCalled();
+    expect(toast.error).toHaveBeenCalledWith(i18n.t("tasks.actionChanged"));
+
+    // queued-only -> active pending TaskRun aborts with actionChanged.
+    tasksRef.current.tasks = [queuedTask];
+    view.rerender(<MemoryRouter><TasksPage /></MemoryRouter>);
+    vi.mocked(toast.error).mockClear();
+    const toPendingRunConfirm = createDeferred<boolean>();
+    confirmMock.mockImplementationOnce(() => toPendingRunConfirm.promise);
+    await user.click(screen.getByRole("button", { name: "停止" }));
+    tasksRef.current.tasks = [{ ...queuedTask, hasQueuedExecution: false, hasActiveRun: true, activeRunStatus: "pending" }];
+    view.rerender(<MemoryRouter><TasksPage /></MemoryRouter>);
+    await act(async () => toPendingRunConfirm.resolve(true));
+    expect(cancelTask).not.toHaveBeenCalled();
+    expect(toast.error).toHaveBeenCalledWith(i18n.t("tasks.actionChanged"));
+
+    // queued-only -> cleared aborts with actionChanged.
+    tasksRef.current.tasks = [queuedTask];
+    view.rerender(<MemoryRouter><TasksPage /></MemoryRouter>);
+    vi.mocked(toast.error).mockClear();
+    const clearedConfirm = createDeferred<boolean>();
+    confirmMock.mockImplementationOnce(() => clearedConfirm.promise);
+    await user.click(screen.getByRole("button", { name: "停止" }));
+    tasksRef.current.tasks = [{ ...queuedTask, hasQueuedExecution: false, hasActiveRun: false }];
+    view.rerender(<MemoryRouter><TasksPage /></MemoryRouter>);
+    await act(async () => clearedConfirm.resolve(true));
+    expect(cancelTask).not.toHaveBeenCalled();
+    expect(toast.error).toHaveBeenCalledWith(i18n.t("tasks.actionChanged"));
+
+    // Identity change during confirm aborts silently.
+    tasksRef.current.tasks = [queuedTask];
+    view.rerender(<MemoryRouter><TasksPage /></MemoryRouter>);
+    vi.mocked(toast.error).mockClear();
+    const identityConfirm = createDeferred<boolean>();
+    confirmMock.mockImplementationOnce(() => identityConfirm.promise);
+    await user.click(screen.getByRole("button", { name: "停止" }));
+    authRef.current.role = "viewer";
+    view.rerender(<MemoryRouter><TasksPage /></MemoryRouter>);
+    await act(async () => identityConfirm.resolve(true));
+    expect(cancelTask).not.toHaveBeenCalled();
+    expect(toast.error).not.toHaveBeenCalled();
+
+    // Mixed active keeps stopConfirm copy.
+    authRef.current.role = "admin";
+    const mixedTask = taskFixture({
+      id: 208,
+      name: "混合运行任务",
+      status: "failed",
+      hasActiveRun: true,
+      activeRunStatus: "running",
+      hasQueuedExecution: true,
+      cronSpec: "0 2 * * *",
+    });
+    createContext({ cancelTask, pauseTask, updateTask, refreshTasks, tasks: [mixedTask] });
+    view.unmount();
+    const mixedView = render(<MemoryRouter><TasksPage /></MemoryRouter>);
+    confirmMock.mockResolvedValueOnce(false);
+    await user.click(screen.getByRole("button", { name: "停止" }));
+    expect(confirmMock).toHaveBeenLastCalledWith({
+      title: "停止当前执行？",
+      description: "将停止「混合运行任务」（#208）正在进行和已排队的执行，本次已写入的内容可能不完整。定时计划不变。",
+      cancelText: "继续运行",
+      confirmText: "停止执行",
+      tone: "destructive",
+    });
+
+    // Confirmed queued-only in list view cancels once and refreshes once without pause/update.
+    mixedView.unmount();
+    window.localStorage.setItem("xirang.tasks.view", JSON.stringify("list"));
+    const queuedCronList = taskFixture({
+      id: 209,
+      name: "列表排队任务",
+      status: "failed",
+      hasActiveRun: false,
+      hasQueuedExecution: true,
+      cronSpec: "0 2 * * *",
+      nextRunAt: "2026-04-02 02:00:00",
+    });
+    createContext({ cancelTask, pauseTask, updateTask, refreshTasks, tasks: [queuedCronList] });
+    render(<MemoryRouter><TasksPage /></MemoryRouter>);
+    refreshTasks.mockClear();
+    confirmMock.mockResolvedValueOnce(true);
+    const table = screen.getByRole("table");
+    await user.click(within(table).getByRole("button", { name: "停止" }));
+    await waitFor(() => expect(cancelTask).toHaveBeenCalledWith(209));
+    expect(cancelTask).toHaveBeenCalledTimes(1);
+    expect(refreshTasks).toHaveBeenCalledTimes(1);
+    expect(pauseTask).not.toHaveBeenCalled();
+    expect(updateTask).not.toHaveBeenCalled();
+    expect(within(table).getByText("2026-04-02 02:00:00")).toBeInTheDocument();
+  });
+
+  it("merges node into task identity and keeps sticky opaque actions column in list view", () => {
+    window.localStorage.setItem("xirang.tasks.view", JSON.stringify("list"));
+    createContext({
+      tasks: [
+        taskFixture({ id: 301, name: "失败列表任务", nodeName: "node-prod-1", status: "failed" }),
+        taskFixture({ id: 302, name: "暂停列表任务", nodeName: "node-dr-2", status: "pending", enabled: false }),
+      ],
+    });
+    const view = render(<MemoryRouter><TasksPage /></MemoryRouter>);
+    const region = screen.getByRole("region", { name: "任务列表" });
+    expect(region).toHaveClass("tasks-table-region");
+
+    const table = screen.getByRole("table");
+    const headers = within(table).getAllByRole("columnheader");
+    expect(headers).toHaveLength(6);
+    expect(within(table).queryByRole("columnheader", { name: "节点" })).not.toBeInTheDocument();
+    expect(headers[5]).toHaveClass("sticky", "right-0", "border-l");
+
+    const failedRow = within(table).getByText("失败列表任务").closest("tr");
+    expect(failedRow).toHaveAttribute("data-failed", "true");
+    expect(failedRow).toHaveClass("tasks-table-row");
+    expect(within(failedRow!).getByText("node-prod-1")).toBeInTheDocument();
+    expect(failedRow!.lastElementChild).toHaveClass("tasks-table-sticky-cell", "sticky", "right-0", "border-l");
+
+    const pausedRow = within(table).getByText("暂停列表任务").closest("tr");
+    expect(pausedRow).toHaveAttribute("data-muted", "true");
+
+    // Viewer omits checkbox column (5 columns total).
+    authRef.current.role = "viewer";
+    view.rerender(<MemoryRouter><TasksPage /></MemoryRouter>);
+    expect(within(screen.getByRole("table")).getAllByRole("columnheader")).toHaveLength(5);
+
+    // Empty state spans all visible columns.
+    authRef.current.role = "admin";
+    createContext({ tasks: [], tasksLoading: false, tasksLoaded: true, tasksError: null });
+    view.rerender(<MemoryRouter><TasksPage /></MemoryRouter>);
+    expect(within(screen.getByRole("table")).getByText("还没有任务").closest("td")).toHaveAttribute("colspan", "6");
+
+    authRef.current.role = "viewer";
+    view.rerender(<MemoryRouter><TasksPage /></MemoryRouter>);
+    expect(within(screen.getByRole("table")).getByText("还没有任务").closest("td")).toHaveAttribute("colspan", "5");
   });
 
   it("opens batch command with distinct nodes from selected tasks", async () => {
@@ -3454,6 +4010,303 @@ describe("TasksPage", () => {
         .toHaveAttribute("href", "/app/backups/recovery?taskId=301");
       expect(screen.getByText(/\.xirang-sources\.json/)).toBeInTheDocument();
       expect(screen.getByTestId("task-run-history")).toBeInTheDocument();
+    });
+  });
+
+  describe("create navigation intent and receipt locating", () => {
+    it("waits for data readiness, strips only the intent key, and returns focus to Hero create on close", async () => {
+      const user = userEvent.setup();
+      createContext({ tasksLoading: true, tasksLoaded: false });
+
+      const { rerender } = render(
+        <MemoryRouter initialEntries={[{ pathname: "/app/tasks", state: { openCreateTask: true, keep: "yes" } }]}>
+          <TasksPage />
+        </MemoryRouter>,
+      );
+
+      expect(screen.queryByTestId("create-dialog")).not.toBeInTheDocument();
+      expect(navigateMock).toHaveBeenCalledWith(
+        { pathname: "/app/tasks", search: "", hash: "" },
+        { replace: true, state: { keep: "yes" } },
+      );
+
+      createContext({ tasksLoading: false, tasksLoaded: true });
+      rerender(
+        <MemoryRouter initialEntries={[{ pathname: "/app/tasks", state: { openCreateTask: true, keep: "yes" } }]}>
+          <TasksPage />
+        </MemoryRouter>,
+      );
+
+      expect(await screen.findByTestId("create-dialog")).toBeInTheDocument();
+      await user.click(screen.getByTestId("create-close-btn"));
+      expect(screen.queryByTestId("create-dialog")).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "新建任务" })).toHaveFocus();
+    });
+
+    it("clears create intent without opening or writing for viewer and transitioning sessions", () => {
+      const createTask = vi.fn();
+      authRef.current = { ...authRef.current, role: "viewer" };
+      createContext({ createTask });
+
+      const viewer = render(
+        <MemoryRouter initialEntries={[{ pathname: "/app/tasks", state: { openCreateTask: true } }]}>
+          <TasksPage />
+        </MemoryRouter>,
+      );
+      expect(screen.queryByTestId("create-dialog")).not.toBeInTheDocument();
+      expect(navigateMock).toHaveBeenCalledWith(
+        { pathname: "/app/tasks", search: "", hash: "" },
+        { replace: true, state: null },
+      );
+      expect(createTask).not.toHaveBeenCalled();
+      viewer.unmount();
+
+      navigateMock.mockReset();
+      authRef.current = { ...authRef.current, role: "admin", authTransitioning: true };
+      render(
+        <MemoryRouter initialEntries={[{ pathname: "/app/tasks", state: { openCreateTask: true } }]}>
+          <TasksPage />
+        </MemoryRouter>,
+      );
+      expect(screen.queryByTestId("create-dialog")).not.toBeInTheDocument();
+      expect(createTask).not.toHaveBeenCalled();
+    });
+
+    it("drops a pending create intent if identity changes before data finishes loading", () => {
+      createContext({ tasksLoading: true, tasksLoaded: false });
+
+      const { rerender } = render(
+        <MemoryRouter initialEntries={[{ pathname: "/app/tasks", state: { openCreateTask: true } }]}>
+          <TasksPage />
+        </MemoryRouter>,
+      );
+      expect(screen.queryByTestId("create-dialog")).not.toBeInTheDocument();
+
+      authRef.current = { ...authRef.current, token: "other-token", role: "operator" };
+      createContext({ tasksLoading: false, tasksLoaded: true });
+      rerender(
+        <MemoryRouter initialEntries={[{ pathname: "/app/tasks", state: { openCreateTask: true } }]}>
+          <TasksPage />
+        </MemoryRouter>,
+      );
+      expect(screen.queryByTestId("create-dialog")).not.toBeInTheDocument();
+    });
+
+    describe("node prefill", () => {
+      const at = (state: unknown) => [{ pathname: "/app/tasks", state }];
+      const page = (state: unknown, strict = false) => {
+        const tree = <MemoryRouter initialEntries={at(state)}><TasksPage /></MemoryRouter>;
+        return strict ? <StrictMode>{tree}</StrictMode> : tree;
+      };
+      const prefill = () => JSON.parse(screen.getByTestId("create-prefill").textContent ?? "null") as unknown;
+
+      it.each([false, true])("opens with the node's prefill once it is redeemed (StrictMode: %s)", async (strict) => {
+        const warning = vi.mocked(toast.warning).mockClear();
+        createContext({ tasksLoading: true, tasksLoaded: false });
+        const state = { ...createNodeBackupIntent(2, "/srv/data", "files"), keep: "yes" };
+        const { rerender } = render(page(state, strict));
+
+        expect(screen.queryByTestId("create-dialog")).not.toBeInTheDocument();
+        expect(navigateMock).toHaveBeenCalledWith(expect.anything(), { replace: true, state: { keep: "yes" } });
+
+        createContext({ tasksLoading: false, tasksLoaded: true });
+        rerender(page(state, strict));
+        await screen.findByTestId("create-dialog");
+        expect(prefill()).toEqual({ nodeId: 2, sourcePath: "/srv/data", source: "files" });
+        expect(warning).not.toHaveBeenCalled();
+      });
+
+      it("does not carry the prefill into the next new task", async () => {
+        const user = userEvent.setup();
+        createContext();
+        render(page(createNodeBackupIntent(2)));
+        await screen.findByTestId("create-dialog");
+        expect(prefill()).toEqual({ nodeId: 2 });
+
+        await user.click(screen.getByTestId("create-close-btn"));
+        await user.click(screen.getByRole("button", { name: "新建任务" }));
+        await screen.findByTestId("create-dialog");
+        expect(prefill()).toBeNull();
+      });
+
+      it("opens an ordinary form and says so when the ticket is stale", async () => {
+        const warning = vi.mocked(toast.warning).mockClear();
+        const stale = createNodeBackupIntent(2);
+        createNodeBackupIntent(3);
+        createContext();
+        render(page(stale));
+        await screen.findByTestId("create-dialog");
+        expect(prefill()).toBeNull();
+        expect(warning).toHaveBeenCalledWith(i18n.t("tasks.backupIntentExpired"));
+      });
+
+      it("drops the prefill when the identity changes before the data is ready", () => {
+        const state = createNodeBackupIntent(2, "/srv/private");
+        createContext({ tasksLoading: true, tasksLoaded: false });
+        const { rerender } = render(page(state));
+        authRef.current = { ...authRef.current, token: "other-token" };
+        createContext();
+        rerender(page(state));
+        expect(screen.queryByTestId("create-dialog")).not.toBeInTheDocument();
+      });
+    });
+
+    it("leaves for a new policy only as an administrator", async () => {
+      const user = userEvent.setup();
+      createContext();
+      const { unmount } = render(<MemoryRouter><TasksPage /></MemoryRouter>);
+      await user.click(screen.getByRole("button", { name: "新建任务" }));
+      await user.click(await screen.findByRole("button", { name: "mock new policy" }));
+      expect(screen.queryByTestId("create-dialog")).not.toBeInTheDocument();
+      expect(navigateMock).toHaveBeenCalledWith("/app/policies", { state: { openCreatePolicy: true, createPolicyScope: "database_only" } });
+      unmount();
+
+      authRef.current = { ...authRef.current, role: "operator" };
+      render(<MemoryRouter><TasksPage /></MemoryRouter>);
+      await user.click(screen.getByRole("button", { name: "新建任务" }));
+      await screen.findByTestId("create-dialog");
+      expect(screen.queryByRole("button", { name: "mock new policy" })).not.toBeInTheDocument();
+    });
+
+    function SearchProbe() {
+      const location = useLocation();
+      return <div data-testid="search-probe">{location.search}</div>;
+    }
+
+    it.each([
+      ["manual", "create-save-btn", "任务 #201 已创建，未发起执行；未配置定时计划或前置任务。"],
+      ["scheduled", "create-scheduled-btn", "任务 #201 已创建，未发起执行；已保存定时计划。"],
+      ["dependency", "create-dependency-btn", "任务 #201 已创建，未发起执行；已保存前置任务 #101 配置。"],
+      ["composed", "create-composed-btn", "任务 #201 已创建并保持暂停，未发起执行；请继续配置并激活备份来源。"],
+    ] as const)("locates the new %s task by exact ID with an accurate no-run-started receipt", async (mode, btnId, expectedToast) => {
+      const user = userEvent.setup();
+      const triggerTask = vi.fn();
+      window.localStorage.setItem("xirang.tasks.keyword", JSON.stringify("no-match-filter"));
+      createContext({
+        tasks: [
+          taskFixture({ id: 101, name: "前置任务", status: "failed" }),
+          taskFixture({
+            id: 201,
+            name: "新建结果任务",
+            status: "pending",
+            ...(mode === "composed"
+              ? {
+                executorType: "composed" as const,
+                enabled: false,
+                backupSources: { version: 1 as const, sources: [{ id: "files-1", kind: "files" as const, path: "/srv", output: "files", excludes: [] }] },
+              }
+              : {}),
+          }),
+        ],
+        createTask: vi.fn().mockResolvedValue(201),
+        triggerTask,
+      });
+      vi.mocked(toast.success).mockClear();
+
+      const { container } = render(
+        <MemoryRouter initialEntries={["/app/tasks?policyId=999"]}>
+          <TasksPage />
+          <SearchProbe />
+        </MemoryRouter>,
+      );
+
+      await user.click(within(screen.getByRole("banner")).getByRole("button", { name: "新建任务" }));
+      await user.click(screen.getByTestId(btnId));
+
+      expect(toast.success).toHaveBeenCalledWith(expectedToast, { id: "task-lifecycle:201" });
+      expect(triggerTask).not.toHaveBeenCalled();
+      await waitFor(() => {
+        expect(screen.getByTestId("search-probe")).toHaveTextContent("?taskIds=201");
+      });
+      if (mode === "composed") {
+        const dialog = await screen.findByRole("dialog", { name: "设置来源：新建结果任务" });
+        expect(within(dialog).getByText("任务 #201 已创建，当前为暂停状态。")).toBeInTheDocument();
+        expect(container).toHaveAttribute("aria-hidden", "true");
+        expect(screen.queryByRole("button", { name: "显示全部任务" })).not.toBeInTheDocument();
+        await user.click(within(dialog).getByRole("button", { name: "关闭" }));
+        await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+        expect(container).not.toHaveAttribute("aria-hidden");
+      }
+      expect(screen.getByText("新建结果任务")).toBeInTheDocument();
+      expect(screen.queryByText("前置任务")).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "显示全部任务" })).toBeInTheDocument();
+    });
+
+    it.each([
+      ["manual", "create-manual-disabled-policy-btn", "任务 #201 已创建，未发起执行；关联策略已停用，启用前无法运行。"],
+      ["scheduled", "create-scheduled-disabled-policy-btn", "任务 #201 已创建，未发起执行；已保存定时计划；关联策略已停用，启用前无法运行。"],
+      ["dependency", "create-dependency-disabled-policy-btn", "任务 #201 已创建，未发起执行；已保存前置任务 #101 配置；关联策略已停用，启用前无法运行。"],
+      ["composed", "create-composed-disabled-policy-btn", "任务 #201 已创建并保持暂停，未发起执行；请继续配置并激活备份来源。"],
+    ] as const)("reports disabled linked policy accurately for %s without promising trigger", async (mode, btnId, expectedToast) => {
+      const user = userEvent.setup();
+      const triggerTask = vi.fn();
+      createContext({
+        tasks: [taskFixture({
+          id: 201,
+          name: "停用策略任务",
+          status: "pending",
+          ...(mode === "composed"
+            ? {
+              executorType: "composed" as const,
+              enabled: false,
+              backupSources: { version: 1 as const, sources: [{ id: "files-1", kind: "files" as const, path: "/srv", output: "files", excludes: [] }] },
+            }
+            : {}),
+        })],
+        policies: [{ id: 7, name: "已停用策略", enabled: false }],
+        createTask: vi.fn().mockResolvedValue(201),
+        triggerTask,
+      });
+      vi.mocked(toast.success).mockClear();
+
+      const { container } = render(
+        <MemoryRouter initialEntries={["/app/tasks"]}>
+          <TasksPage />
+          <SearchProbe />
+        </MemoryRouter>,
+      );
+
+      await user.click(within(screen.getByRole("banner")).getByRole("button", { name: "新建任务" }));
+      await user.click(screen.getByTestId(btnId));
+
+      expect(toast.success).toHaveBeenCalledWith(expectedToast, { id: "task-lifecycle:201" });
+      expect(triggerTask).not.toHaveBeenCalled();
+      await waitFor(() => {
+        expect(screen.getByTestId("search-probe")).toHaveTextContent("?taskIds=201");
+      });
+      if (mode === "composed") {
+        const dialog = await screen.findByRole("dialog", { name: "设置来源：停用策略任务" });
+        expect(within(dialog).getByText("任务 #201 已创建，当前为暂停状态。")).toBeInTheDocument();
+        expect(container).toHaveAttribute("aria-hidden", "true");
+        expect(screen.queryByRole("button", { name: "显示全部任务" })).not.toBeInTheDocument();
+        await user.click(within(dialog).getByRole("button", { name: "关闭" }));
+        await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+        expect(container).not.toHaveAttribute("aria-hidden");
+      }
+      expect(screen.getByText("停用策略任务")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "显示全部任务" })).toBeInTheDocument();
+    });
+
+    it("does not claim a linked policy is disabled when policies failed to load", async () => {
+      const user = userEvent.setup();
+      createContext({
+        tasks: [taskFixture({ id: 201, name: "新任务", status: "pending" })],
+        policies: [{ id: 7, name: "陈旧策略", enabled: false }],
+        policiesError: "failed to load policies",
+        createTask: vi.fn().mockResolvedValue(201),
+      });
+      vi.mocked(toast.success).mockClear();
+
+      render(
+        <MemoryRouter initialEntries={["/app/tasks"]}>
+          <TasksPage />
+        </MemoryRouter>,
+      );
+
+      await user.click(within(screen.getByRole("banner")).getByRole("button", { name: "新建任务" }));
+      await user.click(screen.getByTestId("create-scheduled-disabled-policy-btn"));
+
+      expect(toast.success).toHaveBeenCalledWith("任务 #201 已创建，未发起执行；已保存定时计划。", { id: "task-lifecycle:201" });
     });
   });
 });

@@ -107,7 +107,7 @@ async function mockLiveFeature(page: Page, mode: "default" | "guided" | "compose
   const onlinePoints = guided ? fixture.recoveryPoints.online.map((point) => ({
     ...point, semantics: "xirang_manifest", immutability_level: "xirang_managed", capabilities: guidedRepo.capabilities,
     // A legacy response without a proof flag must still handle a refusal from the server.
-    composed_source: composed,
+    composed_source: composed, recovery_enabled: true,
     ...(mode === "unknown-proof" ? {} : { source_proof_stored: true }),
   })) : fixture.recoveryPoints.online;
   await page.route("**/api/v1/**", async (route) => {
@@ -635,14 +635,16 @@ test("task creation and batch outages keep the goal and read back without replay
   await page.getByRole("button", { name: "新建任务" }).first().click();
   const dialog = page.getByRole("dialog");
   await dialog.getByLabel("任务名称").fill("RSSHub");
-  await dialog.getByLabel("目标节点").selectOption("17");
-  await dialog.getByLabel("Rsync 源路径").fill("/data");
+  await dialog.getByLabel("数据在哪台节点上").selectOption("17");
+  await dialog.getByLabel("要备份的目录").fill("/data");
   await dialog.getByRole("button", { name: "创建任务" }).click();
   await expect(dialog.getByText(zh.tasks.createRecovery.matches)).toBeVisible();
   await expect(dialog.getByRole("button", { name: "创建任务" })).toBeDisabled();
   await dialog.getByRole("button", { name: zh.tasks.createRecovery.continue }).click();
   await expect(dialog.getByLabel("任务名称")).toHaveValue("RSSHub");
   await page.keyboard.press("Escape");
+  await page.getByRole("alertdialog").getByRole("button", { name: "放弃修改" }).click();
+  await expect(dialog).toHaveCount(0);
   await page.getByRole("checkbox", { name: "选择任务 RSSHub" }).check();
   await page.getByRole("button", { name: /批量操作/ }).click();
   await page.getByRole("menuitem", { name: "触发 1 个任务" }).click();
@@ -898,13 +900,14 @@ test("remote Rsync preflight opens a usable mobile preview dialog without connec
 
   const remoteOpener = page.getByRole("button", { name: "More actions for task remote-rsync", exact: true });
   await remoteOpener.click();
-  await expect(page.getByRole("menuitem", { name: "Versioned recovery points…", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("menuitem", { name: "Keep several versions…", exact: true }))
+    .toHaveAttribute("aria-disabled", "true");
   await page.keyboard.press("Escape");
 
   const opener = page.getByRole("button", { name: "More actions for task legacy-rsync", exact: true });
   await opener.focus();
   await opener.press("Enter");
-  await page.getByRole("menuitem", { name: "Versioned recovery points…", exact: true }).click();
+  await page.getByRole("menuitem", { name: "Keep several versions…", exact: true }).click();
   const versioning = page.getByRole("dialog", { name: /Rsync version history/ });
   await versioning.getByRole("button", { name: "Run preflight" }).press("Enter");
   await expect(versioning.getByText(en.rsyncVersioning.notice.local_source_required)).toBeVisible();
@@ -1609,6 +1612,9 @@ for (const outcome of ["accepted", "unconfirmed"] as const) test(`stale controll
     await expect(page.getByRole("alertdialog")).toHaveCount(0);
     await expect(heading).toBeVisible();
     markEvidenceStage(info, "recovery-reopen");
+    // Wait for the nested alertdialog keyboard handoff to focus the phase heading
+    // and re-attach the outer dialog Escape handler.
+    await expect(heading).toBeFocused();
     await page.keyboard.press("Escape");
     await expect(heading).toBeHidden();
     await page.getByRole("button", { name: copy.replan.viewRequest }).click();
@@ -1681,7 +1687,7 @@ test("long backup actions stay readable at 200% mobile text zoom", async ({ page
   await expectActionFits(page.getByRole("link", { name: "Browse this recovery point" }));
 
   await page.getByRole("tab", { name: "Overview" }).click();
-  await expectActionFits(page.getByRole("link", { name: "Browse backup files" }));
+  await expectActionFits(page.getByRole("link", { name: "Find backup files" }));
 });
 
 test("restore opens from a labeled action and uses registered destination names", async ({ page }) => {

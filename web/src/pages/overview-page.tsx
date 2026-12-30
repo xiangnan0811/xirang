@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import i18n from "@/i18n";
 import { Stagger, Reveal } from "@/components/ui/reveal";
@@ -12,6 +12,9 @@ import type {
   OverviewTrafficSeries,
   OverviewTrafficWindow,
 } from "@/types/domain";
+import { OverviewDelivery } from "@/pages/overview-page.delivery";
+import { OverviewFailures } from "@/pages/overview-page.failures";
+import { selectCurrentFailedTasks } from "@/pages/overview-page.failures.utils";
 import { OverviewHero } from "@/pages/overview-page.hero";
 import { OverviewPosture } from "@/pages/overview-page.posture";
 import { useOverviewPosture } from "@/pages/hooks/use-overview-posture";
@@ -27,6 +30,9 @@ import { sortRecentTasks } from "@/pages/overview-page.recent-tasks.utils";
 import { OverviewHealthIncidents } from "@/pages/overview-page.incidents";
 import { OverviewImpacts } from "@/pages/overview-page.impacts";
 import { normalizeIncidentTimeline } from "@/pages/overview-page.incidents.utils";
+
+// Only new installations see it, so it stays out of the page's own chunk.
+const SetupWizard = lazy(() => import("@/components/setup-wizard").then((m) => ({ default: m.SetupWizard })));
 
 const RECENT_TASKS_LIMIT = 8;
 
@@ -157,6 +163,7 @@ export function OverviewPage() {
   }, [auth.transitioning, fetchOverviewTraffic, trafficRequestKey, trafficWindow]);
 
   const recentTasks = useMemo(() => sortRecentTasks(tasks, RECENT_TASKS_LIMIT), [tasks]);
+  const hasFailures = useMemo(() => selectCurrentFailedTasks(tasks).length > 0, [tasks]);
 
   const chartMetrics = useMemo(() => buildTrafficChartMetrics(trafficData), [trafficData]);
   const { yMaxLeft, yMaxRight } = useMemo(
@@ -170,7 +177,54 @@ export function OverviewPage() {
   return (
     <Stagger className="space-y-5">
       <Reveal>
-        <OverviewHero username={username} scopeLabel={scopeLabel} updatedAt={posture.generatedAt} />
+        <OverviewHero username={username} scopeLabel={scopeLabel} updatedAt={posture.generatedAt} hasFailures={hasFailures} />
+      </Reveal>
+
+      <Reveal>
+        <OverviewFailures
+          tasks={tasks}
+          loading={tasksLoading}
+          error={tasksError}
+          canHandle={role === "admin" || role === "operator"}
+        />
+      </Reveal>
+
+      <OverviewDelivery token={token} refreshVersion={refreshVersion} pollVersion={overviewPollVersion} />
+
+      <Suspense fallback={null}>
+        <SetupWizard />
+      </Suspense>
+
+      {!auth.transitioning && (
+        <OverviewImpacts
+          key={getAuthSessionGeneration()}
+          adminToken={role === "admin" ? token : null}
+          timeline={incidentTimeline}
+          loading={incidentLoading}
+          onRefresh={() => setIncidentReloadKey((current) => current + 1)}
+        />
+      )}
+
+      {showIncidentPanel ? (
+        <Reveal>
+          <OverviewHealthIncidents
+            timeline={incidentTimeline}
+            loading={incidentLoading}
+            error={incidentError}
+            onRetry={() => setIncidentReloadKey((current) => current + 1)}
+          />
+        </Reveal>
+      ) : null}
+
+      {/* Tasks and their last results come before totals and charts, so a phone shows them without scrolling past. */}
+      <Reveal>
+        <OverviewRecentTasks
+          tasks={tasks}
+          recentTasks={recentTasks}
+          loading={tasksLoading}
+          error={tasksError}
+          onRetry={() => { void refreshTasks(); }}
+        />
       </Reveal>
 
       <Reveal>
@@ -185,16 +239,6 @@ export function OverviewPage() {
           onRetry={posture.retry}
         />
       </Reveal>
-
-      {!auth.transitioning && (
-        <OverviewImpacts
-          key={getAuthSessionGeneration()}
-          adminToken={role === "admin" ? token : null}
-          timeline={incidentTimeline}
-          loading={incidentLoading}
-          onRefresh={() => setIncidentReloadKey((current) => current + 1)}
-        />
-      )}
 
       <Reveal>
         <OverviewTrafficChart
@@ -211,31 +255,6 @@ export function OverviewPage() {
           yMaxLeft={yMaxLeft}
           yMaxRight={yMaxRight}
         />
-      </Reveal>
-
-      <Reveal>
-        <div className={showIncidentPanel ? "grid grid-cols-1 gap-5 xl:grid-cols-12 xl:items-stretch" : ""}>
-          <div className={showIncidentPanel ? "flex min-w-0 flex-col xl:col-span-7" : "min-w-0"}>
-            <OverviewRecentTasks
-              tasks={tasks}
-              recentTasks={recentTasks}
-              loading={tasksLoading}
-              error={tasksError}
-              onRetry={() => { void refreshTasks(); }}
-              compact={showIncidentPanel}
-            />
-          </div>
-          {showIncidentPanel ? (
-            <div className="flex min-w-0 flex-col xl:col-span-5">
-              <OverviewHealthIncidents
-                timeline={incidentTimeline}
-                loading={incidentLoading}
-                error={incidentError}
-                onRetry={() => setIncidentReloadKey((current) => current + 1)}
-              />
-            </div>
-          ) : null}
-        </div>
       </Reveal>
     </Stagger>
   );

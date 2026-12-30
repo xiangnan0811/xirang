@@ -3,26 +3,22 @@ import { useTranslation } from "react-i18next";
 import { Copy, KeyRound, Plug } from "lucide-react";
 import { SSHKeyActionsMenu } from "@/components/ssh-key-actions-menu";
 import { FilteredEmptyState } from "@/components/ui/filtered-empty-state";
-import { EmptyState } from "@/components/ui/empty-state";
-import { LoadingState } from "@/components/ui/loading-state";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { toast } from "@/components/ui/toast-sonner";
 import { formatTime } from "@/lib/api/core";
 import type { NodeRecord, SSHKeyRecord } from "@/types/domain";
-import { keyTypeBadgeVariant, scopeBadges } from "@/pages/ssh-keys-page.utils";
+import { keyTypeBadgeVariant, purposeSummary, scopeBadges } from "@/pages/ssh-keys-page.utils";
 
 // ---------------------------------------------------------------------------
 // Props
 // ---------------------------------------------------------------------------
 
 export interface SSHKeysGridProps {
-  loading: boolean;
   pagedItems: SSHKeyRecord[];
   keyUsageMap: Map<string, NodeRecord[]>;
   selectedIds: Set<string>;
   allVisibleSelected: boolean;
-  isFiltered: boolean;
   canManageSSHKeys: boolean;
   toggleSelection: (keyId: string, checked: boolean) => void;
   toggleSelectAllVisible: (checked: boolean) => void;
@@ -40,12 +36,10 @@ export interface SSHKeysGridProps {
 // ---------------------------------------------------------------------------
 
 export const SSHKeysGrid = React.memo(function SSHKeysGrid({
-  loading,
   pagedItems,
   keyUsageMap,
   selectedIds,
   allVisibleSelected,
-  isFiltered,
   canManageSSHKeys,
   toggleSelection,
   toggleSelectAllVisible,
@@ -72,38 +66,16 @@ export const SSHKeysGrid = React.memo(function SSHKeysGrid({
     }
   };
 
-  // 空 / 加载状态的渲染
-  const emptyOrLoading = (colSpanClass: string) => (
-    <>
-      {loading ? (
-        <LoadingState
-          className={colSpanClass}
-          title={t("sshKeys.loadingTitle")}
-          description={t("sshKeys.loadingDesc")}
-          rows={3}
-        />
-      ) : null}
-
-      {!loading && !pagedItems.length ? (
-        isFiltered ? (
-          <FilteredEmptyState
-            className={colSpanClass}
-            title={t("sshKeys.emptyFilteredTitle")}
-            description={t("sshKeys.emptyFilteredDesc")}
-            onReset={resetFilters}
-            onCreate={canManageSSHKeys ? openCreateDialog : undefined}
-            createLabel={canManageSSHKeys ? t("sshKeys.addKey") : undefined}
-            createIcon={canManageSSHKeys ? KeyRound : undefined}
-          />
-        ) : (
-          <EmptyState
-            className={colSpanClass}
-            title={t("sshKeys.emptyTitle")}
-            description={t("sshKeys.emptyDesc")}
-          />
-        )
-      ) : null}
-    </>
+  const noMatch = (colSpanClass: string) => pagedItems.length > 0 ? null : (
+    <FilteredEmptyState
+      className={colSpanClass}
+      title={t("sshKeys.emptyFilteredTitle")}
+      description={t("sshKeys.emptyFilteredDesc")}
+      onReset={resetFilters}
+      onCreate={canManageSSHKeys ? openCreateDialog : undefined}
+      createLabel={canManageSSHKeys ? t("sshKeys.addKey") : undefined}
+      createIcon={canManageSSHKeys ? KeyRound : undefined}
+    />
   );
 
   return (
@@ -123,7 +95,7 @@ export const SSHKeysGrid = React.memo(function SSHKeysGrid({
           </div>
         </div>
 
-        {emptyOrLoading("")}
+        {noMatch("")}
 
         {pagedItems.map((key) => {
           const nodeCount = keyUsageMap.get(key.id)?.length ?? 0;
@@ -144,7 +116,7 @@ export const SSHKeysGrid = React.memo(function SSHKeysGrid({
                     onChange={(e) => toggleSelection(key.id, e.target.checked)}
                   />
                 </label>
-                <div className="inline-flex items-center gap-1.5">
+                <div className="flex min-w-0 flex-wrap items-center justify-end gap-1.5">
                   <Badge tone={keyTypeBadgeVariant(key.keyType)}>
                     {key.keyType.toUpperCase()}
                   </Badge>
@@ -172,12 +144,12 @@ export const SSHKeysGrid = React.memo(function SSHKeysGrid({
                   <span className="rounded-md border border-primary/20 bg-primary/10 p-1 text-primary">
                     <KeyRound className="size-3.5" aria-hidden />
                   </span>
-                  <p className="font-medium">{key.name}</p>
+                  <p className="min-w-0 font-medium [overflow-wrap:anywhere]">{key.name}</p>
                 </div>
                 <p className="mt-0.5 text-xs text-muted-foreground">{key.username}</p>
                 {key.allowedPurposes ? (
-                  <p className="mt-1 truncate text-xs text-muted-foreground" title={key.allowedPurposes}>
-                    {key.allowedPurposes}
+                  <p className="mt-1 text-xs text-muted-foreground [overflow-wrap:anywhere]">
+                    {purposeSummary(key.allowedPurposes, t)}
                   </p>
                 ) : null}
               </div>
@@ -241,7 +213,7 @@ export const SSHKeysGrid = React.memo(function SSHKeysGrid({
 
       {/* ---------- 桌面端卡片网格 ---------- */}
       <div className="hidden gap-3 md:grid md:grid-cols-2 lg:grid-cols-3">
-        {emptyOrLoading("md:col-span-2 lg:col-span-3")}
+        {noMatch("md:col-span-2 lg:col-span-3")}
 
         {pagedItems.map((key) => {
           const nodeCount = keyUsageMap.get(key.id)?.length ?? 0;
@@ -252,8 +224,8 @@ export const SSHKeysGrid = React.memo(function SSHKeysGrid({
               className="rounded-lg border border-border bg-card shadow-sm hover:shadow-md transition-shadow p-3"
             >
               {/* 顶部：选择框 + 名称 + 用户名 + 类型 + 操作菜单 */}
-              <div className="flex items-start justify-between gap-2">
-                <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-2">
                   <input
                     type="checkbox"
                     aria-label={t("sshKeys.selectKeyAriaLabel", { name: key.name })}
@@ -268,13 +240,13 @@ export const SSHKeysGrid = React.memo(function SSHKeysGrid({
                     <p className="font-medium truncate">{key.name}</p>
                     <p className="text-xs text-muted-foreground truncate">{key.username}</p>
                     {key.allowedPurposes ? (
-                      <p className="truncate text-xs text-muted-foreground" title={key.allowedPurposes}>
-                        {key.allowedPurposes}
+                      <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">
+                        {purposeSummary(key.allowedPurposes, t)}
                       </p>
                     ) : null}
                   </div>
                 </div>
-                <div className="flex items-center gap-1.5 shrink-0">
+                <div className="flex shrink-0 flex-wrap items-center justify-end gap-1.5">
                   <Badge tone={keyTypeBadgeVariant(key.keyType)}>
                     {key.keyType.toUpperCase()}
                   </Badge>

@@ -1,20 +1,21 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { AlertTriangle, ShieldAlert } from "lucide-react";
 import { useAuth } from "@/context/auth-context.hooks";
 import { Button } from "@/components/ui/button";
+import { InlineAlert } from "@/components/ui/inline-alert";
 import { formatTime } from "@/lib/date-utils";
 import { cn, getErrorMessage } from "@/lib/utils";
-import { createSettingsApi, type SecurityRiskItem, type SecurityRiskSummary, type SettingDef, type ResolvedSetting } from "@/lib/api/settings-api";
+import { createSettingsApi, type SecurityRiskItem, type SecurityRiskSummary, type SettingDef, type ResolvedSetting, type SettingsResponse } from "@/lib/api/settings-api";
 
 const settingsApi = createSettingsApi();
 
 const CATEGORY_ORDER = ["security", "node_monitor", "retention", "storage", "alert", "anomaly"];
 
 const riskToneClasses: Record<SecurityRiskItem["severity"], string> = {
-  info: "border-info/30 bg-info/5 text-info",
-  warning: "border-warning/30 bg-warning/5 text-warning-foreground dark:text-warning",
-  critical: "border-destructive/30 bg-destructive/5 text-destructive",
+  info: "border-info/30 bg-info/10 text-[hsl(var(--info-text))]",
+  warning: "border-warning/30 bg-warning/10 text-[hsl(var(--warning-text))]",
+  critical: "border-destructive/30 bg-destructive/10 text-[hsl(var(--destructive-text))]",
 };
 
 const riskSeverityOrder: Record<SecurityRiskItem["severity"], number> = {
@@ -48,28 +49,61 @@ function SystemTabContent() {
   const [values, setValues] = useState<Record<string, ResolvedSetting>>({});
   const [editValues, setEditValues] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(Boolean(token));
+  const [settingsError, setSettingsError] = useState<string | null>(null);
+  const [retryingSettings, setRetryingSettings] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [resetting, setResetting] = useState(false);
   const [message, setMessage] = useState<{ type: "success" | "error"; text: string } | null>(null);
 
   const [securityRisk, setSecurityRisk] = useState<SecurityRiskSummary | null>(null);
   const [securityRiskError, setSecurityRiskError] = useState<string | null>(null);
 
+  const mountedRef = useRef(true);
+  const settingsRequestIdRef = useRef(0);
+  const settingsErrorRef = useRef<string | null>(null);
+  const retryingSettingsRef = useRef(false);
+  const writePendingRef = useRef(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      settingsRequestIdRef.current += 1;
+      retryingSettingsRef.current = false;
+      writePendingRef.current = false;
+    };
+  }, []);
+
+  const updateSettingsError = useCallback((nextError: string | null) => {
+    settingsErrorRef.current = nextError;
+    setSettingsError(nextError);
+  }, []);
+
+  const applySettingsSuccess = useCallback((res: SettingsResponse) => {
+    setDefinitions(res.definitions);
+    setValues(res.values);
+    const edits: Record<string, string> = {};
+    for (const [key, val] of Object.entries(res.values)) {
+      edits[key] = val.value;
+    }
+    setEditValues(edits);
+    updateSettingsError(null);
+  }, [updateSettingsError]);
+
   const loadSettings = useCallback((signal?: AbortSignal) => {
     if (!token) return;
+    const requestId = ++settingsRequestIdRef.current;
     return Promise.allSettled([
       settingsApi.getSettings(token),
       settingsApi.getSecurityRiskSummary(token),
     ]).then(([settingsResult, riskResult]) => {
-      if (signal?.aborted) return;
-      if (settingsResult.status === "fulfilled") {
-        const res = settingsResult.value;
-        setDefinitions(res.definitions);
-        setValues(res.values);
-        const edits: Record<string, string> = {};
-        for (const [key, val] of Object.entries(res.values)) {
-          edits[key] = val.value;
+      if (signal?.aborted || !mountedRef.current) return;
+      if (settingsRequestIdRef.current === requestId) {
+        if (settingsResult.status === "fulfilled") {
+          applySettingsSuccess(settingsResult.value);
+        } else {
+          updateSettingsError(getErrorMessage(settingsResult.reason));
         }
-        setEditValues(edits);
       }
       if (riskResult.status === "fulfilled") {
         setSecurityRisk(riskResult.value);
@@ -80,7 +114,29 @@ function SystemTabContent() {
       }
       setLoading(false);
     });
-  }, [token]);
+  }, [applySettingsSuccess, token, updateSettingsError]);
+
+  const retryLoadSettings = useCallback(async () => {
+    if (!token || retryingSettingsRef.current || writePendingRef.current) return;
+    retryingSettingsRef.current = true;
+    setRetryingSettings(true);
+    const requestId = ++settingsRequestIdRef.current;
+    try {
+      const res = await settingsApi.getSettings(token);
+      if (!mountedRef.current || settingsRequestIdRef.current !== requestId) return;
+      applySettingsSuccess(res);
+    } catch (err: unknown) {
+      if (!mountedRef.current || settingsRequestIdRef.current !== requestId) return;
+      updateSettingsError(getErrorMessage(err));
+    } finally {
+      if (settingsRequestIdRef.current === requestId) {
+        retryingSettingsRef.current = false;
+        if (mountedRef.current) {
+          setRetryingSettings(false);
+        }
+      }
+    }
+  }, [applySettingsSuccess, token, updateSettingsError]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -89,8 +145,7 @@ function SystemTabContent() {
   }, [loadSettings]);
 
   const handleSave = async () => {
-    if (!token) return;
-    setSaving(true);
+    if (!token || writePendingRef.current || retryingSettingsRef.current || settingsErrorRef.current !== null) return;
     setMessage(null);
     const changes: Record<string, string> = {};
     for (const [key, val] of Object.entries(editValues)) {
@@ -100,33 +155,48 @@ function SystemTabContent() {
     }
     if (Object.keys(changes).length === 0) {
       setMessage({ type: "success", text: t("settings.system.noChanges") });
-      setSaving(false);
       return;
     }
+    writePendingRef.current = true;
+    setSaving(true);
     try {
       await settingsApi.updateSettings(token, changes);
+      if (!mountedRef.current) return;
       setMessage({ type: "success", text: t("settings.system.saved") });
       await loadSettings();
     } catch (err: unknown) {
+      if (!mountedRef.current) return;
       const msg = err instanceof Error ? err.message : t("common.operationFailed");
       setMessage({ type: "error", text: msg });
     } finally {
-      setSaving(false);
+      writePendingRef.current = false;
+      if (mountedRef.current) {
+        setSaving(false);
+      }
     }
   };
 
   const handleReset = async (key: string) => {
-    if (!token) return;
+    if (!token || writePendingRef.current || retryingSettingsRef.current || settingsErrorRef.current !== null) return;
+    writePendingRef.current = true;
+    setResetting(true);
     try {
       await settingsApi.resetSetting(token, key);
+      if (!mountedRef.current) return;
       await loadSettings();
-    } catch { /* ignore */ }
+    } catch { /* ignore */ } finally {
+      writePendingRef.current = false;
+      if (mountedRef.current) {
+        setResetting(false);
+      }
+    }
   };
 
   if (loading) {
     return <div className="py-8 text-center text-muted-foreground">{t("common.loading")}</div>;
   }
 
+  const controlsDisabled = Boolean(settingsError) || retryingSettings || saving || resetting;
   const grouped = CATEGORY_ORDER.map((cat) => ({
     category: cat,
     items: definitions.filter((d) => d.category === cat),
@@ -145,9 +215,9 @@ function SystemTabContent() {
 
   const sourceBadge = (source: string) => {
     const colors: Record<string, string> = {
-      db: "bg-info/10 text-info",
-      env: "bg-warning/10 text-warning-foreground dark:text-warning",
-      default: "bg-muted text-muted-foreground",
+      db: "bg-info/10 text-[hsl(var(--info-text))]",
+      env: "bg-warning/10 text-[hsl(var(--warning-text))]",
+      default: "bg-muted text-foreground/85",
     };
     return (
       <span className={cn("rounded px-1.5 py-0.5 text-micro font-medium uppercase", colors[source] || colors.default)}>
@@ -162,11 +232,10 @@ function SystemTabContent() {
 
       <section
         aria-labelledby="security-risk-summary-title"
-        className="rounded-lg border border-border bg-card shadow-sm relative overflow-hidden p-5 space-y-4"
+        className="rounded-lg border border-border bg-card shadow-sm p-5 space-y-4"
       >
-        <div className="absolute top-0 left-0 w-1 h-full bg-warning/60" />
         <div className="flex items-start gap-3">
-          <span className="mt-0.5 rounded-full bg-warning/10 p-2 text-warning-foreground dark:text-warning">
+          <span className="mt-0.5 rounded-full bg-warning/10 p-2 text-[hsl(var(--warning-text))]">
             <ShieldAlert className="size-4" aria-hidden />
           </span>
           <div className="space-y-1">
@@ -180,7 +249,7 @@ function SystemTabContent() {
         </div>
 
         {securityRiskError ? (
-          <p className="rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-sm text-destructive" role="status">
+          <p className="rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-sm text-[hsl(var(--destructive-text))]" role="status">
             {t("settings.system.securityRisk.loadFailed")}: {securityRiskError}
           </p>
         ) : null}
@@ -226,9 +295,25 @@ function SystemTabContent() {
         ) : null}
       </section>
 
+      {settingsError ? (
+        <InlineAlert tone="critical" title={t("settings.system.loadFailed")}>
+          <div className="flex flex-wrap items-center gap-3 pt-1">
+            <span>{settingsError}</span>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => void retryLoadSettings()}
+              disabled={retryingSettings || saving || resetting}
+            >
+              {t("common.retry")}
+            </Button>
+          </div>
+        </InlineAlert>
+      ) : null}
+
       {grouped.map(({ category, items }) => (
-        <div key={category} className="rounded-lg border border-border bg-card shadow-sm relative overflow-hidden p-5 space-y-4">
-          <div className="absolute top-0 left-0 w-1 h-full bg-primary/50" />
+        <div key={category} className="rounded-lg border border-border bg-card shadow-sm p-5 space-y-4">
           <h3 className="text-sm font-semibold">{categoryLabels[category] || category}</h3>
           {items.map((def) => {
             const resolved = values[def.key];
@@ -238,7 +323,7 @@ function SystemTabContent() {
                   <div className="flex items-center gap-2">
                     <p className="text-sm font-medium truncate">{def.description}</p>
                     {def.requiresRestart && (
-                      <span className="inline-flex items-center gap-0.5 text-micro text-warning-foreground dark:text-warning" title={t("settings.system.requiresRestart")}>
+                      <span className="inline-flex items-center gap-0.5 text-micro text-[hsl(var(--warning-text))]" title={t("settings.system.requiresRestart")}>
                         <AlertTriangle className="size-3" aria-hidden />
                         {t("settings.system.restart")}
                       </span>
@@ -254,9 +339,13 @@ function SystemTabContent() {
                     <select
                       id={def.key}
                       aria-label={def.description}
-                      className="h-8 rounded-md border border-input bg-background px-2 text-sm w-24"
+                      disabled={controlsDisabled}
+                      className="h-8 rounded-md border border-input bg-background px-2 text-sm w-24 disabled:cursor-not-allowed disabled:opacity-50"
                       value={editValues[def.key] || ""}
-                      onChange={(e) => setEditValues((prev) => ({ ...prev, [def.key]: e.target.value }))}
+                      onChange={(e) => {
+                        if (controlsDisabled) return;
+                        setEditValues((prev) => ({ ...prev, [def.key]: e.target.value }));
+                      }}
                     >
                       <option value="true">{t("common.enabled")}</option>
                       <option value="false">{t("common.disabled")}</option>
@@ -265,13 +354,24 @@ function SystemTabContent() {
                     <input
                       id={def.key}
                       aria-label={def.description}
-                      className="h-8 w-28 rounded-md border border-input bg-background px-2 text-sm"
+                      disabled={controlsDisabled}
+                      className="h-8 w-28 rounded-md border border-input bg-background px-2 text-sm disabled:cursor-not-allowed disabled:opacity-50"
                       value={editValues[def.key] || ""}
-                      onChange={(e) => setEditValues((prev) => ({ ...prev, [def.key]: e.target.value }))}
+                      onChange={(e) => {
+                        if (controlsDisabled) return;
+                        setEditValues((prev) => ({ ...prev, [def.key]: e.target.value }));
+                      }}
                     />
                   )}
                   {resolved?.source === "db" && (
-                    <Button variant="ghost" size="sm" className="h-8 text-xs" onClick={() => handleReset(def.key)}>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      className="h-8 text-xs"
+                      disabled={controlsDisabled}
+                      onClick={() => void handleReset(def.key)}
+                    >
                       {t("settings.system.reset")}
                     </Button>
                   )}
@@ -283,14 +383,16 @@ function SystemTabContent() {
       ))}
 
       {message && (
-        <p className={cn("text-sm", message.type === "error" ? "text-destructive" : "text-success")}>
+        <p className={cn("text-sm", message.type === "error" ? "text-[hsl(var(--destructive-text))]" : "text-[hsl(var(--success-text))]")}>
           {message.text}
         </p>
       )}
 
-      <Button onClick={handleSave} disabled={saving}>
-        {saving ? t("common.loading") : t("common.save")}
-      </Button>
+      {grouped.length > 0 ? (
+        <Button type="button" onClick={() => void handleSave()} disabled={controlsDisabled}>
+          {saving ? t("common.loading") : t("common.save")}
+        </Button>
+      ) : null}
     </div>
   );
 }

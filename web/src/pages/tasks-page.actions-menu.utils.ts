@@ -146,6 +146,41 @@ export function canManageTaskRcloneVersioning(
   return canManageRcloneVersioning && task.executorType === "rclone" && Boolean(task.rclonePublication);
 }
 
+/** Why the version setup is not offered for a file backup that could otherwise have it; null when it is, or never applies. */
+export function versioningUnavailableReason(
+  task: TaskRecord,
+  access: { canWriteTasks: boolean; canManageVersioning: boolean },
+): "admin" | "database" | "unsupported" | null {
+  const publication = task.executorType === "rsync"
+    ? task.rsyncPublication
+    : task.executorType === "rclone" ? task.rclonePublication : undefined;
+  // Without a publication summary nothing is known about this task, so nothing is claimed.
+  if (!access.canWriteTasks || task.archived === true || !publication) return null;
+  // Only a database-only policy generates an Rsync task without a source.
+  const database = task.executorType === "rsync" && task.source === "policy" && !task.rsyncSource?.trim();
+  if (!access.canManageVersioning) return database ? "database" : "admin";
+  if (canManageTaskRsyncVersioning(task, true) || canManageTaskRcloneVersioning(task, true)) return null;
+  return database ? "database" : "unsupported";
+}
+
+/** How many copies the task keeps as configured now; null when Xirang does not manage them or cannot tell. */
+export function taskCopies(task: TaskRecord): "latest" | "versions" | null {
+  switch (task.executorType) {
+    case "restic":
+      return "versions";
+    case "composed":
+      return composedSetupPhase(task) === "activated" ? "versions" : null;
+    case "rsync":
+    case "rclone": {
+      const publication = task.executorType === "rsync" ? task.rsyncPublication : task.rclonePublication;
+      if (!publication) return null;
+      return publication.mode === "legacy_mutable" ? "latest" : "versions";
+    }
+    default:
+      return null;
+  }
+}
+
 /** A composed task needs setup until it is bound to its managed repository, whether or not it is paused. */
 export function needsComposedSetup(task: TaskRecord): boolean {
   return task.archived !== true && composedSetupPhase(task) === "pending";

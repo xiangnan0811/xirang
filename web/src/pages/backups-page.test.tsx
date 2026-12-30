@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Navigate, NavLink, Outlet, Route, Routes, createMemoryRouter, RouterProvider, useLocation, useNavigate } from "react-router-dom";
+import i18n from "@/i18n";
 import { ApiError } from "@/lib/api/core";
 import { canonicalizeBackupLocation } from "@/lib/backup-navigation";
 
@@ -88,6 +89,7 @@ const {
   preparePreviewSourceMock,
   issueTicketMock,
   listBackupAssetsMock,
+  searchBackupAssetsMock,
   listBackupRepositoriesMock,
   listRecoveryPointsMock,
   listBackupFileSourceNodesMock,
@@ -123,6 +125,7 @@ const {
   preparePreviewSourceMock: vi.fn(),
   issueTicketMock: vi.fn(),
   listBackupAssetsMock: vi.fn(),
+  searchBackupAssetsMock: vi.fn(),
   listBackupRepositoriesMock: vi.fn(),
   listRecoveryPointsMock: vi.fn(),
   listBackupFileSourceNodesMock: vi.fn(),
@@ -194,6 +197,7 @@ vi.mock("@/lib/api/client", () => ({
     preparePreviewSource: preparePreviewSourceMock,
     issueTicket: issueTicketMock,
     listBackupAssets: listBackupAssetsMock,
+    search: searchBackupAssetsMock,
     listBackupRepositories: listBackupRepositoriesMock,
     listRecoveryPoints: listRecoveryPointsMock,
     listBackupFileSourceNodes: listBackupFileSourceNodesMock,
@@ -270,6 +274,7 @@ describe("BackupsPage", () => {
     });
     issueTicketMock.mockReset();
     listBackupAssetsMock.mockReset();
+    searchBackupAssetsMock.mockReset();
     listBackupRepositoriesMock.mockReset();
     listBackupRepositoriesMock.mockResolvedValue({ items: [], nextCursor: null });
     listRecoveryPointsMock.mockReset();
@@ -302,7 +307,7 @@ describe("BackupsPage", () => {
     getStorageUsageMock.mockResolvedValue(storageUsage);
 
     renderBackups("/app/backups/overview");
-    expect(await screen.findByRole("link", { name: /Configure backup task|配置备份任务/ })).toHaveAttribute("href", "/app/tasks");
+    expect(await screen.findByRole("link", { name: /New backup task|新建备份任务/ })).toHaveAttribute("href", "/app/tasks");
     expect(await screen.findByText(/Backup Confidence|备份可信度/)).toBeInTheDocument();
     await waitFor(() => expect(document.getElementById("backup-assets-ga")).toBeInTheDocument());
     expect((await screen.findAllByText(/Insufficient proof|证据不足/)).length).toBeGreaterThan(0);
@@ -335,18 +340,24 @@ describe("BackupsPage", () => {
 
     renderBackups("/app/backups/overview");
 
-    const nextSteps = await screen.findByRole("region", { name: /What you can do now|当前可以做什么/ });
-    expect(within(nextSteps).getByRole("link", { name: /Browse backup files|浏览备份文件/ }))
+    const nextSteps = await screen.findByRole("region", { name: i18n.t("backups.overview.nextTitle") });
+    expect(within(nextSteps).getByRole("link", { name: /Find backup files|查找备份文件/ }))
       .toHaveAttribute("href", "/app/backups/data");
-    expect(within(nextSteps).getByRole("link", { name: /Open Recovery|打开恢复/ }))
+    expect(within(nextSteps).getByRole("link", { name: /Restore activity|恢复记录/ }))
       .toHaveAttribute("href", "/app/backups/recovery");
 
     const confidence = await screen.findByText(/Backup Confidence|备份可信度/);
+    const problems = await screen.findByRole("heading", { name: /Problem Nodes|问题节点与策略/ });
+    const recentRuns = screen.getByRole("heading", { name: /Recent backup runs|最近备份执行/ });
+    const trend = screen.getByRole("heading", { name: /7-Day Backup Trend|近 7 天备份趋势/ });
     const settings = screen.getByRole("region", { name: /Advanced settings|高级设置/ });
     const disclosure = settings.querySelector("details") as HTMLDetailsElement;
     expect(disclosure.open).toBe(false);
     expect(nextSteps.compareDocumentPosition(confidence) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(confidence.compareDocumentPosition(settings) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(confidence.compareDocumentPosition(problems) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(problems.compareDocumentPosition(recentRuns) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(recentRuns.compareDocumentPosition(trend) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(trend.compareDocumentPosition(settings) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(within(settings).getByRole("heading", { level: 2, name: /Advanced settings|高级设置/ })).toBeInTheDocument();
     expect(within(settings).getByTestId("private-network-content-transport")).toHaveTextContent("test-token");
     await waitFor(() => expect(within(settings).getByRole("switch", { hidden: true })).toBeChecked());
@@ -376,9 +387,9 @@ describe("BackupsPage", () => {
 
     renderBackups("/app/backups/overview");
 
-    const nextSteps = await screen.findByRole("region", { name: /What you can do now|当前可以做什么/ });
+    const nextSteps = await screen.findByRole("region", { name: i18n.t("backups.overview.nextTitle") });
     expect(await within(nextSteps).findByText(/New restores cannot be started|目前不能开始新的恢复/)).toBeInTheDocument();
-    expect(within(nextSteps).getByRole("link", { name: /Open Recovery|打开恢复/ }))
+    expect(within(nextSteps).getByRole("link", { name: /Restore activity|恢复记录/ }))
       .toHaveAttribute("href", "/app/backups/recovery");
     expect(listGuidedJobsMock).not.toHaveBeenCalled();
   });
@@ -391,8 +402,8 @@ describe("BackupsPage", () => {
 
     renderBackups("/app/backups/overview");
 
-    const nextSteps = await screen.findByRole("region", { name: /What you can do now|当前可以做什么/ });
-    expect(within(nextSteps).getByRole("link", { name: /Open Recovery|打开恢复/ }))
+    const nextSteps = await screen.findByRole("region", { name: i18n.t("backups.overview.nextTitle") });
+    expect(within(nextSteps).getByRole("link", { name: /Restore activity|恢复记录/ }))
       .toHaveAttribute("href", "/app/backups/recovery");
     expect(await within(nextSteps).findByRole("link", { name: /2 restoring|2 项恢复中/ }))
       .toHaveAttribute("href", "/app/backups/recovery#recovery-active");
@@ -423,7 +434,7 @@ describe("BackupsPage", () => {
 
     renderBackups("/app/backups/overview");
 
-    const nextSteps = await screen.findByRole("region", { name: /What you can do now|当前可以做什么/ });
+    const nextSteps = await screen.findByRole("region", { name: i18n.t("backups.overview.nextTitle") });
     expect(await within(nextSteps).findByRole("link", { name: /1 restoring|1 项恢复中/ }))
       .toHaveAttribute("href", `/app/backups/recovery?planId=${planId}&jobId=${jobId}&guided=1`);
   });
@@ -437,7 +448,7 @@ describe("BackupsPage", () => {
     renderBackups(fileView);
 
     await user.click(screen.getByRole("tab", { name: /Overview|概览/ }));
-    const browse = await screen.findByRole("link", { name: /Browse backup files|浏览备份文件/ });
+    const browse = await screen.findByRole("link", { name: /Find backup files|查找备份文件/ });
     await user.click(browse);
 
     expect(screen.getByTestId("backups-location").textContent).toBe(fileView);
@@ -464,7 +475,8 @@ describe("BackupsPage", () => {
 
     authRef.current = { ...authRef.current, token: "operator-token", role: "operator" };
     const operator = renderBackups("/app/backups/overview#backup-assets-ga");
-    const operatorSteps = await screen.findByRole("region", { name: /What you can do now|当前可以做什么/ });
+    const operatorSteps = await screen.findByRole("region", { name: i18n.t("backups.overview.nextTitle") });
+    expect(screen.getByRole("link", { name: /New backup task|新建备份任务/ })).toHaveAttribute("href", "/app/tasks");
     expect(within(operatorSteps).getAllByRole("link").map((link) => link.getAttribute("href")))
       .toEqual(["/app/backups/data"]);
     expect(within(operatorSteps).getByText(/administrator|管理员/)).toBeInTheDocument();
@@ -472,16 +484,23 @@ describe("BackupsPage", () => {
     operator.unmount();
 
     authRef.current = { ...authRef.current, token: "viewer-token", role: "viewer" };
-    renderBackups("/app/backups/overview");
-    const viewerSteps = await screen.findByRole("region", { name: /What you can do now|当前可以做什么/ });
+    const viewer = renderBackups("/app/backups/overview");
+    const viewerSteps = await screen.findByRole("region", { name: i18n.t("backups.overview.nextTitle") });
+    expect(screen.queryByRole("link", { name: /New backup task|新建备份任务/ })).not.toBeInTheDocument();
     expect(within(viewerSteps).queryAllByRole("link")).toHaveLength(0);
     expect(listGuidedJobsMock).not.toHaveBeenCalled();
-    expect(screen.getAllByRole("link").every((link) => {
+    expect(screen.queryAllByRole("link").every((link) => {
       const href = link.getAttribute("href") ?? "";
       return !href.startsWith("/app/backups/data") && !href.startsWith("/app/backups/recovery?");
     })).toBe(true);
     expect(screen.queryByRole("region", { name: /Advanced settings|高级设置/ })).not.toBeInTheDocument();
     expectNoBackupDataRequests();
+    viewer.unmount();
+
+    authRef.current = { ...authRef.current, token: null, role: null };
+    renderBackups("/app/backups/overview");
+    await screen.findByRole("region", { name: i18n.t("backups.overview.nextTitle") });
+    expect(screen.queryByRole("link", { name: /New backup task|新建备份任务/ })).not.toBeInTheDocument();
   });
 
   it("demo 模式无 token 时展示 mock 可信路径和故障路径", async () => {
@@ -518,11 +537,11 @@ describe("BackupsPage", () => {
     const tablist = await screen.findByRole("tablist", { name: /Backup views|备份视图/ });
     expect(tablist).toBeInTheDocument();
     expect(tablist).toHaveClass("min-h-11");
-    expect(within(tablist).getAllByRole("tab").map((tab) => tab.textContent)).toEqual(["概览", "文件", "恢复"]);
+    expect(within(tablist).getAllByRole("tab").map((tab) => tab.textContent)).toEqual(["概览", "文件", "恢复记录"]);
     expect(within(tablist).getAllByRole("tab").every((tab) => tab.className.includes("min-h-11"))).toBe(true);
     expect(screen.getByRole("tab", { name: /Overview|概览/ })).toHaveAttribute("aria-selected", "false");
     expect(screen.getByRole("tab", { name: /Files|文件/ })).toHaveAttribute("aria-selected", "true");
-    expect(screen.getByRole("tab", { name: /Recovery|恢复/ })).toHaveAttribute("aria-selected", "false");
+    expect(screen.getByRole("tab", { name: /Restore activity|恢复记录/ })).toHaveAttribute("aria-selected", "false");
     expect(screen.getAllByRole("tabpanel", { hidden: true })).toHaveLength(3);
     expect(screen.getByRole("tabpanel", { name: /Files|文件/ })).not.toHaveAttribute("hidden");
     expect(screen.getByRole("heading", { name: /^(Files|文件)$/ })).toBeInTheDocument();
@@ -536,8 +555,8 @@ describe("BackupsPage", () => {
     expect(await screen.findByRole("tab", { name: /Files|文件/ })).toHaveAttribute("aria-selected", "true");
     expect(getBackupHealthMock).not.toHaveBeenCalled();
 
-    await user.click(screen.getByRole("tab", { name: /Recovery|恢复/ }));
-    expect(await screen.findByRole("tab", { name: /Recovery|恢复/ })).toHaveAttribute("aria-selected", "true");
+    await user.click(screen.getByRole("tab", { name: /Restore activity|恢复记录/ }));
+    expect(await screen.findByRole("tab", { name: /Restore activity|恢复记录/ })).toHaveAttribute("aria-selected", "true");
     expect(getBackupHealthMock).not.toHaveBeenCalled();
   });
 
@@ -599,9 +618,9 @@ describe("BackupsPage", () => {
     expect(within(onboarding).getByRole("link", { name: /View service status|查看服务状态/ }))
       .toHaveAttribute("href", "/app/backups/overview#backup-assets-ga");
     expect(within(onboarding).queryByRole("link", { name: /Return to overview|返回概览/ })).not.toBeInTheDocument();
-    expect(within(onboarding).getByRole("button", { name: /Processing coverage|处理覆盖/ })).toBeEnabled();
+    expect(within(onboarding).getByRole("button", { name: /File processing progress|文件处理进度/ })).toBeEnabled();
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-    expect(screen.queryByText(/Loading processing coverage|正在加载处理覆盖/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Loading file processing progress|正在加载文件处理进度/)).not.toBeInTheDocument();
     expect(screen.queryByLabelText(/^(Node|节点)$/)).not.toBeInTheDocument();
     expect(screen.queryByRole("region", { name: /^(File source|文件来源)$/ })).not.toBeInTheDocument();
     expect(screen.queryByRole("region", { name: /File results|文件结果/ })).not.toBeInTheDocument();
@@ -625,7 +644,7 @@ describe("BackupsPage", () => {
     expect(within(onboarding).getByRole("link", { name: /Return to overview|返回概览/ }))
       .toHaveAttribute("href", "/app/backups/overview");
     expect(within(onboarding).getAllByRole("link")).toHaveLength(1);
-    expect(screen.queryByRole("button", { name: /Processing coverage|处理覆盖/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /File processing progress|文件处理进度/ })).not.toBeInTheDocument();
     expect(screen.queryByRole("link", { name: /Go to Tasks|前往任务/ })).not.toBeInTheDocument();
     expect(screen.queryByRole("link", { name: /View service status|查看服务状态/ })).not.toBeInTheDocument();
   });
@@ -846,7 +865,7 @@ describe("BackupsPage", () => {
     const route = `/app/backups/data?repositoryId=${repository.id}`;
     const adminPage = renderBackups(route);
 
-    expect(await screen.findByRole("button", { name: /Processing coverage|处理覆盖/ })).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: /File processing progress|文件处理进度/ })).toBeInTheDocument();
     adminPage.unmount();
 
     authRef.current = {
@@ -860,7 +879,7 @@ describe("BackupsPage", () => {
     };
     renderBackups(route);
     expect(await screen.findByRole("region", { name: /File results|文件结果/ })).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: /Processing coverage|处理覆盖/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /File processing progress|文件处理进度/ })).not.toBeInTheDocument();
   });
 
   it("pushes a new export handle, restores it with Back, and replace-dismisses it", async () => {
@@ -949,43 +968,251 @@ describe("BackupsPage", () => {
     await waitFor(() => expect(screen.getByTestId("backups-location").textContent).toBe("/app/backups/overview"));
   });
 
-  it("hydrates an omitted data layout from the bounded browser preference", async () => {
+  it("hydrates an omitted data layout from the bounded browser preference and reveals browser controls once a version is selected", async () => {
     getBackupHealthMock.mockResolvedValue(backupHealth);
+    const backupSetId = "c".repeat(32);
     listBackupFileSourceNodesMock.mockResolvedValue({ status: "available", value: { items: [browsableSourceNode], nextCursor: null } });
+    listBackupFileSourceSetsMock.mockResolvedValue({
+      status: "available",
+      value: {
+        items: [{ backupSetId, nodeId: 7, displayLabel: "每日", lineageKind: "task", versionCount: 1, latestRetainedAt: null, catalogCoverage: "complete", browseState: "browsable", unavailableReason: null }],
+        nextCursor: null,
+      },
+    });
+    listBackupFileSourceVersionsMock.mockResolvedValue({
+      status: "available",
+      value: {
+        items: [{
+          recoveryPointId: recoveryPoint.id,
+          repositoryId: repository.id,
+          producingTaskId: 7,
+          capturedAt: recoveryPoint.capturedAt,
+          committedAt: recoveryPoint.committedAt,
+          createdAt: recoveryPoint.createdAt,
+          lifecycleState: "committed",
+          catalogCoverage: "complete",
+          browseState: "browsable",
+          unavailableReason: null,
+          contentAvailability: { available: true, reason: null },
+          entryCount: 1,
+          logicalBytes: 1,
+          permissions: { list: true, preview: false, download: false },
+        }],
+        nextCursor: null,
+      },
+    });
+    listBackupRepositoriesMock.mockResolvedValue({ items: [{ status: "available", value: repository }], nextCursor: null });
+    getRecoveryPointMock.mockResolvedValue({ status: "available", value: recoveryPoint });
+    listBackupAssetsMock.mockResolvedValue({ items: [], nextCursor: null });
     window.localStorage.setItem(
       BACKUP_ASSETS_PREFERENCES_KEY,
       JSON.stringify({ version: 1, layout: "grid", contextWidth: 320, inspectorWidth: 480 })
     );
 
-    renderBackups("/app/backups/data");
+    const unselected = renderBackups("/app/backups/data");
 
     await waitFor(() =>
       expect(screen.getByTestId("backups-location")).toHaveTextContent(
         "/app/backups/data?layout=grid"
       )
     );
-    expect(screen.getByRole("radio", { name: /Grid|网格/ })).toHaveAttribute(
+    expect(screen.getByRole("searchbox")).toBeInTheDocument();
+    expect(screen.getByRole("combobox", { name: /Search scope|搜索范围/ })).toHaveValue("all_retained");
+    expect(screen.queryByRole("navigation", { name: /Directory breadcrumb|目录位置/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("combobox", { name: /Sort|排序/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("radio", { name: /Grid|网格/ })).not.toBeInTheDocument();
+    unselected.unmount();
+
+    renderBackups(`/app/backups/data?nodeId=7&backupSetId=${backupSetId}&repositoryId=${repository.id}&taskId=7&recoveryPointId=${recoveryPoint.id}`);
+
+    await waitFor(() =>
+      expect(screen.getByTestId("backups-location")).toHaveTextContent("layout=grid")
+    );
+    expect(await screen.findByRole("radio", { name: /Grid|网格/ })).toHaveAttribute(
       "aria-checked",
       "true"
     );
   });
 
+  it.each(["admin", "operator"] as const)(
+    "lets %s run an unscoped cross-retained search before selecting a version",
+    async (role) => {
+      const originalRect = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "getBoundingClientRect");
+      const originalOffsetHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "offsetHeight");
+      const originalOffsetWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "offsetWidth");
+      const originalClientHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientHeight");
+      const originalClientWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
+      Object.defineProperty(HTMLElement.prototype, "getBoundingClientRect", {
+        configurable: true,
+        value: () => ({
+          x: 0,
+          y: 0,
+          top: 0,
+          left: 0,
+          right: 1024,
+          bottom: 640,
+          width: 1024,
+          height: 640,
+          toJSON: () => ({}),
+        }) as DOMRect,
+      });
+      Object.defineProperties(HTMLElement.prototype, {
+        offsetHeight: { configurable: true, get: () => 640 },
+        offsetWidth: { configurable: true, get: () => 1024 },
+        clientHeight: { configurable: true, get: () => 640 },
+        clientWidth: { configurable: true, get: () => 1024 },
+      });
+
+      try {
+        authRef.current = { ...authRef.current, token: `${role}-token`, role };
+        listBackupFileSourceNodesMock.mockResolvedValue({
+          status: "available",
+          value: { items: [browsableSourceNode], nextCursor: null },
+        });
+        const hitRow = buildAssetRows(2)[1];
+        const hitAsset = { ...hitRow.asset, name: "cross-source-hit.yaml" };
+        searchBackupAssetsMock.mockResolvedValue({
+          status: "available",
+          value: {
+            queryGeneration: "f".repeat(64),
+            indexes: [],
+            items: [
+              {
+                ref: hitAsset.ref,
+                asset: hitAsset,
+                hitFields: ["name"],
+                score: 1,
+                snippet: null,
+              },
+            ],
+            nextCursor: null,
+            total: 1,
+            totalRelation: "exact",
+            authoritativeEmpty: false,
+            coverage: { status: "complete" },
+            suggestions: [],
+            capabilities: { metadata: true, content: false },
+            permissions: { list: true, secretReveal: false },
+          },
+        });
+
+        const user = userEvent.setup();
+        renderBackups("/app/backups/data");
+
+        const searchbox = await screen.findByRole("searchbox", { name: /Search files|搜索文件/ });
+        expect(screen.getByRole("combobox", { name: /Search scope|搜索范围/ })).toHaveValue("all_retained");
+        expect(screen.getByRole("option", { name: /Current version|当前恢复点/ })).toBeDisabled();
+        expect(screen.queryByRole("navigation", { name: /Directory breadcrumb|目录位置/ })).not.toBeInTheDocument();
+        expect(screen.queryByRole("combobox", { name: /Sort|排序/ })).not.toBeInTheDocument();
+        expect(screen.queryByRole("radiogroup", { name: /Layout|布局/ })).not.toBeInTheDocument();
+
+        await user.type(searchbox, "cross-source-hit.yaml");
+        await user.click(screen.getByRole("button", { name: /^(Search|搜索)$/ }));
+
+        await waitFor(() =>
+          expect(searchBackupAssetsMock).toHaveBeenCalledWith(
+            `${role}-token`,
+            expect.objectContaining({
+              query: expect.objectContaining({
+                root: {
+                  op: "or",
+                  children: [
+                    { op: "term", field: "name", text: "cross-source-hit.yaml" },
+                    { op: "term", field: "path", text: "cross-source-hit.yaml" },
+                  ],
+                },
+                scope: {
+                  mode: "all_retained",
+                  repositoryIds: [],
+                  taskIds: [],
+                  recoveryPointIds: [],
+                },
+              }),
+            }),
+          ),
+        );
+        expect(screen.getByTestId("backups-location").textContent).toBe(
+          "/app/backups/data?view=search&scope=all_retained",
+        );
+        expect(
+          await screen.findByRole("button", {
+            name: /Open file or directory cross-source-hit.yaml|打开文件或目录 cross-source-hit.yaml/,
+          }),
+        ).toBeInTheDocument();
+        expect(screen.getByRole("combobox", { name: /Sort|排序/ })).toBeInTheDocument();
+        expect(screen.getByRole("radiogroup", { name: /Layout|布局/ })).toBeInTheDocument();
+        expect(screen.queryByRole("navigation", { name: /Directory breadcrumb|目录位置/ })).not.toBeInTheDocument();
+
+        await user.click(screen.getByRole("button", { name: /Clear query|清空条件/ }));
+        await waitFor(() =>
+          expect(screen.getByTestId("backups-location").textContent).toBe("/app/backups/data"),
+        );
+        expect(screen.queryByRole("combobox", { name: /Sort|排序/ })).not.toBeInTheDocument();
+        expect(screen.queryByRole("radiogroup", { name: /Layout|布局/ })).not.toBeInTheDocument();
+      } finally {
+        const restore = (key: string, desc: PropertyDescriptor | undefined) => {
+          if (desc) Object.defineProperty(HTMLElement.prototype, key, desc);
+          else Reflect.deleteProperty(HTMLElement.prototype, key);
+        };
+        restore("getBoundingClientRect", originalRect);
+        restore("offsetHeight", originalOffsetHeight);
+        restore("offsetWidth", originalOffsetWidth);
+        restore("clientHeight", originalClientHeight);
+        restore("clientWidth", originalClientWidth);
+      }
+    },
+  );
+
   it("persists a user layout change while preserving unrelated route state", async () => {
     getBackupHealthMock.mockResolvedValue(backupHealth);
+    const backupSetId = "c".repeat(32);
+    listBackupFileSourceNodesMock.mockResolvedValue({ status: "available", value: { items: [browsableSourceNode], nextCursor: null } });
+    listBackupFileSourceSetsMock.mockResolvedValue({
+      status: "available",
+      value: {
+        items: [{ backupSetId, nodeId: 7, displayLabel: "每日", lineageKind: "task", versionCount: 1, latestRetainedAt: null, catalogCoverage: "complete", browseState: "browsable", unavailableReason: null }],
+        nextCursor: null,
+      },
+    });
+    listBackupFileSourceVersionsMock.mockResolvedValue({
+      status: "available",
+      value: {
+        items: [{
+          recoveryPointId: recoveryPoint.id,
+          repositoryId: repository.id,
+          producingTaskId: 7,
+          capturedAt: recoveryPoint.capturedAt,
+          committedAt: recoveryPoint.committedAt,
+          createdAt: recoveryPoint.createdAt,
+          lifecycleState: "committed",
+          catalogCoverage: "complete",
+          browseState: "browsable",
+          unavailableReason: null,
+          contentAvailability: { available: true, reason: null },
+          entryCount: 1,
+          logicalBytes: 1,
+          permissions: { list: true, preview: false, download: false },
+        }],
+        nextCursor: null,
+      },
+    });
+    listBackupRepositoriesMock.mockResolvedValue({ items: [{ status: "available", value: repository }], nextCursor: null });
+    getRecoveryPointMock.mockResolvedValue({ status: "available", value: recoveryPoint });
+    listBackupAssetsMock.mockResolvedValue({ items: [], nextCursor: null });
     window.localStorage.setItem(
       BACKUP_ASSETS_PREFERENCES_KEY,
       JSON.stringify({ version: 1, layout: "list", contextWidth: 320, inspectorWidth: 480 })
     );
     const user = userEvent.setup();
 
-    renderBackups("/app/backups/data?taskId=7");
+    renderBackups(`/app/backups/data?nodeId=7&backupSetId=${backupSetId}&repositoryId=${repository.id}&taskId=7&recoveryPointId=${recoveryPoint.id}`);
     await user.click(await screen.findByRole("radio", { name: /Grid|网格/ }));
 
-    await waitFor(() =>
-      expect(screen.getByTestId("backups-location")).toHaveTextContent(
-        "/app/backups/data?taskId=7&layout=grid"
-      )
-    );
+    await waitFor(() => {
+      const location = screen.getByTestId("backups-location").textContent ?? "";
+      expect(location).toContain("taskId=7");
+      expect(location).toContain("layout=grid");
+    });
     expect(JSON.parse(window.localStorage.getItem(BACKUP_ASSETS_PREFERENCES_KEY) ?? "null")).toEqual({
       version: 1,
       layout: "grid",
@@ -1140,7 +1367,7 @@ describe("BackupsPage", () => {
   it("hides task context when recovery has no producing task", async () => {
     renderBackups("/app/backups/recovery");
 
-    expect(await screen.findByRole("link", { name: /Browse recovery points|浏览恢复点/ })).toBeInTheDocument();
+    expect(await screen.findByRole("link", { name: /Find backup files|查找备份文件/ })).toBeInTheDocument();
     expect(screen.queryByRole("link", { name: /Task context|任务上下文/ })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Export|导出|Start recovery|开始恢复/ })).not.toBeInTheDocument();
   });
@@ -1236,7 +1463,7 @@ describe("BackupsPage", () => {
       "href",
       `/app/backups/data${filesSearch}`,
     );
-    expect(screen.getByRole("tab", { name: /Recovery|恢复/ })).toHaveAttribute("href", "/app/backups/recovery");
+    expect(screen.getByRole("tab", { name: /Restore activity|恢复记录/ })).toHaveAttribute("href", "/app/backups/recovery");
 
     await user.click(screen.getByRole("tab", { name: /Files|文件/ }));
     expect(screen.getByTestId("backups-location").textContent).toBe(`/app/backups/data${filesSearch}`);
@@ -1416,10 +1643,12 @@ describe("BackupsPage", () => {
     expectNoRecoveryWrites();
   });
 
-  it("gives an admin on a bare recovery route one browse entry and the restore history right below", async () => {
+  it("gives an admin on a bare recovery route one browse entry merged into the restore history header", async () => {
     renderBackups("/app/backups/recovery");
 
-    expect(await screen.findByRole("link", { name: /Browse recovery points|浏览恢复点/ })).toHaveAttribute("href", "/app/backups/data");
+    const history = await screen.findByRole("region", { name: /Restore activity|恢复记录/ });
+    expect(within(history).getByRole("link", { name: /Find backup files|查找备份文件/ })).toHaveAttribute("href", "/app/backups/data");
+    expect(screen.queryByRole("heading", { name: /Recovery evidence|恢复证据/ })).not.toBeInTheDocument();
     expect(await screen.findByText(/No restores yet|还没有恢复记录/)).toBeInTheDocument();
     expect(screen.queryByText(/No recovery point selected|尚未选择恢复点/)).not.toBeInTheDocument();
     expect(screen.queryByRole("region", { name: /Recovery point evidence|恢复点证据/ })).not.toBeInTheDocument();
@@ -1541,10 +1770,43 @@ describe("BackupsPage", () => {
   it("safe-resets an unknown recovery query without probing backup data", async () => {
     renderBackups(`/app/backups/recovery?repositoryId=${repository.id}`);
 
-    expect(await screen.findByRole("link", { name: /Browse recovery points|浏览恢复点/ })).toHaveAttribute("href", "/app/backups/data");
+    expect(await screen.findByRole("link", { name: /Find backup files|查找备份文件/ })).toHaveAttribute("href", "/app/backups/data");
     expect(screen.getByTestId("backups-location").textContent).toBe("/app/backups/recovery");
     expectNoBackupDataRequests();
     expectNoRecoveryWrites();
+  });
+
+  it("preserves the selected Files source and exact context when returning from Restore activity", async () => {
+    const user = userEvent.setup();
+    const backupSetId = "c".repeat(32);
+    const exactFileHref = `/app/backups/data?nodeId=7&backupSetId=${backupSetId}&repositoryId=${repository.id}&taskId=7&recoveryPointId=${recoveryPoint.id}`;
+    renderBackups(exactFileHref);
+
+    await user.click(screen.getByRole("tab", { name: /Restore activity|恢复记录/ }));
+    const history = await screen.findByRole("region", { name: /Restore activity|恢复记录/ });
+    expect(within(history).getByRole("link", { name: /Find backup files|查找备份文件/ }))
+      .toHaveAttribute("href", exactFileHref);
+  });
+
+  it("excludes repositories view and exportJobId when returning to Files from Restore activity", async () => {
+    const user = userEvent.setup();
+    const repoAdminView = renderBackups(`/app/backups/data?view=repositories&repositoryId=${repository.id}`);
+
+    await user.click(screen.getByRole("tab", { name: /Restore activity|恢复记录/ }));
+    const repoHistory = await screen.findByRole("region", { name: /Restore activity|恢复记录/ });
+    expect(within(repoHistory).getByRole("link", { name: /Find backup files|查找备份文件/ }))
+      .toHaveAttribute("href", "/app/backups/data");
+    repoAdminView.unmount();
+
+    const backupSetId = "c".repeat(32);
+    const exportJobId = "d".repeat(32);
+    const expectedHref = `/app/backups/data?nodeId=7&backupSetId=${backupSetId}&repositoryId=${repository.id}&taskId=7&recoveryPointId=${recoveryPoint.id}`;
+    renderBackups(`${expectedHref}&exportJobId=${exportJobId}`);
+
+    await user.click(screen.getByRole("tab", { name: /Restore activity|恢复记录/ }));
+    const exportHistory = await screen.findByRole("region", { name: /Restore activity|恢复记录/ });
+    expect(within(exportHistory).getByRole("link", { name: /Find backup files|查找备份文件/ }))
+      .toHaveAttribute("href", expectedHref);
   });
 
   it("removes backup data after the role loses access", async () => {
@@ -1580,7 +1842,7 @@ describe("BackupsPage", () => {
     ]);
     fireEvent.keyDown(screen.getByRole("tab", { name: /Files|文件/ }), { key: "End" });
     expect(screen.getByTestId("backups-location").textContent).toBe("/app/backups/recovery");
-    fireEvent.keyDown(screen.getByRole("tab", { name: /Recovery|恢复/ }), { key: "Home" });
+    fireEvent.keyDown(screen.getByRole("tab", { name: /Recovery|Restore activity|恢复记录|恢复/ }), { key: "Home" });
     expect(screen.getByTestId("backups-location").textContent).toBe("/app/backups/overview");
     fireEvent.keyDown(screen.getByRole("tab", { name: /Overview|概览/ }), { key: "ArrowDown" });
     expect(screen.getByTestId("backups-location").textContent).toBe(`/app/backups/data${filesSearch}`);

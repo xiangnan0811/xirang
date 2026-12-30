@@ -255,6 +255,14 @@ func validOpaqueReference(raw string) bool {
 	return true
 }
 
+// AttemptExecutors identifies backup tasks and run snapshots. A composed run
+// publishes through rsync, so its completion still uses the provider name.
+func AttemptExecutors() []string {
+	return []string{"rsync", "restic", "rclone", "composed"}
+}
+
+var attemptExecutorSQL = "('" + strings.Join(AttemptExecutors(), "', '") + "')"
+
 // ClassifiedAttemptPredicate is shared by trend, confidence and reporting
 // queries. The caller supplies a trusted SQL table alias (or an empty string)
 // and must still apply any date/scope predicate separately.
@@ -263,7 +271,7 @@ func ClassifiedAttemptPredicate(alias string) string {
 	if alias == "" {
 		alias = "task_runs"
 	}
-	return fmt.Sprintf("LOWER(COALESCE(%s.executor_type_snapshot, '')) IN ('rsync', 'restic', 'rclone') AND LOWER(COALESCE(%s.trigger_type, '')) NOT IN ('restore', 'drill')", alias, alias)
+	return fmt.Sprintf("LOWER(COALESCE(%s.executor_type_snapshot, '')) IN %s AND LOWER(COALESCE(%s.trigger_type, '')) NOT IN ('restore', 'drill')", alias, attemptExecutorSQL, alias)
 }
 
 // latestVerifiedForNodesSQL ranks only the requested, verified facts in the

@@ -49,7 +49,6 @@ vi.mock("react-i18next", () => ({
         "common.cancel": "Cancel",
         "common.saving": "Saving",
         "policyEditor.advancedSettings": "Advanced Settings",
-        "policyEditor.appAwareBackup": "App-aware Backup",
         "policyEditor.appProfileNone": "No profile",
         "policyEditor.backupVerify": "Backup Verification",
         "policyEditor.cronExpression": "Cron Expression",
@@ -82,11 +81,7 @@ vi.mock("react-i18next", () => ({
         "policyEditor.targetGuidance.create": "CREATE_TARGET_GUIDANCE",
         "policyEditor.targetGuidance.edit": "EDIT_TARGET_GUIDANCE",
         "policyEditor.targetGuidance.template": "TEMPLATE_TARGET_GUIDANCE",
-        "policyEditor.drill.title": "Recovery Drill",
-        "policyEditor.drill.unavailableTitle": "Recovery drills are unavailable",
         "policyEditor.drill.unavailableDesc": "Production restore drills are disabled.",
-        "policyEditor.drill.enable": "Enable automatic recovery drill",
-        "policyEditor.drill.trigger": "Trigger drill manually",
       };
       const label = labels[key] ?? key;
       return label.replace(/\{\{(\w+)\}\}/g, (_, name: string) => String(options?.[name] ?? ""));
@@ -105,6 +100,38 @@ vi.mock("@/lib/api/client", () => ({
 vi.mock("@/lib/api/escalation", () => ({
   createEscalationApi: () => apiFixture.escalationApi,
 }));
+
+// A real modal around a stand-in form, so stacking, focus return and submit bubbling behave as in the app.
+vi.mock("@/components/credential-editor-dialog", async () => {
+  const { Dialog, DialogContent, DialogTitle } = await vi.importActual<typeof import("@/components/ui/dialog")>("@/components/ui/dialog");
+  return {
+    CredentialEditorDialog: (props: {
+      open: boolean;
+      initialType?: string;
+      allowedTypes?: string[];
+      onOpenChange: (open: boolean) => void;
+      onSaved: () => void;
+      onCreated?: (credential: unknown) => void;
+    }) => (
+      <Dialog open={props.open} onOpenChange={props.onOpenChange}>
+        <DialogContent aria-describedby={undefined} data-type={`${props.initialType}|${props.allowedTypes?.join(",")}`}>
+          <DialogTitle>credential editor</DialogTitle>
+          <form
+            onSubmit={(event) => {
+              event.preventDefault();
+              props.onCreated?.({ id: 31, name: "fresh", type: props.initialType });
+              props.onSaved();
+              props.onOpenChange(false);
+            }}
+          >
+            <button type="submit">save credential</button>
+            <button type="button" onClick={() => props.onOpenChange(false)}>cancel credential</button>
+          </form>
+        </DialogContent>
+      </Dialog>
+    ),
+  };
+});
 
 vi.mock("@/components/ui/toast-sonner", () => ({
   toast: {
@@ -171,14 +198,18 @@ describe("PolicyEditorDialog", () => {
     render(<PolicyEditorDialog open onOpenChange={vi.fn()} onSave={vi.fn()} returnTask={12} />);
 
     await user.type(screen.getByLabelText("Policy Name"), "Draft retained");
+    // A files policy needs none of the database lists.
+    expect(screen.queryByText("policyRecovery.profilesFailed")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("radio", { name: "policyEditor.scope.databaseOnly" }));
+    await user.click(screen.getByRole("button", { name: "Advanced Settings" }));
     expect(await screen.findByText("policyRecovery.profilesFailed")).toBeInTheDocument();
-    expect(screen.getByText("policyRecovery.credentialsForbidden")).toBeInTheDocument();
     expect(screen.getByText("policyRecovery.escalationsFailed")).toBeInTheDocument();
-    const retries = screen.getAllByRole("button", { name: "policyRecovery.retry" });
-    for (const retryButton of retries) await user.click(retryButton);
+    for (const retryButton of screen.getAllByRole("button", { name: "policyRecovery.retry" })) await user.click(retryButton);
     await screen.findByRole("option", { name: "MySQL" });
     await user.selectOptions(screen.getByLabelText("Select Profile"), "mysql");
-    await screen.findByRole("option", { name: "main (mysql)" });
+    expect(await screen.findByText("policyRecovery.credentialsForbidden")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "policyRecovery.retry" }));
+    await screen.findByRole("option", { name: "main" });
     await user.selectOptions(screen.getByLabelText("Select Credential"), "4");
     expect(screen.getByLabelText("Policy Name")).toHaveValue("Draft retained");
     expect(screen.getByText("policyRecovery.credentialExpiry")).toBeInTheDocument();
@@ -193,6 +224,7 @@ describe("PolicyEditorDialog", () => {
     const user = userEvent.setup();
     render(<PolicyEditorDialog open onOpenChange={vi.fn()} editingPolicy={{ ...existingPolicy, escalationPolicyId: 19 }} onSave={onSave} />);
 
+    await user.click(screen.getByRole("button", { name: "Advanced Settings" }));
     expect(await screen.findByText("policyRecovery.escalationsFailed")).toBeInTheDocument();
     expect(screen.getByLabelText("escalation.tabTitle")).toHaveValue("19");
     await user.click(screen.getByRole("button", { name: "Update" }));
@@ -227,11 +259,11 @@ describe("PolicyEditorDialog", () => {
       />
     );
 
-    await user.click(screen.getByRole("button", { name: "Recovery Drill" }));
+    await user.click(screen.getByRole("button", { name: "Advanced Settings" }));
 
-    expect(screen.getByText("Recovery drills are unavailable")).toBeInTheDocument();
-    expect(screen.queryByRole("switch", { name: "Enable automatic recovery drill" })).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Trigger drill manually" })).not.toBeInTheDocument();
+    expect(screen.getByText("Production restore drills are disabled.")).toBeInTheDocument();
+    expect(screen.queryByRole("switch", { name: /drill/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /drill/i })).not.toBeInTheDocument();
     expect(apiMocks.triggerDrill).not.toHaveBeenCalled();
   });
 
@@ -243,10 +275,10 @@ describe("PolicyEditorDialog", () => {
       const oldCredentials = deferred<unknown[]>();
       const oldEscalations = deferred<unknown[]>();
       apiMocks.getProfiles.mockReturnValueOnce(oldProfiles.promise).mockResolvedValue([
-        { id: "mysql", name: "Current profile", credentialType: "mysql" },
+        { id: "mysql", name: "Current profile", credentialType: "customdb" },
       ]);
       apiMocks.getCredentials.mockReturnValueOnce(oldCredentials.promise).mockResolvedValue([
-        { id: 2, name: "Current credential", type: "mysql" },
+        { id: 2, name: "Current credential", type: "customdb" },
       ]);
       apiMocks.listEscalationPolicies.mockReturnValueOnce(oldEscalations.promise).mockResolvedValue([
         { id: 2, name: "Current escalation", enabled: true },
@@ -266,20 +298,22 @@ describe("PolicyEditorDialog", () => {
         bumpAuthSessionGeneration();
         view.rerender(<PolicyEditorDialog {...props} open />);
       }
+      await user.click(screen.getByRole("radio", { name: "policyEditor.scope.databaseOnly" }));
+      await user.click(screen.getByRole("button", { name: "Advanced Settings" }));
       await screen.findByRole("option", { name: "Current profile" });
       await user.selectOptions(screen.getByLabelText("Select Profile"), "mysql");
       await user.selectOptions(screen.getByLabelText("Select Credential"), "2");
       await user.selectOptions(document.querySelector<HTMLSelectElement>("#policy-edit-escalation")!, "2");
       await act(async () => {
-        oldProfiles.resolve([{ id: "old", name: "Old profile", credentialType: "mysql" }]);
-        oldCredentials.resolve([{ id: 1, name: "Old credential", type: "mysql" }]);
+        oldProfiles.resolve([{ id: "old", name: "Old profile", credentialType: "customdb" }]);
+        oldCredentials.resolve([{ id: 1, name: "Old credential", type: "customdb" }]);
         oldEscalations.resolve([{ id: 1, name: "Old escalation", enabled: true }]);
       });
       expect(screen.getByLabelText("Select Profile")).toHaveValue("mysql");
       expect(screen.getByLabelText("Select Credential")).toHaveValue("2");
       expect(document.querySelector("#policy-edit-escalation")).toHaveValue("2");
       expect(screen.getByRole("option", { name: "Current profile" })).toBeInTheDocument();
-      expect(screen.getByRole("option", { name: "Current credential (mysql)" })).toBeInTheDocument();
+      expect(screen.getByRole("option", { name: "Current credential" })).toBeInTheDocument();
       expect(screen.getByRole("option", { name: "Current escalation" })).toBeInTheDocument();
       expect(screen.queryByRole("option", { name: /Old|Disabled escalation/ })).not.toBeInTheDocument();
     },
@@ -373,18 +407,34 @@ describe("PolicyEditorDialog", () => {
     const user = userEvent.setup();
     const onSave = vi.fn().mockResolvedValue(undefined);
     render(<PolicyEditorDialog open onOpenChange={vi.fn()} onSave={onSave} />);
+    await user.type(screen.getByLabelText("Policy Name"), "Scheduled");
     await user.type(screen.getByLabelText("Source Path"), "/data/app");
-    await user.click(screen.getByRole("button", { name: "cron.toggleBuilder" }));
     await user.selectOptions(screen.getByLabelText("cron.executionFrequency"), "minutes");
     const interval = screen.getByLabelText("cron.minuteInterval");
     await user.clear(interval);
     await user.type(interval, "60");
     await user.click(screen.getByRole("button", { name: "Create" }));
     expect(onSave).not.toHaveBeenCalled();
-    await user.clear(screen.getByLabelText("Cron Expression"));
-    await user.type(screen.getByLabelText("Cron Expression"), "@daily");
+    expect(screen.getByLabelText("cron.executionFrequency")).toHaveFocus();
+    await user.selectOptions(screen.getByLabelText("cron.executionFrequency"), "custom");
+    await user.clear(screen.getByLabelText("cron.expression"));
+    await user.click(screen.getByRole("button", { name: "Create" }));
+    expect(screen.getByText("policyEditor.cronRequired")).toBeInTheDocument();
+    expect(onSave).not.toHaveBeenCalled();
+    await user.type(screen.getByLabelText("cron.expression"), "@daily");
     await user.click(screen.getByRole("button", { name: "Create" }));
     expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ cron: "@daily" }));
+  });
+
+  it("keeps the default UTC cron expression and explains schedule time zone behavior", async () => {
+    const user = userEvent.setup();
+    const onSave = vi.fn().mockResolvedValue(undefined);
+    render(<PolicyEditorDialog open onOpenChange={vi.fn()} onSave={onSave} />);
+    expect(screen.getByText("policyEditor.scheduleZoneHint")).toBeInTheDocument();
+    await user.type(screen.getByLabelText("Policy Name"), "Default UTC");
+    await user.type(screen.getByLabelText("Source Path"), "/data/app");
+    await user.click(screen.getByRole("button", { name: "Create" }));
+    expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ cron: "0 */2 * * *" }));
   });
 
   it("points at a missing source path instead of ignoring the save", async () => {
@@ -411,6 +461,7 @@ describe("PolicyEditorDialog database scope", () => {
   const databaseOnly = "policyEditor.scope.databaseOnly";
   const databaseAndFiles = "policyEditor.scope.databaseAndFiles";
   const directory = "policyEditor.scope.directory";
+  const files = "policyEditor.scope.files";
 
   beforeEach(() => {
     vi.clearAllMocks();
@@ -432,15 +483,20 @@ describe("PolicyEditorDialog database scope", () => {
     return onSave;
   }
 
-  it("defaults a new database policy to database only and requires a credential, not a path", async () => {
+  it("requires a database type and credential, not a path, for a whole service", async () => {
     const user = userEvent.setup();
     const onSave = renderEditor();
-    await screen.findByRole("option", { name: "MySQL" });
-    await user.selectOptions(screen.getByLabelText("Select Profile"), "mysql");
-
-    expect(screen.getByRole("radio", { name: databaseOnly })).toBeChecked();
+    expect(screen.getByRole("radio", { name: files })).toBeChecked();
     expect(screen.queryByRole("radio", { name: keep })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("radio", { name: databaseOnly }));
+    await screen.findByRole("option", { name: "MySQL" });
     expect(document.querySelector("#policy-edit-source")).toBeNull();
+    await user.type(screen.getByLabelText("Policy Name"), "Databases");
+
+    await user.click(screen.getByRole("button", { name: "Create" }));
+    expect(onSave).not.toHaveBeenCalled();
+    expect(screen.getByLabelText("Select Profile")).toHaveFocus();
+    await user.selectOptions(screen.getByLabelText("Select Profile"), "mysql");
 
     await user.click(screen.getByRole("button", { name: "Create" }));
     expect(onSave).not.toHaveBeenCalled();
@@ -458,10 +514,11 @@ describe("PolicyEditorDialog database scope", () => {
   it("requires a directory for database and directory backups", async () => {
     const user = userEvent.setup();
     const onSave = renderEditor();
+    await user.type(screen.getByLabelText("Policy Name"), "Both");
+    await user.click(screen.getByRole("radio", { name: databaseAndFiles }));
     await screen.findByRole("option", { name: "MySQL" });
     await user.selectOptions(screen.getByLabelText("Select Profile"), "mysql");
     await user.selectOptions(screen.getByLabelText("Select Credential"), "4");
-    await user.click(screen.getByRole("radio", { name: databaseAndFiles }));
 
     await user.click(screen.getByRole("button", { name: "Create" }));
     expect(onSave).not.toHaveBeenCalled();
@@ -511,7 +568,7 @@ describe("PolicyEditorDialog database scope", () => {
 
     expect(screen.getByRole("radio", { name: databaseOnly })).toBeChecked();
     expect(screen.getByRole("radio", { name: databaseAndFiles })).toBeDisabled();
-    expect(screen.getByRole("option", { name: "No profile" })).toBeDisabled();
+    expect(screen.getByRole("radio", { name: files })).toBeDisabled();
     expect(screen.getByText("policyEditor.scope.fixedDatabaseOnly")).toBeInTheDocument();
   });
 
@@ -527,18 +584,16 @@ describe("PolicyEditorDialog database scope", () => {
   it("keeps backing up the directory when a database is added to a files policy", async () => {
     const user = userEvent.setup();
     renderEditor(existingPolicy);
-    await screen.findByRole("option", { name: "MySQL" });
-    await user.selectOptions(screen.getByLabelText("Select Profile"), "mysql");
+    expect(screen.getByRole("radio", { name: databaseOnly })).toBeDisabled();
+    await user.click(screen.getByRole("radio", { name: databaseAndFiles }));
 
-    expect(screen.getByRole("radio", { name: databaseAndFiles })).toBeChecked();
     expect(screen.getByLabelText(directory)).toHaveValue("/data/app");
   });
 
   it("clears the scope and asks for a path when the database is turned off", async () => {
     const user = userEvent.setup();
     const onSave = renderEditor({ ...databasePolicy, nodeIds: [], backupScope: "database_only", sourcePath: "" });
-    await screen.findByRole("option", { name: "MySQL" });
-    await user.selectOptions(screen.getByLabelText("Select Profile"), "");
+    await user.click(screen.getByRole("radio", { name: files }));
 
     await user.click(screen.getByRole("button", { name: "Update" }));
     expect(onSave).not.toHaveBeenCalled();
@@ -603,5 +658,76 @@ describe("PolicyEditorDialog database scope", () => {
       appCredentialId: 4,
       backupScope: "database_only",
     }));
+  });
+
+  it("remembers each database type's credential and drops hidden choices from a files policy", async () => {
+    const user = userEvent.setup();
+    apiMocks.getCredentials.mockResolvedValue([
+      { id: 4, name: "main", type: "mysql" },
+      { id: 5, name: "pg", type: "postgres" },
+    ]);
+    const onSave = renderEditor();
+    await user.type(screen.getByLabelText("Policy Name"), "Switching");
+    await user.type(screen.getByLabelText("Source Path"), "/srv/app");
+    await user.click(screen.getByRole("radio", { name: databaseOnly }));
+    await screen.findByRole("option", { name: "MySQL" });
+    await user.selectOptions(screen.getByLabelText("Select Profile"), "mysql");
+    await user.selectOptions(screen.getByLabelText("Select Credential"), "4");
+    await user.selectOptions(screen.getByLabelText("Select Profile"), "postgres");
+    expect(screen.getByLabelText("Select Credential")).toHaveValue("");
+    await user.selectOptions(screen.getByLabelText("Select Credential"), "5");
+    await user.selectOptions(screen.getByLabelText("Select Profile"), "mysql");
+    expect(screen.getByLabelText("Select Credential")).toHaveValue("4");
+
+    await user.click(screen.getByRole("radio", { name: files }));
+    expect(screen.getByLabelText("Source Path")).toHaveValue("/srv/app");
+    await user.click(screen.getByRole("button", { name: "Create" }));
+    expect(onSave).toHaveBeenCalledWith(expect.objectContaining({
+      appProfile: "", appCredentialId: null, backupScope: "", sourcePath: "/srv/app",
+    }));
+  });
+
+  it("creates a matching credential beside the form and selects exactly the returned one", async () => {
+    const user = userEvent.setup();
+    const onSave = renderEditor();
+    await user.type(screen.getByLabelText("Policy Name"), "Kept draft");
+    await user.click(screen.getByRole("radio", { name: databaseOnly }));
+    await screen.findByRole("option", { name: "PostgreSQL" });
+    await user.selectOptions(screen.getByLabelText("Select Profile"), "postgres");
+
+    const create = screen.getByRole("button", { name: "policyEditor.createCredential" });
+    await user.click(create);
+    expect(screen.getByRole("dialog", { name: "credential editor" })).toHaveAttribute("data-type", "postgres|postgres");
+    await user.click(screen.getByRole("button", { name: "cancel credential" }));
+    expect(screen.getByLabelText("Select Credential")).toHaveValue("");
+
+    await user.click(create);
+    await user.click(screen.getByRole("button", { name: "save credential" }));
+    // Submitting the credential form must never submit the policy form.
+    expect(onSave).not.toHaveBeenCalled();
+    expect(screen.getByLabelText("Select Credential")).toHaveValue("31");
+    expect(screen.getByLabelText("Policy Name")).toHaveValue("Kept draft");
+
+    await user.click(screen.getByRole("button", { name: "Create" }));
+    expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ appProfile: "postgres", appCredentialId: 31 }));
+  });
+
+  it("asks before closing an edited policy and closes an untouched one at once", async () => {
+    const user = userEvent.setup();
+    const onOpenChange = vi.fn();
+    render(<PolicyEditorDialog open onOpenChange={onOpenChange} onSave={vi.fn()} editingPolicy={existingPolicy} />);
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(onOpenChange).toHaveBeenCalledTimes(1);
+
+    await user.type(screen.getByLabelText("Policy Name"), " changed");
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    await user.click(await screen.findByRole("button", { name: "discardGuard.keep" }));
+    expect(onOpenChange).toHaveBeenCalledTimes(1);
+    expect(screen.getByLabelText("Policy Name")).toHaveValue("Nightly changed");
+
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    await user.click(await screen.findByRole("button", { name: "discardGuard.discard" }));
+    expect(onOpenChange).toHaveBeenCalledTimes(2);
+    expect(onOpenChange).toHaveBeenLastCalledWith(false);
   });
 });

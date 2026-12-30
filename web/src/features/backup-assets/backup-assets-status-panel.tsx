@@ -1,11 +1,13 @@
+import { useContext, useId } from "react";
 import { Loader2, Power, RefreshCw } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router-dom";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { DataSurface, DataSurfaceContent, DataSurfaceHeader } from "@/components/ui/data-surface";
+import { DataSurface, DataSurfaceContent } from "@/components/ui/data-surface";
 import { InlineAlert } from "@/components/ui/inline-alert";
+import { AuthContext } from "@/context/auth-context.shared";
 import type { BackupGaCapability, BackupGaReadiness } from "@/lib/api/backup-ga-api";
 import { formatTime } from "@/lib/date-utils";
 import { cn } from "@/lib/utils";
@@ -24,8 +26,15 @@ import { useHashFocus } from "./use-hash-focus";
 const ACTION_CLASS = "touch-target min-h-11 lg:min-h-8";
 
 /** Enable while switched off, otherwise check again; only what the server currently allows. */
-function BackupAssetsStatusActions({ status }: { status: BackupAssetsStatus }) {
+function BackupAssetsStatusActions({
+  status,
+  align = "end",
+}: {
+  status: BackupAssetsStatus;
+  align?: "start" | "end";
+}) {
   const { t } = useTranslation();
+  const effectsId = useId();
   const { value, pending, run } = status;
   if (!value) return null;
   const canEnable = value.state === "disabled" && value.actions.includes("enable");
@@ -41,21 +50,29 @@ function BackupAssetsStatusActions({ status }: { status: BackupAssetsStatus }) {
         </Button>
       ) : null}
       {canRecheck ? (
-        <div className="flex max-w-sm flex-wrap items-center gap-2">
-        <span className="text-xs text-muted-foreground">{t("backupAssets.service.recheckEffects")}</span>
-        <Button
-          type="button"
-          size="sm"
-          variant={value.state === "running" ? "ghost" : "outline"}
-          className={ACTION_CLASS}
-          disabled={pending !== null || status.failed}
-          onClick={() => run("recheck")}
+        <div
+          className={cn(
+            "inline-flex max-w-sm flex-col items-start gap-1",
+            align === "end" && "sm:items-end sm:text-right",
+          )}
         >
-          {pending === "recheck"
-            ? <Loader2 className="size-3.5 animate-spin" aria-hidden />
-            : <RefreshCw className="size-3.5" aria-hidden />}
-          {t(pending === "recheck" ? "backupAssets.service.rechecking" : "backupAssets.service.recheck")}
-        </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant={value.state === "running" ? "ghost" : "outline"}
+            className={ACTION_CLASS}
+            aria-describedby={effectsId}
+            disabled={pending !== null || status.failed}
+            onClick={() => run("recheck")}
+          >
+            {pending === "recheck"
+              ? <Loader2 className="size-3.5 animate-spin" aria-hidden />
+              : <RefreshCw className="size-3.5" aria-hidden />}
+            {t(pending === "recheck" ? "backupAssets.service.rechecking" : "backupAssets.service.recheck")}
+          </Button>
+          <span id={effectsId} className="text-xs leading-4 text-muted-foreground">
+            {t("backupAssets.service.recheckEffects")}
+          </span>
         </div>
       ) : null}
     </>
@@ -112,6 +129,7 @@ function CapabilitySummary({ rows }: { rows: CapabilityRow[] }) {
 /** Actual state of the backup file service, on the overview itself so a problem is never behind a disclosure. */
 export function BackupAssetsStatusPanel({ status }: { status: BackupAssetsStatus }) {
   const { t } = useTranslation();
+  const auth = useContext(AuthContext);
   const { value, failed, loading, refresh } = status;
   const headingRef = useHashFocus<HTMLSpanElement>(BACKUP_ASSETS_STATUS_ID, value !== null || failed);
 
@@ -121,25 +139,60 @@ export function BackupAssetsStatusPanel({ status }: { status: BackupAssetsStatus
     : t(`backupAssets.service.summary.${value.state}`);
   const capabilities = value === null ? [] : capabilityRows(value);
   const showBody = failed || status.outcome !== null || capabilities.length > 0 || (value !== null && value.issues.length > 0);
+  const isCompactRunning = value !== null && value.state === "running" && !showBody && !value.retrying;
 
   return (
-    <div id={BACKUP_ASSETS_STATUS_ID} data-state={value?.state ?? "unknown"} className="scroll-mt-20">
+    <div
+      id={BACKUP_ASSETS_STATUS_ID}
+      data-state={value?.state ?? "unknown"}
+      data-compact={isCompactRunning ? "true" : undefined}
+      className="scroll-mt-20"
+    >
       <DataSurface aria-labelledby={titleId}>
-        <DataSurfaceHeader
-          className={showBody ? undefined : "border-b-0"}
-          title={(
-            <span
-              id={titleId}
-              ref={headingRef}
-              tabIndex={-1}
-              className="rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            >
-              {t("backupAssets.service.title")}
-            </span>
+        <div
+          className={cn(
+            isCompactRunning
+              ? "flex flex-wrap items-center justify-between gap-x-4 gap-y-2 px-4 py-2.5"
+              : "flex flex-col gap-3 border-b border-border bg-secondary/30 px-4 py-3 md:flex-row md:items-center md:justify-between",
+            !isCompactRunning && !showBody && "border-b-0",
           )}
-          description={(
-            <span className="flex max-w-3xl flex-wrap items-center gap-x-2 gap-y-1 pt-1 text-sm leading-6">
-              <span role="status" className="flex flex-wrap items-center gap-x-2 gap-y-1">
+        >
+          <div
+            className={cn(
+              "min-w-0",
+              isCompactRunning && "flex flex-wrap items-center gap-x-2.5 gap-y-1 text-sm",
+            )}
+          >
+            <h2
+              className={cn(
+                "text-sm font-semibold text-foreground",
+                !isCompactRunning && "leading-tight",
+              )}
+            >
+              <span
+                id={titleId}
+                ref={headingRef}
+                tabIndex={-1}
+                className="rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                {t("backupAssets.service.title")}
+              </span>
+            </h2>
+            <div
+              className={cn(
+                "flex flex-wrap items-center gap-y-1 text-muted-foreground",
+                isCompactRunning
+                  ? "gap-x-2.5 text-xs"
+                  : "mt-1 max-w-3xl gap-x-2 pt-1 text-sm leading-6",
+              )}
+            >
+              <span
+                role="status"
+                className={cn(
+                  "flex-wrap items-center gap-x-2 gap-y-1",
+                  isCompactRunning ? "inline-flex" : "flex",
+                )}
+              >
                 {value ? (
                   // The state name already says what the badge's own English tone text would.
                   <Badge dot={false} tone={BACKUP_ASSETS_STATE_TONE[value.state]}>
@@ -156,17 +209,41 @@ export function BackupAssetsStatusPanel({ status }: { status: BackupAssetsStatus
                   {t("backupAssets.service.lastChecked", { time: formatTime(value.lastCheckedAt) })}
                 </span>
               ) : null}
-            </span>
-          )}
-          actions={value ? <BackupAssetsStatusActions status={status} /> : null}
-        />
+              <span className="text-xs text-muted-foreground">
+                {t("backupAssets.service.scopeNote")}
+              </span>
+            </div>
+          </div>
+          {value ? (
+            <div className="flex shrink-0 flex-wrap items-center gap-2">
+              {auth?.role === "admin" && value.state === "running" && value.issues.length === 0 ? (
+                <Button size="sm" variant="outline" className={ACTION_CLASS} asChild>
+                  <Link to="/app/backups/data?view=repositories">
+                    {t("backupAssets.service.openRepositoriesAndRetention")}
+                  </Link>
+                </Button>
+              ) : null}
+              <BackupAssetsStatusActions status={status} align="end" />
+            </div>
+          ) : null}
+        </div>
         {showBody ? (
           <DataSurfaceContent className="space-y-4">
             {failed ? (
               <InlineAlert tone="warning">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <span>{t(value ? "backupAssets.service.stale" : "backupAssets.service.loadFailed")}</span>
-                  <Button type="button" size="sm" variant="outline" className={ACTION_CLASS} aria-busy={loading} onClick={refresh}>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className={ACTION_CLASS}
+                    aria-busy={loading || undefined}
+                    aria-disabled={loading || undefined}
+                    onClick={() => {
+                      if (!loading) refresh();
+                    }}
+                  >
                     <RefreshCw className={cn("size-3.5", loading && "animate-spin motion-reduce:animate-none")} aria-hidden />
                     {t("common.retry")}
                   </Button>
@@ -196,8 +273,8 @@ export function BackupAssetsStatusNotice({ status, className }: { status: Backup
       >
         <p>{t(`backupAssets.service.summary.${value.state}`)}</p>
         {value.retrying ? <p>{t("backupAssets.service.retrying")}</p> : null}
-        <div className="mt-2 flex flex-wrap items-center gap-2">
-          <BackupAssetsStatusActions status={status} />
+        <div className="mt-2 flex flex-wrap items-start gap-2">
+          <BackupAssetsStatusActions status={status} align="start" />
           <Button size="sm" variant="outline" className={ACTION_CLASS} asChild>
             <Link to={BACKUP_ASSETS_STATUS_HREF}>{t("backupAssets.service.open")}</Link>
           </Button>

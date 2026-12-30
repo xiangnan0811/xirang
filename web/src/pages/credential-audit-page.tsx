@@ -1,17 +1,25 @@
-import { useMemo, useState } from "react";
+import { Fragment, useId, useMemo, useState, type ReactNode } from "react";
 import { useAuditResults } from "./hooks/use-audit-results";
+import { usePhoneLayout } from "@/hooks/use-phone-layout";
 import { useReadScope } from "@/hooks/use-read-scope";
+import { PhoneFilterBar } from "@/pages/audit-page.filters";
 import { useTranslation } from "react-i18next";
 import { Navigate } from "react-router-dom";
-import { Download, Eye, RefreshCw, Search } from "lucide-react";
+import { ChevronDown, Download, Eye, RefreshCw, Search, SlidersHorizontal } from "lucide-react";
 import { AccessDeniedRedirect } from "@/components/access-denied-navigation";
 import { useAuth } from "@/context/auth-context.hooks";
 import { apiClient } from "@/lib/api/client";
 import { type TimeRange } from "@/lib/time-range";
+import { cn } from "@/lib/utils";
 import type { CredentialAuditEventRecord, CredentialAuditMetadataValue, CredentialAuditOutcome } from "@/types/domain";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent } from "@/components/ui/card";
+import {
+  DataSurface,
+  DataSurfaceContent,
+  DataSurfaceFooter,
+  DataSurfaceToolbar,
+} from "@/components/ui/data-surface";
 import {
   Dialog,
   DialogBody,
@@ -22,49 +30,63 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { useDialogOpenerReturn } from "@/components/ui/dialog-opener";
 import { EmptyState } from "@/components/ui/empty-state";
 import { Input } from "@/components/ui/input";
 import { LoadingState } from "@/components/ui/loading-state";
+import { PageHero } from "@/components/ui/page-hero";
 import { Pagination } from "@/components/ui/pagination";
 import { Select } from "@/components/ui/select";
 
 
 const pageSize = 30;
 
-const actionOptions = [
-  "ssh_key.test_connection",
-  "ssh_key.export",
-  "node.credential.test_connection",
-  "auth.step_up",
-  "terminal.open",
-  "terminal.failure",
-  "terminal.close",
-  "task.manual_trigger",
-  "task.restore_trigger",
-  "task.batch_trigger",
-  "snapshot.restore",
-  "batch_command.create",
-  "batch_command.retry",
-  "task.credential.use",
-  "drill.trigger",
-  "drill.phase",
-  "file_browser.list",
-  "file_browser.preview",
-  "docker_volumes.discover",
-  "config.export",
-  "config.import",
-  "system.backup_download",
-  "node.doctor.run",
-  "node_migration.preflight",
-  "probe.ssh",
-  "probe.metrics",
-  "node_logs.collect",
-];
-
-const actionLabelKeys: Partial<Record<string, string>> = {
+/** Every action the filter offers. Requests and exports use the code; a code missing here is shown as it is. */
+const actionLabelKeys: Record<string, string> = {
+  "ssh_key.test_connection": "credentialAudit.actions.sshKeyTestConnection",
+  "ssh_key.export": "credentialAudit.actions.sshKeyExport",
+  "node.credential.test_connection": "credentialAudit.actions.nodeCredentialTestConnection",
+  "auth.step_up": "credentialAudit.actions.authStepUp",
+  "terminal.open": "credentialAudit.actions.terminalOpen",
+  "terminal.failure": "credentialAudit.actions.terminalFailure",
+  "terminal.close": "credentialAudit.actions.terminalClose",
+  "task.manual_trigger": "credentialAudit.actions.taskManualTrigger",
+  "task.restore_trigger": "credentialAudit.actions.taskRestoreTrigger",
+  "task.batch_trigger": "credentialAudit.actions.taskBatchTrigger",
+  "snapshot.restore": "credentialAudit.actions.snapshotRestore",
+  "batch_command.create": "credentialAudit.actions.batchCommandCreate",
   "batch_command.retry": "credentialAudit.actions.batchCommandRetry",
+  "task.credential.use": "credentialAudit.actions.taskCredentialUse",
+  "drill.trigger": "credentialAudit.actions.drillTrigger",
+  "drill.phase": "credentialAudit.actions.drillPhase",
+  "file_browser.list": "credentialAudit.actions.fileBrowserList",
+  "file_browser.preview": "credentialAudit.actions.fileBrowserPreview",
+  "docker_volumes.discover": "credentialAudit.actions.dockerVolumesDiscover",
+  "config.export": "credentialAudit.actions.configExport",
+  "config.import": "credentialAudit.actions.configImport",
   "system.backup_download": "credentialAudit.actions.systemBackupDownload",
+  "node.doctor.run": "credentialAudit.actions.nodeDoctorRun",
+  "node_migration.preflight": "credentialAudit.actions.nodeMigrationPreflight",
+  "probe.ssh": "credentialAudit.actions.probeSsh",
+  "probe.metrics": "credentialAudit.actions.probeMetrics",
+  "node_logs.collect": "credentialAudit.actions.nodeLogsCollect",
 };
+
+/** Server codes have no spaces to wrap at, so let them break after a dot or underscore instead of mid-word. */
+function CodeText({ text }: { text: string }) {
+  return text.match(/[^._]*[._]|[^._]+$/g)?.map((part, index) => <Fragment key={index}>{part}<wbr /></Fragment>) ?? null;
+}
+
+function ActionName({ code }: { code: string }) {
+  const { t } = useTranslation();
+  return (
+    <>
+      {/* The code is server text, so only the table's own keys may match. */}
+      {Object.hasOwn(actionLabelKeys, code) ? <span className="block text-sm text-foreground">{t(actionLabelKeys[code])}</span> : null}
+      <span className="block break-words font-mono text-xs"><CodeText text={code} /></span>
+    </>
+  );
+}
 
 function outcomeTone(outcome: CredentialAuditOutcome) {
   if (outcome === "success") {
@@ -106,6 +128,12 @@ export function CredentialAuditPage() {
 function CredentialAuditPageContent() {
   const { t } = useTranslation();
   const { token } = useAuth();
+  const moreFiltersId = useId();
+  const [showMoreFilters, setShowMoreFilters] = useState(false);
+  const isPhone = usePhoneLayout();
+  const filtersId = useId();
+  const [filtersOpen, setFiltersOpen] = useState(false);
+  const filtersShown = !isPhone || filtersOpen;
 
   const [username, setUsername] = useState("");
   const [role, setRole] = useState("all");
@@ -150,6 +178,8 @@ function CredentialAuditPageContent() {
     read: (session, next, bounds) => apiClient.getCredentialAuditEvents(session, { ...buildFilters(next), ...bounds }),
     download: (session, bounds) => apiClient.exportCredentialAuditEventsCSV(session, { ...buildFilters(1, true), ...bounds }),
   });
+  const detailOpen = ready && Boolean(selected);
+  const detailOpener = useDialogOpenerReturn(detailOpen);
 
   const stats = useMemo(() => {
     let success = 0;
@@ -167,36 +197,246 @@ function CredentialAuditPageContent() {
     return { success, blocked, failure };
   }, [rows]);
 
+  const extraFilterCount = [
+    role !== "all",
+    Boolean(positiveFilter(userId)),
+    Boolean(purpose.trim()),
+    credentialKind !== "all",
+    Boolean(credentialSource.trim()),
+    Boolean(positiveFilter(nodeId)),
+    Boolean(positiveFilter(sshKeyId)),
+    Boolean(positiveFilter(taskId)),
+    Boolean(positiveFilter(taskRunId)),
+    Boolean(positiveFilter(policyId)),
+  ].filter(Boolean).length;
 
+  const resetFilters = () => {
+    setUsername("");
+    setRole("all");
+    setUserId("");
+    setAction("all");
+    setPurpose("");
+    setCredentialKind("all");
+    setCredentialSource("");
+    setOutcome("all");
+    setNodeId("");
+    setSSHKeyId("");
+    setTaskId("");
+    setTaskRunId("");
+    setPolicyId("");
+    setTimeRange("24h");
+  };
+  const timeRanges = [
+    { label: t("credentialAudit.timeRanges.all"), value: "all" as const },
+    { label: t("credentialAudit.timeRanges.1h"), value: "1h" as const },
+    { label: t("credentialAudit.timeRanges.24h"), value: "24h" as const },
+    { label: t("credentialAudit.timeRanges.7d"), value: "7d" as const },
+    { label: t("credentialAudit.timeRanges.30d"), value: "30d" as const },
+  ];
+  const searchField = (
+    <div className="relative">
+      <Search className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" aria-hidden />
+      <Input
+        className="h-11 pl-9 md:h-9"
+        placeholder={t("credentialAudit.usernamePlaceholder")}
+        aria-label={t("credentialAudit.usernameAriaLabel")}
+        value={username}
+        onChange={(event) => setUsername(event.target.value)}
+      />
+    </div>
+  );
 
   return (
     <div className="animate-fade-in space-y-5">
-      <Card className="rounded-lg border border-border bg-card">
-        <CardContent className="space-y-4 pt-6">
-          <div className="flex flex-wrap items-center justify-between gap-4">
-            <div>
-              <h1 className="text-lg font-semibold tracking-tight">{t("credentialAudit.pageTitle")}</h1>
-              <p className="mt-1 text-sm text-muted-foreground">{t("credentialAudit.pageDescription")}</p>
+      <PageHero
+        title={t("credentialAudit.pageTitle")}
+        subtitle={t("credentialAudit.pageDescription")}
+        actions={
+          <>
+            <Button size="sm" variant="outline" onClick={() => void load(page, true)} disabled={loading}>
+              <RefreshCw className="mr-1 size-3.5" aria-hidden />
+              {t("common.refresh")}
+            </Button>
+            <Button size="sm" variant="outline" onClick={() => void exportCSV()} disabled={exporting || !ready}>
+              <Download className="mr-1 size-3.5" aria-hidden />
+              {exporting ? t("credentialAudit.exporting") : t("credentialAudit.exportCSV")}
+            </Button>
+          </>
+        }
+      />
+
+      <DataSurface>
+        <DataSurfaceToolbar className="space-y-3">
+          {isPhone ? (
+            <PhoneFilterBar
+              search={searchField}
+              timeRange={timeRange}
+              timeRanges={timeRanges}
+              onTimeRangeChange={setTimeRange}
+              hiddenCount={extraFilterCount + (action === "all" ? 0 : 1) + (outcome === "all" ? 0 : 1)}
+              open={filtersOpen}
+              onToggle={() => setFiltersOpen((current) => !current)}
+              controls={filtersId}
+              summary={ready ? t("credentialAudit.mobileSummary", { total, failure: stats.failure, blocked: stats.blocked }) : null}
+            />
+          ) : null}
+          <div id={filtersId} hidden={!filtersShown} className={filtersShown ? "space-y-3" : undefined}>
+          {filtersShown ? <>
+          <div className="filter-panel space-y-3">
+            <div className="grid gap-2 md:grid-cols-2 xl:grid-cols-[1.2fr_1fr_1fr_auto]">
+              {isPhone ? null : searchField}
+              <Select className="h-11 md:h-9" value={action} onChange={(event) => setAction(event.target.value)} aria-label={t("credentialAudit.actionFilter")}>
+                <option value="all">{t("credentialAudit.allActions")}</option>
+                {Object.entries(actionLabelKeys).map(([code, labelKey]) => (
+                  <option key={code} value={code}>{`${t(labelKey)} · ${code}`}</option>
+                ))}
+              </Select>
+              <Select className="h-11 md:h-9" value={outcome} onChange={(event) => setOutcome(event.target.value)} aria-label={t("credentialAudit.outcomeFilter")}>
+                <option value="all">{t("credentialAudit.allOutcomes")}</option>
+                <option value="success">{t("credentialAudit.outcomes.success")}</option>
+                <option value="blocked">{t("credentialAudit.outcomes.blocked")}</option>
+                <option value="failure">{t("credentialAudit.outcomes.failure")}</option>
+              </Select>
+              <Button
+                type="button"
+                variant="outline"
+                aria-expanded={showMoreFilters}
+                aria-controls={moreFiltersId}
+                onClick={() => setShowMoreFilters((prev) => !prev)}
+                className={cn(
+                  "h-11 justify-between gap-2 md:h-9",
+                  (showMoreFilters || extraFilterCount > 0) && "bg-accent text-foreground",
+                )}
+              >
+                <span className="inline-flex items-center gap-1.5">
+                  <SlidersHorizontal className="size-3.5" aria-hidden />
+                  <span>{t("common.moreFilters")}</span>
+                </span>
+                <span className="inline-flex items-center gap-1">
+                  {extraFilterCount > 0 ? (
+                    <Badge tone="info" dot={false}>{extraFilterCount}</Badge>
+                  ) : null}
+                  <ChevronDown
+                    className={cn("size-3.5 transition-transform", showMoreFilters && "rotate-180")}
+                    aria-hidden
+                  />
+                </span>
+              </Button>
             </div>
-            <div className="flex items-center gap-2">
-              <Button size="sm" variant="outline" onClick={() => void load(page, true)} disabled={loading}>
-                <RefreshCw className="mr-1 size-3.5" aria-hidden />
-                {t("common.refresh")}
-              </Button>
-              <Button size="sm" variant="outline" onClick={() => void exportCSV()} disabled={exporting || !ready}>
-                <Download className="mr-1 size-3.5" aria-hidden />
-                {exporting ? t("credentialAudit.exporting") : t("credentialAudit.exportCSV")}
-              </Button>
+
+            <div
+              id={moreFiltersId}
+              hidden={!showMoreFilters}
+              className={showMoreFilters ? "grid gap-2 border-t border-border/60 pt-3 md:grid-cols-2 xl:grid-cols-5" : undefined}
+            >
+              {showMoreFilters ? (
+                <>
+                  <Select value={role} onChange={(event) => setRole(event.target.value)} aria-label={t("credentialAudit.roleFilter")}>
+                    <option value="all">{t("credentialAudit.allRoles")}</option>
+                    <option value="admin">admin</option>
+                    <option value="operator">operator</option>
+                    <option value="viewer">viewer</option>
+                    <option value="system">system</option>
+                  </Select>
+                  <Input
+                    placeholder={t("credentialAudit.userIdPlaceholder")}
+                    aria-label={t("credentialAudit.userIdAriaLabel")}
+                    inputMode="numeric"
+                    value={userId}
+                    onChange={(event) => setUserId(event.target.value)}
+                  />
+                  <Input
+                    placeholder={t("credentialAudit.purposePlaceholder")}
+                    aria-label={t("credentialAudit.purposeAriaLabel")}
+                    value={purpose}
+                    onChange={(event) => setPurpose(event.target.value)}
+                  />
+                  <Select value={credentialKind} onChange={(event) => setCredentialKind(event.target.value)} aria-label={t("credentialAudit.credentialKindFilter")}>
+                    <option value="all">{t("credentialAudit.allCredentialKinds")}</option>
+                    <option value="ssh_key">ssh_key</option>
+                    <option value="password">password</option>
+                    <option value="node_private_key">node_private_key</option>
+                    <option value="system_setting">system_setting</option>
+                    <option value="step_up">step_up</option>
+                    <option value="snapshot">snapshot</option>
+                    <option value="unknown">unknown</option>
+                  </Select>
+                  <Input
+                    placeholder={t("credentialAudit.credentialSourcePlaceholder")}
+                    aria-label={t("credentialAudit.credentialSourceAriaLabel")}
+                    value={credentialSource}
+                    onChange={(event) => setCredentialSource(event.target.value)}
+                  />
+                  <Input
+                    placeholder={t("credentialAudit.nodeIdPlaceholder")}
+                    aria-label={t("credentialAudit.nodeIdAriaLabel")}
+                    inputMode="numeric"
+                    value={nodeId}
+                    onChange={(event) => setNodeId(event.target.value)}
+                  />
+                  <Input
+                    placeholder={t("credentialAudit.sshKeyIdPlaceholder")}
+                    aria-label={t("credentialAudit.sshKeyIdAriaLabel")}
+                    inputMode="numeric"
+                    value={sshKeyId}
+                    onChange={(event) => setSSHKeyId(event.target.value)}
+                  />
+                  <Input
+                    placeholder={t("credentialAudit.taskIdPlaceholder")}
+                    aria-label={t("credentialAudit.taskIdAriaLabel")}
+                    inputMode="numeric"
+                    value={taskId}
+                    onChange={(event) => setTaskId(event.target.value)}
+                  />
+                  <Input
+                    placeholder={t("credentialAudit.taskRunIdPlaceholder")}
+                    aria-label={t("credentialAudit.taskRunIdAriaLabel")}
+                    inputMode="numeric"
+                    value={taskRunId}
+                    onChange={(event) => setTaskRunId(event.target.value)}
+                  />
+                  <Input
+                    placeholder={t("credentialAudit.policyIdPlaceholder")}
+                    aria-label={t("credentialAudit.policyIdAriaLabel")}
+                    inputMode="numeric"
+                    value={policyId}
+                    onChange={(event) => setPolicyId(event.target.value)}
+                  />
+                </>
+              ) : null}
             </div>
           </div>
 
-          {ready ? <div className="flex flex-wrap items-center gap-2">
-            <Badge tone="success">{t("credentialAudit.statsSuccess", { count: stats.success })}</Badge>
-            <Badge tone="warning">{t("credentialAudit.statsBlocked", { count: stats.blocked })}</Badge>
-            <Badge tone="destructive">{t("credentialAudit.statsFailure", { count: stats.failure })}</Badge>
-            <Badge tone="neutral">{t("credentialAudit.total", { count: total })}</Badge>
-          </div> : null}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2">
+              {isPhone ? null : timeRanges.map((item) => (
+                <Button
+                  key={item.value}
+                  size="sm"
+                  variant="outline"
+                  aria-pressed={timeRange === item.value}
+                  className={cn(timeRange === item.value && "bg-accent text-foreground")}
+                  onClick={() => setTimeRange(item.value)}
+                >
+                  {item.label}
+                </Button>
+              ))}
+              <Button size="sm" variant="ghost" className="h-11 md:h-8" onClick={resetFilters}>{t("common.resetFilter")}</Button>
+            </div>
+            {ready ? (
+              <div className="flex flex-wrap items-center gap-2">
+                <Badge tone="success">{t("credentialAudit.statsSuccess", { count: stats.success })}</Badge>
+                <Badge tone={stats.blocked > 0 ? "warning" : "neutral"}>{t("credentialAudit.statsBlocked", { count: stats.blocked })}</Badge>
+                <Badge tone={stats.failure > 0 ? "warning" : "neutral"}>{t("credentialAudit.statsFailure", { count: stats.failure })}</Badge>
+                <Badge tone="neutral">{t("credentialAudit.total", { count: total })}</Badge>
+              </div>
+            ) : null}
+          </div>
+          </> : null}
+          </div>
+        </DataSurfaceToolbar>
 
+        <DataSurfaceContent className="space-y-4">
           {exportError ? (
             <div role="alert" className="space-y-2 text-sm text-destructive">
               <p>{exportError}</p>
@@ -209,142 +449,25 @@ function CredentialAuditPageContent() {
               <Button size="sm" variant="outline" onClick={() => void load(page)}>{t("common.retry")}</Button>
             </div>
           ) : null}
-          <div className="filter-panel sticky-filter grid gap-2 md:grid-cols-2 xl:grid-cols-4">
-            <div className="relative">
-              <Search className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" aria-hidden />
-              <Input
-                className="pl-9"
-                placeholder={t("credentialAudit.usernamePlaceholder")}
-                aria-label={t("credentialAudit.usernameAriaLabel")}
-                value={username}
-                onChange={(event) => setUsername(event.target.value)}
-              />
-            </div>
-            <Select value={role} onChange={(event) => setRole(event.target.value)} aria-label={t("credentialAudit.roleFilter")}>
-              <option value="all">{t("credentialAudit.allRoles")}</option>
-              <option value="admin">admin</option>
-              <option value="operator">operator</option>
-              <option value="viewer">viewer</option>
-              <option value="system">system</option>
-            </Select>
-            <Input
-              placeholder={t("credentialAudit.userIdPlaceholder")}
-              aria-label={t("credentialAudit.userIdAriaLabel")}
-              inputMode="numeric"
-              value={userId}
-              onChange={(event) => setUserId(event.target.value)}
-            />
-            <Select value={action} onChange={(event) => setAction(event.target.value)} aria-label={t("credentialAudit.actionFilter")}>
-              <option value="all">{t("credentialAudit.allActions")}</option>
-              {actionOptions.map((item) => {
-                const labelKey = actionLabelKeys[item];
-                return <option key={item} value={item}>{labelKey ? t(labelKey) : item}</option>;
-              })}
-            </Select>
-            <Input
-              placeholder={t("credentialAudit.purposePlaceholder")}
-              aria-label={t("credentialAudit.purposeAriaLabel")}
-              value={purpose}
-              onChange={(event) => setPurpose(event.target.value)}
-            />
-            <Select value={credentialKind} onChange={(event) => setCredentialKind(event.target.value)} aria-label={t("credentialAudit.credentialKindFilter")}>
-              <option value="all">{t("credentialAudit.allCredentialKinds")}</option>
-              <option value="ssh_key">ssh_key</option>
-              <option value="password">password</option>
-              <option value="node_private_key">node_private_key</option>
-              <option value="system_setting">system_setting</option>
-              <option value="step_up">step_up</option>
-              <option value="snapshot">snapshot</option>
-              <option value="unknown">unknown</option>
-            </Select>
-            <Input
-              placeholder={t("credentialAudit.credentialSourcePlaceholder")}
-              aria-label={t("credentialAudit.credentialSourceAriaLabel")}
-              value={credentialSource}
-              onChange={(event) => setCredentialSource(event.target.value)}
-            />
-            <Select value={outcome} onChange={(event) => setOutcome(event.target.value)} aria-label={t("credentialAudit.outcomeFilter")}>
-              <option value="all">{t("credentialAudit.allOutcomes")}</option>
-              <option value="success">{t("credentialAudit.outcomes.success")}</option>
-              <option value="blocked">{t("credentialAudit.outcomes.blocked")}</option>
-              <option value="failure">{t("credentialAudit.outcomes.failure")}</option>
-            </Select>
-            <Input
-              placeholder={t("credentialAudit.nodeIdPlaceholder")}
-              aria-label={t("credentialAudit.nodeIdAriaLabel")}
-              inputMode="numeric"
-              value={nodeId}
-              onChange={(event) => setNodeId(event.target.value)}
-            />
-            <Input
-              placeholder={t("credentialAudit.sshKeyIdPlaceholder")}
-              aria-label={t("credentialAudit.sshKeyIdAriaLabel")}
-              inputMode="numeric"
-              value={sshKeyId}
-              onChange={(event) => setSSHKeyId(event.target.value)}
-            />
-            <Input
-              placeholder={t("credentialAudit.taskIdPlaceholder")}
-              aria-label={t("credentialAudit.taskIdAriaLabel")}
-              inputMode="numeric"
-              value={taskId}
-              onChange={(event) => setTaskId(event.target.value)}
-            />
-            <Input
-              placeholder={t("credentialAudit.taskRunIdPlaceholder")}
-              aria-label={t("credentialAudit.taskRunIdAriaLabel")}
-              inputMode="numeric"
-              value={taskRunId}
-              onChange={(event) => setTaskRunId(event.target.value)}
-            />
-            <Input
-              placeholder={t("credentialAudit.policyIdPlaceholder")}
-              aria-label={t("credentialAudit.policyIdAriaLabel")}
-              inputMode="numeric"
-              value={policyId}
-              onChange={(event) => setPolicyId(event.target.value)}
-            />
-            <Button onClick={() => void load(1, true)} disabled={loading}>{t("credentialAudit.query")}</Button>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            {(
-              [
-                { label: t("credentialAudit.timeRanges.all"), value: "all" as const },
-                { label: t("credentialAudit.timeRanges.1h"), value: "1h" as const },
-                { label: t("credentialAudit.timeRanges.24h"), value: "24h" as const },
-                { label: t("credentialAudit.timeRanges.7d"), value: "7d" as const },
-                { label: t("credentialAudit.timeRanges.30d"), value: "30d" as const },
-              ] as const
-            ).map((item) => (
-              <Button
-                key={item.value}
-                size="sm"
-                variant={timeRange === item.value ? "default" : "outline"}
-                onClick={() => setTimeRange(item.value)}
-              >
-                {item.label}
-              </Button>
-            ))}
-          </div>
-
 
           {loading ? <LoadingState title={t("common.loading")} rows={3} /> : null}
           {ready ? <>
           <div className="grid gap-3 sm:grid-cols-2 md:hidden lg:grid-cols-3">
             {rows.map((row) => (
               <div key={row.id} className="rounded-lg border border-border p-3 transition-colors hover:bg-accent">
-                <div className="flex items-center justify-between gap-2">
-                  <p className="font-medium">{row.username || "-"}</p>
-                  <Badge tone={outcomeTone(row.outcome)}>{t(`credentialAudit.outcomes.${row.outcome}`)}</Badge>
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0 font-medium text-muted-foreground"><ActionName code={row.rawAction || row.action} /></div>
+                  <Badge className="shrink-0" tone={outcomeTone(row.outcome)}>{t(`credentialAudit.outcomes.${row.outcome}`)}</Badge>
                 </div>
                 <div className="mt-2 space-y-1 text-xs text-muted-foreground">
-                  <p>{t("credentialAudit.colTime")}：{row.createdAt}</p>
-                  <p>{t("credentialAudit.colAction")}：<span className="font-mono">{row.rawAction || row.action}</span></p>
+                  <p className="flex flex-wrap gap-x-2 gap-y-0.5">
+                    <span className="font-medium text-foreground [overflow-wrap:anywhere]">{row.username || "-"}</span>
+                    <span className="tabular-nums">{row.createdAt}</span>
+                  </p>
                   <p>{t("credentialAudit.colPurpose")}：{row.purpose || "-"}</p>
                   <p>{t("credentialAudit.colNodeId")}：{row.nodeId ?? "-"}</p>
                 </div>
-                <Button className="mt-3 w-full" size="sm" variant="outline" onClick={() => setSelected(row)}>
+                <Button className="mt-3 h-11 w-full" size="sm" variant="outline" onClick={() => setSelected(row)}>
                   <Eye className="mr-1 size-3.5" aria-hidden />
                   {t("credentialAudit.viewDetails")}
                 </Button>
@@ -361,7 +484,7 @@ function CredentialAuditPageContent() {
             aria-label={t("credentialAudit.pageTitle")}
             className="hidden overflow-x-auto rounded-lg border border-border bg-card md:block focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
           >
-            <table className="min-w-[1180px] text-left text-sm">
+            <table className="w-full min-w-[960px] text-left text-sm">
               <thead>
                 <tr className="border-b border-border bg-muted/35 text-mini uppercase tracking-wide text-muted-foreground">
                   <th scope="col" className="px-3 py-2.5">{t("credentialAudit.colTime")}</th>
@@ -380,14 +503,14 @@ function CredentialAuditPageContent() {
                 {rows.map((row) => (
                   <tr key={row.id} className="border-b border-border transition-colors duration-200 ease-out hover:bg-muted/40">
                     <td className="px-3 py-2.5">{row.createdAt}</td>
-                    <td className="px-3 py-2.5">{row.username || "-"}</td>
-                    <td className="px-3 py-2.5 font-mono text-xs">{row.rawAction || row.action}</td>
-                    <td className="px-3 py-2.5 text-muted-foreground">{row.purpose || "-"}</td>
-                    <td className="px-3 py-2.5 text-muted-foreground">{row.credentialKind || "-"}</td>
-                    <td className="px-3 py-2.5"><Badge tone={outcomeTone(row.outcome)}>{t(`credentialAudit.outcomes.${row.outcome}`)}</Badge></td>
+                    <td className="min-w-[5.5rem] max-w-[10rem] px-3 py-2.5 [overflow-wrap:anywhere]">{row.username || "-"}</td>
+                    <td className="min-w-[8.75rem] px-3 py-2.5 text-muted-foreground"><ActionName code={row.rawAction || row.action} /></td>
+                    <td className="max-w-[14rem] break-words px-3 py-2.5 text-muted-foreground"><CodeText text={row.purpose || "-"} /></td>
+                    <td className="px-3 py-2.5 text-muted-foreground"><CodeText text={row.credentialKind || "-"} /></td>
+                    <td className="px-3 py-2.5"><Badge className="whitespace-nowrap" tone={outcomeTone(row.outcome)}>{t(`credentialAudit.outcomes.${row.outcome}`)}</Badge></td>
                     <td className="px-3 py-2.5">{row.nodeId ?? "-"}</td>
                     <td className="px-3 py-2.5">{row.sshKeyId ?? "-"}</td>
-                    <td className="px-3 py-2.5 text-muted-foreground">{row.clientIP || "-"}</td>
+                    <td className="min-w-[8.25rem] px-3 py-2.5 text-muted-foreground [overflow-wrap:anywhere]">{row.clientIP || "-"}</td>
                     <td className="px-3 py-2.5">
                       <Button size="sm" variant="outline" onClick={() => setSelected(row)}>
                         <Eye className="mr-1 size-3.5" aria-hidden />
@@ -401,13 +524,22 @@ function CredentialAuditPageContent() {
             {!rows.length && !loading ? <EmptyState className="rounded-none border-0 py-8" title={t("credentialAudit.emptyTitle")} /> : null}
           </div>
 
-          <Pagination page={page} pageSize={pageSize} total={total} loading={loading} onPageChange={(p) => void load(p)} />
           </> : null}
-        </CardContent>
-      </Card>
+        </DataSurfaceContent>
 
-      <Dialog open={ready && Boolean(selected)} onOpenChange={(open) => !open && setSelected(null)}>
-        <DialogContent size="lg">
+        {ready && total > 0 ? (
+          <DataSurfaceFooter>
+            <Pagination page={page} pageSize={pageSize} total={total} loading={loading} onPageChange={(p) => void load(p)} />
+          </DataSurfaceFooter>
+        ) : null}
+      </DataSurface>
+
+      <Dialog open={detailOpen} onOpenChange={(open) => !open && setSelected(null)}>
+        <DialogContent
+          size="lg"
+          onOpenAutoFocus={detailOpener.onOpenAutoFocus}
+          onCloseAutoFocus={detailOpener.onCloseAutoFocus}
+        >
           <DialogHeader>
             <DialogTitle>{t("credentialAudit.detailTitle")}</DialogTitle>
             <DialogDescription>{t("credentialAudit.detailDescription")}</DialogDescription>
@@ -418,7 +550,7 @@ function CredentialAuditPageContent() {
                 <Detail label={t("credentialAudit.colTime")} value={selected.createdAt} />
                 <Detail label={t("credentialAudit.colUser")} value={selected.username || "-"} />
                 <Detail label={t("credentialAudit.colRole")} value={selected.role || "-"} />
-                <Detail label={t("credentialAudit.colAction")} value={selected.rawAction || selected.action} mono />
+                <Detail label={t("credentialAudit.colAction")} value={<ActionName code={selected.rawAction || selected.action} />} />
                 <Detail label={t("credentialAudit.colPurpose")} value={selected.purpose || "-"} />
                 <Detail label={t("credentialAudit.colCredentialKind")} value={selected.credentialKind || "-"} />
                 <Detail label={t("credentialAudit.colCredentialSource")} value={selected.credentialSource || "-"} />
@@ -464,7 +596,7 @@ function CredentialAuditPageContent() {
   );
 }
 
-function Detail({ label, value, mono }: { label: string; value: string | number; mono?: boolean }) {
+function Detail({ label, value, mono }: { label: string; value: ReactNode; mono?: boolean }) {
   return (
     <div>
       <dt className="text-xs text-muted-foreground">{label}</dt>

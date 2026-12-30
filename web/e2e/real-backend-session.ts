@@ -12,10 +12,9 @@ export async function loginAs(page: Page, username: string, password: string): P
   await page.getByLabel("Password").fill(password);
   await page.getByRole("button", { name: "Sign in", exact: true }).click();
   await expect(page).toHaveURL(/\/app\/overview$/);
-  const wizard = page.getByRole("dialog").filter({ has: page.getByRole("button", { name: "Start Setup", exact: true }) });
-  await expect(wizard).toBeVisible({ timeout: 5_000 });
-  await page.keyboard.press("Escape");
-  await expect(wizard).toBeHidden({ timeout: 5_000 });
+  await expect(page.getByRole("heading", { level: 1, name: /^Good (morning|afternoon|evening|night)/ })).toBeVisible();
+  // First-time setup is part of the overview and must not cover it.
+  await expect(page.getByRole("dialog")).toHaveCount(0);
 }
 
 export async function login(page: Page): Promise<void> {

@@ -1,7 +1,9 @@
-import React, { Suspense, useCallback, useEffect, useRef, useState } from "react";
+import React, { Suspense, useCallback, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useIntegrationsContext } from "@/context/integrations-context.hooks";
+import { useChannelInventory } from "@/hooks/use-channel-inventory";
 import { useNotificationContextOwner } from "@/hooks/use-notification-context-owner";
+import { useRecentDeliveryStats } from "@/hooks/use-recent-delivery-stats";
 import type { IntegrationEditorDraft } from "@/components/integration-editor-dialog";
 
 const IntegrationCreateDialog = React.lazy(() =>
@@ -23,20 +25,15 @@ export function ChannelsTab() {
   const { t } = useTranslation();
   const owner = useNotificationContextOwner();
   const {
-    integrations,
     addIntegration,
     removeIntegration,
     toggleIntegration,
     patchIntegration,
     testIntegration,
-    refreshIntegrations,
   } = useIntegrationsContext();
-
-  useEffect(() => {
-    if (owner.active && owner.role === "admin") {
-      void refreshIntegrations();
-    }
-  }, [owner.active, owner.role, refreshIntegrations]);
+  // Open drafts live in this component, so a failed list read does not touch them.
+  const inventory = useChannelInventory();
+  const deliveries = useRecentDeliveryStats();
 
   const createAttemptRef = useRef(0);
   const [createDialogOpen, setCreateDialogOpen] = useState(false);
@@ -140,7 +137,8 @@ export function ChannelsTab() {
   return (
     <div className="max-w-4xl">
       <IntegrationManager
-        integrations={integrations}
+        inventory={inventory}
+        deliveries={deliveries}
         toggleIntegration={toggleIntegration}
         testIntegration={testIntegration}
         removeIntegration={handleRemoveIntegration}

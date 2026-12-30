@@ -15,6 +15,7 @@ import { PageHero } from "@/components/ui/page-hero";
 import { toast } from "@/components/ui/toast-sonner";
 import { AccessDeniedRedirect } from "@/components/access-denied-navigation";
 import { CredentialEditorDialog } from "@/components/credential-editor-dialog";
+import { credentialTypeLabel } from "@/components/credential-editor-dialog.utils";
 import { CredentialReferencesDialog } from "@/components/credential-references-dialog";
 import { InventoryRetryAlert } from "@/components/ui/inventory-retry-alert";
 import {
@@ -124,6 +125,7 @@ function CredentialsPageContent() {
     const ok = await confirm({
       title: t("credentials.confirmDeleteTitle"),
       description: t("credentials.confirmDeleteDesc", { name: cred.name }),
+      tone: "destructive",
     });
     if (!ok) return;
     try {
@@ -138,23 +140,17 @@ function CredentialsPageContent() {
   // Type display label
   const typeLabel = (type: string) => {
     const map: Record<string, string> = {
-      mysql: "MySQL",
-      postgresql: "PostgreSQL",
-      mongodb: "MongoDB",
-      redis: "Redis",
       elasticsearch: "Elasticsearch",
       smtp: "SMTP",
       restic_repo: "Restic Repo",
       docker: "Docker",
     };
-    return map[type] ?? type;
+    return credentialTypeLabel(type, t) ?? map[type] ?? type;
   };
 
   const typeBadgeTone = (type: string) => {
     if (type === "docker") return "info" as const;
-    if (type === "mysql" || type === "postgresql") return "success" as const;
-    if (type === "redis") return "warning" as const;
-    if (type === "mongodb") return "success" as const;
+    if (credentialTypeLabel(type, t)) return "info" as const;
     if (type === "elasticsearch") return "warning" as const;
     if (type === "smtp") return "neutral" as const;
     if (type === "restic_repo") return "info" as const;
@@ -233,7 +229,6 @@ function CredentialsPageContent() {
       <DataSurface>
         <DataSurfaceHeader
           title={t("credentials.surfaceTitle")}
-          description={t("credentials.pageDesc")}
         />
         <DataSurfaceContent className="p-0">
           {listError ? (

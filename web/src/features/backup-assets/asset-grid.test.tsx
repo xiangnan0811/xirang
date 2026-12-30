@@ -101,7 +101,10 @@ describe("AssetGrid", () => {
     expect(await runAxe(container)).toHaveNoViolations();
   });
 
-  it("shows a retained version count only on multi-version search tiles", async () => {
+  it("opens the matched versions of a multi-version search tile without activating the tile", async () => {
+    const user = userEvent.setup();
+    const onOpen = vi.fn();
+    const onOpenVersions = vi.fn();
     const [browse, singleBase] = buildAssetRows(2);
     const single = { ...singleBase, source: "search" as const, hitFields: ["name" as const], retainedVersionCount: 1 };
     const multi = {
@@ -119,13 +122,17 @@ describe("AssetGrid", () => {
         activeKey={null}
         onActiveChange={vi.fn()}
         onSelectionToggle={vi.fn()}
-        onOpen={vi.fn()}
+        onOpen={onOpen}
+        onOpenVersions={onOpenVersions}
       />
     );
 
     const cells = await screen.findAllByRole("gridcell");
-    expect(cells[0]).not.toHaveTextContent("个保留版本");
-    expect(cells[1]).not.toHaveTextContent("个保留版本");
-    expect(cells[2]).toHaveTextContent("2 个保留版本");
+    const versions = screen.getByRole("button", { name: /(命中 2 个版本|In 2 versions).*multi-version\.yaml/ });
+    expect(screen.getAllByRole("button", { name: /个版本|versions/ })).toHaveLength(1);
+    expect(cells[2]).toContainElement(versions);
+    await user.click(versions);
+    expect(onOpenVersions).toHaveBeenCalledWith(multi, { index: 2, offset: 0 });
+    expect(onOpen).not.toHaveBeenCalled();
   });
 });

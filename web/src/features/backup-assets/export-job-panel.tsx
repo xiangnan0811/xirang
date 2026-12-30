@@ -91,7 +91,27 @@ export function ExportJobPanel({
   const createOptions: BackupAssetExportCreateOptions = { archiveFormat, archiveProfile };
   const authoritative = job !== null;
   const items = job?.items.slice(0, PAGE_SIZE) ?? [];
+  const isPartial = job?.resultKind === "partial";
+  const isLocallyExpired = job !== null && (job.executionState === "ready" || job.executionState === "expiring") && remainingTTL === 0;
+  const isBlockedDownload = job !== null && (job.executionState === "ready" || job.executionState === "expiring") && !job.canDownload && !isLocallyExpired;
   const canCreate = runtime.role === "admin" && !controller.state.unresolvedCreate && controller.state.phase === "review" && controller.state.selection.length > 0;
+  const badgeTone = isLocallyExpired || isPartial
+    ? "warning"
+    : job?.executionState === "ready"
+      ? "success"
+      : job?.executionState === "failed"
+        ? "destructive"
+        : "info";
+  const badgeLabel = job === null
+    ? ""
+    : isLocallyExpired
+      ? t("backupAssets.export.status.expired")
+      : isPartial && job.executionState === "ready"
+        ? t("backupAssets.export.partialBadge")
+        : t(`backupAssets.export.status.${job.executionState}`);
+  const progressTone = isPartial || (job !== null && (job.failedCount > 0 || job.skippedCount > 0))
+    ? "bg-warning"
+    : "bg-primary";
 
   const changeFormat = (format: BackupExportArchiveFormat) => {
     setArchiveFormat(format);
@@ -156,13 +176,31 @@ export function ExportJobPanel({
         ) : (
           <section className="grid gap-3 rounded-md border border-border bg-muted/50 p-3" data-testid="export-authoritative" aria-label={t("backupAssets.export.authoritative")}>
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <Badge tone={job.resultKind === "partial" ? "warning" : job.executionState === "ready" ? "success" : job.executionState === "failed" ? "destructive" : "info"}>
-                {t(`backupAssets.export.status.${job.executionState}`)}
+              <Badge tone={badgeTone} className="max-w-full whitespace-normal text-left leading-snug">
+                {badgeLabel}
               </Badge>
-              {job.resultKind ? (
+              {job.resultKind && job.resultKind !== "partial" ? (
                 <span className="text-xs font-medium">{t(`backupAssets.export.${job.resultKind}`)}</span>
               ) : null}
             </div>
+            {isPartial ? (
+              <InlineAlert tone="warning" live={false} title={t("backupAssets.export.partial")}>
+                <p className="text-xs">
+                  {job.canDownload && job.packedCount > 0 && !isLocallyExpired
+                    ? t("backupAssets.export.partialDownloadNote", { packed: job.packedCount, total: job.itemCount })
+                    : t("backupAssets.export.partialUnavailable", { packed: job.packedCount, total: job.itemCount })}
+                </p>
+              </InlineAlert>
+            ) : null}
+            {isLocallyExpired ? (
+              <InlineAlert tone="warning" live={false}>
+                {t("backupAssets.export.announcement.ttl_expired")}
+              </InlineAlert>
+            ) : isBlockedDownload && !isPartial ? (
+              <InlineAlert tone="warning" live={false}>
+                {t("backupAssets.export.downloadUnavailable")}
+              </InlineAlert>
+            ) : null}
             <p className="text-xs text-muted-foreground" data-testid="export-outcome-counts">
               {t("backupAssets.export.outcomeCounts", {
                 packed: job.packedCount,
@@ -170,7 +208,7 @@ export function ExportJobPanel({
                 failed: job.failedCount,
               })}
             </p>
-            {remainingTTL !== null ? (
+            {remainingTTL !== null && !isLocallyExpired ? (
               <p className="font-mono text-xs tabular-nums text-muted-foreground" data-testid="export-ttl">
                 {t("backupAssets.export.expiresIn", { duration: formatTTL(remainingTTL) })}
               </p>
@@ -204,7 +242,7 @@ export function ExportJobPanel({
             >
               <span
                 aria-hidden
-                className="block h-full rounded-full bg-primary transition-[width]"
+                className={`block h-full rounded-full transition-[width] ${progressTone}`}
                 style={{
                   width: `${job.itemCount === 0 ? 0 : Math.min(100, ((job.packedCount + job.skippedCount + job.failedCount) / job.itemCount) * 100)}%`,
                 }}
@@ -223,7 +261,7 @@ export function ExportJobPanel({
                     <span className="font-mono text-muted-foreground">{item.ordinal + 1}</span>
                     <span className="min-w-0 flex-1">
                       {item.ref && runtime.token && runtime.role === "admin" && !runtime.authTransitioning ? (
-                        <span className="block break-all">{namesByRef.get(assetRefKey(item.ref))}</span>
+                        <span className="block break-words [overflow-wrap:anywhere]">{namesByRef.get(assetRefKey(item.ref))}</span>
                       ) : null}
                       <span className="block">{t(`backupAssets.export.itemState.${item.state}`)}</span>
                       {item.ref ? (
@@ -309,10 +347,17 @@ export function ExportJobPanel({
                 {t("backupAssets.export.cancel")}
               </Button>
             ) : null}
-            {job.canDownload ? (
-              <Button type="button" size="sm" onClick={() => void controller.download()}>
-                <Download className="size-4" aria-hidden />
-                {t("backupAssets.export.download")}
+            {job.canDownload && !isLocallyExpired ? (
+              <Button
+                type="button"
+                size="sm"
+                className="h-auto min-h-9 max-w-full whitespace-normal text-left"
+                onClick={() => void controller.download()}
+              >
+                <Download className="size-4 shrink-0" aria-hidden />
+                {isPartial
+                  ? t("backupAssets.export.downloadPartial", { packed: job.packedCount, total: job.itemCount })
+                  : t("backupAssets.export.download")}
               </Button>
             ) : null}
           </>

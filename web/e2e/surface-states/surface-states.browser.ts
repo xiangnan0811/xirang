@@ -364,8 +364,8 @@ async function activate(page: Page, trigger: Locator, keyboard: boolean): Promis
 
 async function selectListView(page: Page, scenario: SurfaceScenario, kind: "nodes" | "tasks"): Promise<void> {
   const cardsName = kind === "nodes"
-    ? copy(scenario, "节点卡片视图", "Node card view")
-    : copy(scenario, "任务卡片视图", "Card view");
+    ? copy(scenario, "节点卡片视图", "Cards – node view")
+    : copy(scenario, "任务卡片视图", "Cards – task view");
   const listName = kind === "nodes"
     ? copy(scenario, "节点列表视图", "Node list view")
     : copy(scenario, "任务列表视图", "List view");
@@ -460,52 +460,41 @@ async function checkNodeListOpener(page: Page, draft: SurfaceDraft, session: Sur
   }
 }
 
-// A named, keyboard-focusable local scroll region must keep the table and
-// dialog inside the viewport, including when document scrollWidth cannot see it.
-async function recordTableScroll(page: Page, draft: SurfaceDraft, dialog: Locator): Promise<void> {
-  const region = dialog.getByRole("region").filter({ has: page.locator("table") });
-  await expect(region).toHaveCount(1);
-  await expect(region).toHaveAccessibleName(copy(draft.scenario, "Docker 数据卷", "Docker Volumes"));
-  await expect(region).toHaveAttribute("tabindex", "0");
-  const layout = await region.evaluate((scroller) => {
-    const table = scroller.querySelector("table");
-    const dialogElement = scroller.closest("[role='dialog']");
-    const dialogRect = dialogElement?.getBoundingClientRect();
-    const regionRect = scroller.getBoundingClientRect();
+// Every volume and its action must fit the dialog without horizontal scrolling,
+// including when document scrollWidth cannot see the overflow.
+async function recordVolumeLayout(page: Page, draft: SurfaceDraft, dialog: Locator): Promise<void> {
+  const list = dialog.getByRole("list", { name: copy(draft.scenario, "Docker 数据卷", "Docker Volumes"), exact: true });
+  await expect(list).toHaveCount(1);
+  const layout = await list.evaluate((element) => {
+    const inside = (target: Element | null, left: number, right: number) => {
+      const rect = target?.getBoundingClientRect();
+      return rect !== undefined && rect.width > 0 && rect.left >= left - 1 && rect.right <= right + 1;
+    };
+    const bounds = element.getBoundingClientRect();
+    const rows = Array.from(element.querySelectorAll("li"));
     return {
-      tableIsChild: table?.parentElement === scroller,
-      scrollable: scroller.scrollWidth > scroller.clientWidth + 1,
-      width: scroller.clientWidth,
-      scrollWidth: scroller.scrollWidth,
-      inViewport: regionRect.left >= -1 && regionRect.right <= window.innerWidth + 1,
-      dialogInViewport: dialogRect ? dialogRect.left >= -1 && dialogRect.right <= window.innerWidth + 1 : false,
+      width: element.clientWidth,
+      scrollWidth: element.scrollWidth,
+      rowCount: rows.length,
+      actionsInside: rows.every((row) => inside(row.querySelector("button"), bounds.left, bounds.right)),
+      inViewport: inside(element, 0, window.innerWidth),
+      dialogInViewport: inside(element.closest("[role='dialog']"), 0, window.innerWidth),
     };
   });
-  observe(draft, "table.width", layout.width);
-  observe(draft, "table.scrollWidth", layout.scrollWidth);
-  observe(draft, "table.scrollable", layout.scrollable);
+  observe(draft, "volumes.width", layout.width);
+  observe(draft, "volumes.scrollWidth", layout.scrollWidth);
+  observe(draft, "volumes.actionsInside", layout.actionsInside);
   observe(draft, "dialog.inViewport", layout.dialogInViewport);
-  expect(layout.tableIsChild && layout.inViewport && layout.dialogInViewport, "Docker table remains in its local region").toBe(true);
+  expect(layout.rowCount).toBeGreaterThan(0);
+  expect(layout.scrollWidth, "Docker volumes need no horizontal scrolling").toBeLessThanOrEqual(layout.width + 1);
+  expect(layout.actionsInside && layout.inViewport && layout.dialogInViewport, "Docker volume actions stay visible").toBe(true);
   const tab = dialog.getByRole("button", { name: copy(draft.scenario, "Docker 数据卷", "Docker Volumes"), exact: true });
   await tab.focus();
-  await tabTo(page, region, 20);
-  await expect(region).toBeFocused();
+  const action = list.getByRole("button").first();
+  await tabTo(page, action, 20);
   const indicator = await focusIndicator(page);
-  observe(draft, "table.focusIndicator", indicator);
+  observe(draft, "volumes.focusIndicator", indicator);
   expect(indicator).not.toBe("none");
-  if (layout.scrollable) {
-    await region.evaluate((element) => { element.scrollLeft = 0; });
-    await page.keyboard.press("ArrowRight");
-    await expect.poll(() => region.evaluate((element) => element.scrollLeft)).toBeGreaterThan(0);
-    const rightPosition = await region.evaluate((element) => {
-      element.scrollLeft = element.scrollWidth;
-      return element.scrollLeft;
-    });
-    await page.keyboard.press("ArrowLeft");
-    await expect.poll(() => region.evaluate((element) => element.scrollLeft)).toBeLessThan(rightPosition);
-    await expect(region).toBeFocused();
-    observe(draft, "table.arrowKeysScrolledBothDirections", true);
-  }
 }
 
 async function dockerStateTest(page: Page, testInfo: TestInfo, scenario: SurfaceScenario): Promise<void> {
@@ -522,11 +511,11 @@ async function dockerStateTest(page: Page, testInfo: TestInfo, scenario: Surface
       await expect(dialog.getByText(copy(scenario, "扫描中...", "Scanning..."), { exact: true })).toBeVisible();
       await capture(page, draft, "loading", dialog);
       await exchange.respond(ok({ data: volumes("surface"), partial: false }));
-      await expect(dialog.getByRole("cell", { name: "surface-pgdata", exact: true })).toBeVisible();
-      await expect(dialog.getByRole("cell", { name: "-", exact: true })).toBeVisible();
-      await expect(dialog.getByRole("columnheader")).toHaveCount(3);
+      await expect(dialog.getByText("surface-pgdata", { exact: true })).toBeVisible();
+      await expect(dialog.getByRole("listitem").filter({ hasText: "surface-nfs" }).getByText("-", { exact: true })).toBeVisible();
+      await expect(dialog.getByRole("listitem").filter({ hasText: "surface-nfs" }).getByRole("button")).toBeDisabled();
       await capture(page, draft, "rows", dialog);
-      await recordTableScroll(page, draft, dialog);
+      await recordVolumeLayout(page, draft, dialog);
       break;
     }
     case "empty": {
@@ -538,9 +527,9 @@ async function dockerStateTest(page: Page, testInfo: TestInfo, scenario: Surface
     case "partial_rows": {
       await exchange.respond(ok({ data: volumes("partial"), partial: true, warning: PARTIAL_INSPECT_WARNING }));
       await expect(dialog.getByText(PARTIAL_INSPECT_WARNING, { exact: true })).toBeVisible();
-      await expect(dialog.getByRole("cell", { name: "partial-pgdata", exact: true })).toBeVisible();
+      await expect(dialog.getByText("partial-pgdata", { exact: true })).toBeVisible();
       await capture(page, draft, "partial-rows", dialog);
-      await recordTableScroll(page, draft, dialog);
+      await recordVolumeLayout(page, draft, dialog);
       break;
     }
     case "partial_empty": {
@@ -554,15 +543,15 @@ async function dockerStateTest(page: Page, testInfo: TestInfo, scenario: Surface
     case "error": {
       await exchange.respond(failure(502, DOCKER_FAILURE));
       await expect(dialog.getByText(DOCKER_FAILURE, { exact: true })).toBeVisible();
-      await expect(dialog.locator("table")).toHaveCount(0);
+      await expect(dialog.getByRole("listitem")).toHaveCount(0);
       await capture(page, draft, "error", dialog);
       break;
     }
     case "long_values": {
       await exchange.respond(ok({ data: LONG_VOLUMES, partial: false }));
-      await expect(dialog.getByRole("cell", { name: LONG_VOLUMES[0].name, exact: true })).toBeAttached();
+      await expect(dialog.getByText(LONG_VOLUMES[0].name, { exact: true })).toBeVisible();
       await capture(page, draft, "long-values", dialog);
-      await recordTableScroll(page, draft, dialog);
+      await recordVolumeLayout(page, draft, dialog);
       break;
     }
     default:
@@ -599,7 +588,7 @@ async function dockerRoleTest(page: Page, testInfo: TestInfo, scenario: SurfaceS
     const exchange = await session.current("docker");
     expect(exchange.identity).toBe(identity.username);
     await exchange.respond(ok({ data: volumes(scenario.role), partial: false }));
-    await expect(dialog.getByRole("cell", { name: `${scenario.role}-pgdata`, exact: true })).toBeVisible();
+    await expect(dialog.getByText(`${scenario.role}-pgdata`, { exact: true })).toBeVisible();
     await capture(page, draft, `${scenario.role}-rows`, dialog);
     await closeWithEscape(page, draft, dialog);
   }
@@ -643,7 +632,7 @@ async function dockerIsolationTest(page: Page, testInfo: TestInfo, scenario: Sur
     const current = await session.current("docker");
     expect(current.pathname).toBe(`/api/v1/nodes/${nextNode.id}/docker-volumes`);
     await current.respond(ok({ data: volumes("current"), partial: false }));
-    await expect(second.dialog.getByRole("cell", { name: "current-pgdata", exact: true })).toBeVisible();
+    await expect(second.dialog.getByText("current-pgdata", { exact: true })).toBeVisible();
     if (scenario.scenario === "late_close") {
       await stale.respond(failure(502, "SURFACE_STALE_DOCKER_ERROR"));
     } else {
@@ -652,7 +641,7 @@ async function dockerIsolationTest(page: Page, testInfo: TestInfo, scenario: Sur
     await settleLate(page, session, stale);
     recordTransport(draft, "stale", stale);
     await expect(page.getByText(/SURFACE_STALE_DOCKER_|stale-pgdata/)).toHaveCount(0);
-    await expect(second.dialog.getByRole("cell", { name: "current-pgdata", exact: true })).toBeVisible();
+    await expect(second.dialog.getByText("current-pgdata", { exact: true })).toBeVisible();
     await closeWithEscape(page, draft, second.dialog);
   } else {
     const alpha = IDENTITIES.admin;
@@ -689,7 +678,7 @@ async function dockerIsolationTest(page: Page, testInfo: TestInfo, scenario: Sur
     await settleLate(page, session, bravoRequest);
     recordTransport(draft, "bravoLate", bravoRequest);
     await alphaSecond.respond(ok({ data: volumes("alpha-current"), partial: false }));
-    await expect(third.dialog.getByRole("cell", { name: "alpha-current-pgdata", exact: true })).toBeVisible();
+    await expect(third.dialog.getByText("alpha-current-pgdata", { exact: true })).toBeVisible();
     await expect(page.getByText(/SURFACE_ALPHA_STALE_WARNING|alpha-stale-pgdata|SURFACE_BRAVO_STALE_ERROR/)).toHaveCount(0);
     await closeWithEscape(page, draft, third.dialog);
   }

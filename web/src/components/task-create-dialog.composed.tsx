@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { Database, FolderTree, Loader2, Plus, Server, ShieldCheck, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -9,7 +9,9 @@ import { Textarea } from "@/components/ui/textarea";
 import { ComposedRequestFailureAlert, ComposedSourceCheck } from "@/components/task-composed-source-status";
 import {
   classifyComposedRequestError,
+  composedCreateCredentialId,
   composedDraftFingerprint,
+  composedFieldId,
   isPostgresCredential,
   MAX_COMPOSED_SOURCES,
   newSourceDraft,
@@ -45,9 +47,14 @@ type TaskComposedSourcesProps = {
   onValidate: () => BackupSourcesConfig | null;
   nodeId: number | null;
   token: string | null;
-  credentials: AppCredential[] | null;
+  /** Selectable credentials: the loaded list plus any created from this form. */
+  credentials: AppCredential[];
   credentialsState: ComposedCredentialsState;
   onRetryCredentials: () => void;
+  /** Opens the credential editor for one row; the result is matched back by this row ID. */
+  onCreateCredential?: (sourceId: string) => void;
+  /** Exactly one fixed row, without adding, removing or counting. */
+  single?: boolean;
 };
 
 const KIND_ICON = {
@@ -59,12 +66,29 @@ const KIND_ICON = {
 const KINDS: readonly BackupSourceKind[] = ["files", "sqlite", "postgres"];
 
 function fieldId(sourceId: string, field: ComposedSourceField | "check"): string {
-  return `task-composed-${sourceId}-${field}`;
+  return field === "check" ? `task-composed-${sourceId}-check` : composedFieldId(sourceId, field);
 }
 
 function describedBy(...ids: Array<string | false | null | undefined>): string | undefined {
   const value = ids.filter(Boolean).join(" ");
   return value === "" ? undefined : value;
+}
+
+/** Rarely changed settings of one source. An error inside always shows them. */
+function SourceDetails({ label, forceOpen, children }: { label: string; forceOpen: boolean; children: ReactNode }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <details
+      open={open || forceOpen}
+      onToggle={(event) => setOpen(event.currentTarget.open)}
+      className="min-w-0 md:col-span-2"
+    >
+      <summary className="flex min-h-10 cursor-pointer items-center rounded-sm text-xs font-medium text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8">
+        {label}
+      </summary>
+      <div className="space-y-3 pt-2">{children}</div>
+    </details>
+  );
 }
 
 export function TaskComposedSources({
@@ -80,6 +104,8 @@ export function TaskComposedSources({
   credentials,
   credentialsState,
   onRetryCredentials,
+  onCreateCredential,
+  single = false,
 }: TaskComposedSourcesProps) {
   const { t } = useTranslation();
   const [checking, setChecking] = useState(false);
@@ -103,7 +129,7 @@ export function TaskComposedSources({
   });
 
   const editable = !disabled && !readOnly && !unreadable;
-  const postgresCredentials = (credentials ?? []).filter(isPostgresCredential);
+  const postgresCredentials = credentials.filter(isPostgresCredential);
 
   // A result only describes the exact node and rows it checked; any edit hides it.
   const draftFingerprint = nodeId !== null ? composedDraftFingerprint(nodeId, sources) : null;
@@ -172,22 +198,26 @@ export function TaskComposedSources({
   }
 
   return (
-    <section aria-labelledby="task-composed-heading" aria-describedby="task-composed-description" className="space-y-3">
+    <section aria-labelledby="task-composed-heading" aria-describedby={single ? undefined : "task-composed-description"} className="space-y-3">
       <div className="space-y-1">
         <h3
           id="task-composed-heading"
           ref={headingRef}
           tabIndex={-1}
-          className="text-sm font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-sm"
+          className="rounded-sm text-sm font-semibold outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
-          {t("composedSources.title")}
-          <span className="ml-2 text-xs font-normal text-muted-foreground tabular-nums">
-            {t("composedSources.count", { count: sources.length, max: MAX_COMPOSED_SOURCES })}
-          </span>
+          {t(single ? "composedSources.singleTitle" : "composedSources.title")}
+          {!single ? (
+            <span className="ml-2 text-xs font-normal text-muted-foreground tabular-nums">
+              {t("composedSources.count", { count: sources.length, max: MAX_COMPOSED_SOURCES })}
+            </span>
+          ) : null}
         </h3>
-        <p id="task-composed-description" className="text-xs leading-relaxed text-muted-foreground">
-          {t("composedSources.description", { inventory: RESERVED_SOURCE_INVENTORY })}
-        </p>
+        {!single ? (
+          <p id="task-composed-description" className="text-xs leading-relaxed text-muted-foreground">
+            {t("composedSources.description", { inventory: RESERVED_SOURCE_INVENTORY })}
+          </p>
+        ) : null}
       </div>
 
       {readOnly ? (
@@ -224,9 +254,9 @@ export function TaskComposedSources({
               <li
                 key={source.id}
                 aria-label={t("composedSources.rowLabel", { index: index + 1, kind: kindLabel, id: source.id })}
-                className="space-y-3 rounded-lg border border-border/70 bg-muted/20 p-3"
+                className={single ? "space-y-3" : "space-y-3 rounded-lg border border-border/70 bg-muted/20 p-3"}
               >
-                <div className="flex items-center justify-between gap-2">
+                {!single ? <div className="flex items-center justify-between gap-2">
                   <div className="flex min-w-0 items-center gap-2">
                     <Icon className="size-4 shrink-0 text-primary" aria-hidden />
                     <span className="text-sm font-medium">{kindLabel}</span>
@@ -237,7 +267,7 @@ export function TaskComposedSources({
                       type="button"
                       variant="ghost"
                       size="icon"
-                      className="size-8 shrink-0 text-muted-foreground hover:text-destructive"
+                      className="size-10 shrink-0 text-muted-foreground hover:text-destructive sm:size-8"
                       aria-label={t("composedSources.remove", { id: source.id })}
                       title={t("composedSources.remove", { id: source.id })}
                       disabled={!editable}
@@ -246,7 +276,7 @@ export function TaskComposedSources({
                       <Trash2 className="size-4" aria-hidden />
                     </Button>
                   ) : null}
-                </div>
+                </div> : null}
 
                 <div className="grid gap-3 md:grid-cols-2">
                   {source.kind === "postgres" ? (
@@ -272,7 +302,7 @@ export function TaskComposedSources({
                               ? t("composedSources.credentialsLoading")
                               : t("composedSources.selectCredential")}
                           </option>
-                          {selectedCredentialMissing || (credentialsState !== "ready" && source.credentialId !== "") ? (
+                          {source.credentialId !== "" && !postgresCredentials.some((item) => String(item.id) === source.credentialId) ? (
                             <option value={source.credentialId}>
                               {t("composedSources.credentialFallback", { id: source.credentialId })}
                             </option>
@@ -304,6 +334,20 @@ export function TaskComposedSources({
                             {credentialError}
                           </p>
                         ) : null}
+                        {onCreateCredential && !readOnly ? (
+                          <Button
+                            id={composedCreateCredentialId(source.id)}
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            className="mt-2 min-h-10 sm:min-h-8"
+                            disabled={!editable}
+                            onClick={() => onCreateCredential(source.id)}
+                          >
+                            <Plus className="size-3.5" aria-hidden />
+                            {t("composedSources.createCredential")}
+                          </Button>
+                        ) : null}
                       </div>
                       <div>
                         <label htmlFor={fieldId(source.id, "database")} className="mb-1 block text-xs font-medium">
@@ -328,7 +372,7 @@ export function TaskComposedSources({
                       </div>
                     </>
                   ) : (
-                    <div>
+                    <div className="md:col-span-2">
                       <label htmlFor={fieldId(source.id, "path")} className="mb-1 block text-xs font-medium">
                         {t(source.kind === "files" ? "composedSources.fields.filesPath" : "composedSources.fields.sqlitePath")}
                       </label>
@@ -352,7 +396,11 @@ export function TaskComposedSources({
                     </div>
                   )}
 
-                  <div className={source.kind === "postgres" ? "md:col-span-2" : undefined}>
+                  <SourceDetails
+                    label={t(source.kind === "files" ? "composedSources.moreFiles" : "composedSources.more")}
+                    forceOpen={Boolean(outputError || excludesError)}
+                  >
+                  <div>
                     <label htmlFor={fieldId(source.id, "output")} className="mb-1 block text-xs font-medium">
                       {t("composedSources.fields.output")}
                     </label>
@@ -381,7 +429,7 @@ export function TaskComposedSources({
                   </div>
 
                   {source.kind === "files" ? (
-                    <div className="md:col-span-2">
+                    <div>
                       <label htmlFor={fieldId(source.id, "excludes")} className="mb-1 block text-xs font-medium">
                         {t("composedSources.fields.excludes")}
                       </label>
@@ -409,6 +457,7 @@ export function TaskComposedSources({
                       ) : null}
                     </div>
                   ) : null}
+                  </SourceDetails>
                 </div>
 
                 {checkResult && checkId ? <ComposedSourceCheck id={checkId} result={checkResult} /> : null}
@@ -418,7 +467,7 @@ export function TaskComposedSources({
         </ol>
       )}
 
-      {!readOnly ? (
+      {!readOnly && !single ? (
         <div className="flex flex-wrap items-center gap-2">
           {KINDS.map((kind) => (
             <Button
@@ -426,6 +475,7 @@ export function TaskComposedSources({
               type="button"
               size="sm"
               variant="outline"
+              className="min-h-10 sm:min-h-8"
               disabled={!editable || sources.length >= MAX_COMPOSED_SOURCES}
               onClick={() => addSource(kind)}
             >
@@ -446,6 +496,7 @@ export function TaskComposedSources({
               type="button"
               size="sm"
               variant="outline"
+              className="min-h-10 sm:min-h-8"
               aria-describedby="task-composed-check-hint"
               disabled={checking || disabled || nodeId === null || !token || sources.length === 0}
               onClick={() => void runCheck()}

@@ -938,8 +938,24 @@ async function showTheme(page: Page, mode: "dark" | "light"): Promise<void> {
   await expect.poll(() => page.locator("html").evaluate((element) => element.classList.contains("dark"))).toBe(mode === "dark");
 }
 
+async function waitForShellWidth(page: Page, expectMobile: boolean): Promise<void> {
+  await expect.poll(() =>
+    page.locator("#main-content").evaluate((element, isMobile) => {
+      const viewportWidth = document.documentElement.clientWidth;
+      const shell = element.parentElement?.parentElement;
+      const transitions = shell ? shell.getAnimations().filter((animation) => animation.playState === "running") : [];
+      if (transitions.length > 0) return false;
+      const rect = element.getBoundingClientRect();
+      return isMobile
+        ? rect.left <= 1 && element.clientWidth >= viewportWidth - 1
+        : rect.left >= 63 && element.clientWidth >= viewportWidth - 241;
+    }, expectMobile),
+  ).toBe(true);
+}
+
 async function expectPanelFits(page: Page, linkName: string): Promise<void> {
   await page.setViewportSize({ width: 390, height: 844 });
+  await waitForShellWidth(page, true);
   const outcome = maintenanceOutcome(page);
   const link = outcome.getByRole("link", { name: linkName, exact: true });
   await link.evaluate((element) => element.scrollIntoView({ block: "center", inline: "nearest" }));
@@ -960,10 +976,12 @@ async function expectPanelFits(page: Page, linkName: string): Promise<void> {
   expect(alertBox.x).toBeGreaterThanOrEqual(0);
   expect(alertBox.x + alertBox.width).toBeLessThanOrEqual(391);
   await page.setViewportSize({ width: 1280, height: 720 });
+  await waitForShellWidth(page, false);
 }
 
 async function expectTextFits(page: Page, text: string): Promise<void> {
   await page.setViewportSize({ width: 390, height: 844 });
+  await waitForShellWidth(page, true);
   const outcome = maintenanceOutcome(page);
   const target = outcome.getByText(text, { exact: true });
   await target.evaluate((element) => element.scrollIntoView({ block: "center", inline: "nearest" }));
@@ -982,6 +1000,7 @@ async function expectTextFits(page: Page, text: string): Promise<void> {
   }));
   expect(main.scrollWidth).toBeLessThanOrEqual(main.clientWidth + 1);
   await page.setViewportSize({ width: 1280, height: 720 });
+  await waitForShellWidth(page, false);
 }
 
 function maintenanceOutcome(page: Page) {

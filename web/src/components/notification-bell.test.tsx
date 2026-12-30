@@ -74,10 +74,10 @@ describe("NotificationBell", () => {
     renderBell();
 
     await waitFor(() => {
-      expect(getAlertUnreadCountMock).toHaveBeenCalledWith("test-token");
+      expect(getAlertUnreadCountMock).toHaveBeenCalledWith("test-token", { signal: expect.any(AbortSignal) });
     });
 
-    expect(screen.getByRole("button", { name: "通知" })).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "通知" })).toBeInTheDocument();
     // no badge span with a digit
     expect(screen.queryByText(/^[0-9]+$/)).not.toBeInTheDocument();
   });
@@ -181,10 +181,10 @@ describe("NotificationBell", () => {
 
     // The mocks resolve asynchronously; wait for the rendered state, not merely for the call.
     await user.click(await screen.findByRole("button", { name: "通知，2 条未读（严重 1，警告 1）" }));
-    expect(getAlertUnreadCountMock).toHaveBeenCalledWith("test-token");
+    expect(getAlertUnreadCountMock).toHaveBeenCalledWith("test-token", { signal: expect.any(AbortSignal) });
 
     expect(await screen.findByText("node-prod-1")).toBeInTheDocument();
-    expect(getRecentAlertsMock).toHaveBeenCalledWith("test-token", { limit: 10 });
+    expect(getRecentAlertsMock).toHaveBeenCalledWith("test-token", { limit: 10, signal: expect.any(AbortSignal) });
     expect(screen.getByText("连接超时，请检查节点网络")).toBeInTheDocument();
     expect(screen.getByText("node-dr-2")).toBeInTheDocument();
     expect(screen.getByText("磁盘空间不足")).toBeInTheDocument();
@@ -197,7 +197,7 @@ describe("NotificationBell", () => {
 
     renderBell();
 
-    await user.click(screen.getByRole("button", { name: "通知" }));
+    await user.click(await screen.findByRole("button", { name: "通知" }));
 
     expect(await screen.findByText("暂无未读告警")).toBeInTheDocument();
     expect(getRecentAlertsMock).toHaveBeenCalled();
@@ -209,7 +209,7 @@ describe("NotificationBell", () => {
 
     renderBell();
 
-    await user.click(screen.getByRole("button", { name: "通知" }));
+    await user.click(await screen.findByRole("button", { name: "通知" }));
 
     await waitFor(() => {
       expect(screen.getByText("查看全部通知")).toBeInTheDocument();
@@ -218,6 +218,54 @@ describe("NotificationBell", () => {
     await user.click(screen.getByText("查看全部通知"));
 
     expect(navigateMock).toHaveBeenCalledWith("/app/notifications");
+  });
+
+  it("未读数读取失败时撤下过期数字，重试后恢复", async () => {
+    const user = userEvent.setup();
+    getAlertUnreadCountMock.mockResolvedValueOnce({ total: 3, critical: 1, warning: 2 }).mockRejectedValueOnce(new Error("503"));
+    renderBell();
+    // Opening rereads the count; its failure must not leave the earlier 3 behind.
+    await user.click(await screen.findByRole("button", { name: "通知，3 条未读（严重 1，警告 2）" }));
+    const retry = await screen.findByRole("menuitem", { name: "重新读取未读数" });
+    expect(retry).toHaveTextContent("未读数读取失败");
+    expect(screen.queryByText("3")).not.toBeInTheDocument();
+    expect(screen.queryByText("严重 1")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "通知，未读数读取失败", hidden: true })).toBeInTheDocument();
+    // Alerts themselves were read successfully and stay available.
+    expect(screen.getByText("暂无未读告警")).toBeInTheDocument();
+
+    getAlertUnreadCountMock.mockResolvedValue({ total: 5, critical: 5, warning: 0 });
+    await user.click(retry);
+    expect(await screen.findByText("严重 5")).toBeInTheDocument();
+    expect(getRecentAlertsMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("打开后重读较慢时撤下旧数字并标明正在读取，不报零", async () => {
+    const user = userEvent.setup();
+    getAlertUnreadCountMock.mockResolvedValueOnce({ total: 3, critical: 1, warning: 2 })
+      .mockReturnValue(new Promise(() => undefined));
+    renderBell();
+    await user.click(await screen.findByRole("button", { name: "通知，3 条未读（严重 1，警告 2）" }));
+    expect(await screen.findByText("正在读取未读数")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "通知，正在读取未读数", hidden: true })).toBeInTheDocument();
+    expect(screen.getByTestId("alert-count-loading")).toBeInTheDocument();
+    expect(screen.queryByText("3")).not.toBeInTheDocument();
+    expect(screen.queryByText("严重 1")).not.toBeInTheDocument();
+  });
+
+  it("最近告警读取失败不显示为空，独立重试后焦点留在菜单内", async () => {
+    const user = userEvent.setup();
+    getRecentAlertsMock.mockRejectedValueOnce(new Error("503"));
+    getAlertUnreadCountMock.mockResolvedValue({ total: 1, critical: 1, warning: 0 });
+    renderBell();
+    await user.click(await screen.findByRole("button", { name: "通知，1 条未读（严重 1，警告 0）" }));
+    const retry = await screen.findByRole("menuitem", { name: "重新读取最近告警" });
+    expect(screen.queryByText("暂无未读告警")).not.toBeInTheDocument();
+    const countReads = getAlertUnreadCountMock.mock.calls.length;
+    await user.click(retry);
+    expect(await screen.findByText("暂无未读告警")).toBeInTheDocument();
+    expect(getAlertUnreadCountMock).toHaveBeenCalledTimes(countReads);
+    expect(screen.getByRole("menu")).toHaveFocus();
   });
 
   it("token 为 null 时不发起轮询请求", () => {

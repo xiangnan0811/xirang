@@ -2,6 +2,7 @@ import { useTranslation } from "react-i18next";
 
 import { InlineAlert } from "@/components/ui/inline-alert";
 import type { RecoveryPreflight } from "@/lib/api/backup-recovery-api";
+import { formatTime } from "@/lib/date-utils";
 import { formatBytes } from "@/lib/utils";
 
 export interface RecoveryImpactPanelProps {
@@ -60,7 +61,7 @@ export function RecoveryImpactPanel({ preflight }: RecoveryImpactPanelProps) {
         <p data-testid="recovery-preflight-expiry" className="text-xs text-muted-foreground">
           {t("backupAssets.recovery.impact.expiresAt")}{" "}
           <time dateTime={preflight.expiresAt} className="font-mono tabular-nums">
-            {new Date(preflight.expiresAt).toLocaleString()}
+            {formatTime(preflight.expiresAt)}
           </time>
         </p>
       ) : null}

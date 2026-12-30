@@ -83,6 +83,10 @@ test("authenticates through the Vite proxy and renders the real task inventory",
   const tasksPayload = (await tasksResponse.json()) as TasksResponse;
   expect(tasksPayload).toMatchObject({ code: 200, data: [], total: 0 });
 
-  await expect(page.locator("#main-content h1")).toHaveText("Tasks");
-  await expect(page.locator("#main-content").getByText("Total 0", { exact: true })).toBeVisible();
+  const mainContent = page.locator("#main-content");
+  await expect(mainContent.locator("h1")).toHaveText("Tasks");
+  await expect(mainContent.getByText("Filtered 0 / 0 tasks", { exact: true })).toBeVisible();
+  await expect(mainContent.getByRole("heading", { name: "No tasks yet", exact: true })).toBeVisible();
+  await expect(mainContent.getByText("No tasks match the current filters")).toHaveCount(0);
+  await expect(mainContent.getByText("Failed to load tasks. Previous data is kept when available.")).toHaveCount(0);
 });

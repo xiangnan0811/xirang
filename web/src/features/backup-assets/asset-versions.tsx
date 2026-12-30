@@ -8,7 +8,10 @@ import { LoadingState } from "@/components/ui/loading-state";
 import { apiClient } from "@/lib/api/client";
 import { getAuthSessionGeneration } from "@/lib/api/core";
 import { mapBackupAssetsError, type BackupAssetsUIError } from "@/lib/api/backup-assets-error";
+import { formatBytes } from "@/lib/utils";
 import type { BackupAsset, BackupAssetVersion, BackupRecoveryPoint } from "@/types/domain";
+
+import { formatBackupTime } from "./backup-time";
 
 export interface AssetVersionsProps {
   token: string | null;
@@ -105,13 +108,18 @@ export function AssetVersions({ token, asset, recoveryPoint, ownerKey = "", onOp
             {recoveryPoint.producingTaskName}
           </span>
         </div>
-        <dl className="mt-2 grid grid-cols-[minmax(0,1fr)_auto] gap-x-3 gap-y-1 text-xs">
-          <dt className="text-muted-foreground">{t("backupAssets.versions.recoveryPoint")}</dt>
-          <dd className="max-w-44 truncate font-mono" title={recoveryPoint.id}>
-            {recoveryPoint.id}
-          </dd>
-          <dt className="text-muted-foreground">{t("backupAssets.versions.producedAt")}</dt>
-          <dd>{formatTimestamp(recoveryPoint.capturedAt)}</dd>
+        {/* Each value drops below its label when the pane is too narrow for both. */}
+        <dl className="mt-2 grid gap-y-1 text-xs">
+          <div className="flex min-w-0 flex-wrap justify-between gap-x-3">
+            <dt className="text-muted-foreground">{t("backupAssets.versions.producedAt")}</dt>
+            <dd className="min-w-0 tabular-nums">{formatBackupTime(recoveryPoint.capturedAt)}</dd>
+          </div>
+          <div className="flex min-w-0 flex-wrap justify-between gap-x-3">
+            <dt className="text-muted-foreground">{t("backupAssets.versions.recoveryPoint")}</dt>
+            <dd className="min-w-0 max-w-44 truncate font-mono text-muted-foreground" title={recoveryPoint.id}>
+              {recoveryPoint.id}
+            </dd>
+          </div>
         </dl>
       </div>
 
@@ -133,16 +141,20 @@ export function AssetVersions({ token, asset, recoveryPoint, ownerKey = "", onOp
                 <Button
                   type="button"
                   variant={current ? "secondary" : "outline"}
-                  className="h-auto w-full justify-between px-3 py-2 text-left"
+                  className="h-auto min-h-11 w-full flex-col items-stretch gap-0.5 whitespace-normal px-3 py-2 text-left"
+                  aria-current={current ? "true" : undefined}
                   disabled={openingOwner?.owner === owner && !openingOwner.signal.aborted}
                   onClick={() => openVersion(item)}
                 >
-                  <span className="truncate font-mono text-xs" title={item.ref.recoveryPointId}>
-                    {item.ref.recoveryPointId}
+                  <span className="flex flex-wrap items-baseline justify-between gap-x-3 text-sm tabular-nums">
+                    <span className="font-medium">{formatBackupTime(item.capturedAt)}</span>
+                    {item.entryType === "file" ? <span>{formatBytes(item.size)}</span> : null}
                   </span>
-                  <span className="shrink-0 text-xs text-muted-foreground">
-                    {formatTimestamp(item.capturedAt)}
-                    {current ? ` · ${t("backupAssets.versions.current")}` : ""}
+                  <span className="flex min-w-0 items-baseline justify-between gap-3 text-[11px] font-normal text-muted-foreground">
+                    <span className="truncate font-mono" title={item.ref.recoveryPointId}>
+                      {item.ref.recoveryPointId}
+                    </span>
+                    {current ? <span className="shrink-0">{t("backupAssets.versions.current")}</span> : null}
                   </span>
                 </Button>
               </li>
@@ -152,8 +164,4 @@ export function AssetVersions({ token, asset, recoveryPoint, ownerKey = "", onOp
       ) : null}
     </div>
   );
-}
-
-function formatTimestamp(value: string | null): string {
-  return value ? value.slice(0, 16).replace("T", " ") : "-";
 }

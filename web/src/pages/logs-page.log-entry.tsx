@@ -1,7 +1,7 @@
 import { useTranslation } from "react-i18next";
 import { cn } from "@/lib/utils";
 import type { LogEvent } from "@/types/domain";
-import { formatLogTime, getLevelClass, highlightErrorCode } from "./logs-page.utils";
+import { formatLogTime, getLevelClass, highlightErrorCode, logNodeLabel } from "./logs-page.utils";
 
 interface LogEntryProps {
   log: LogEvent;
@@ -36,7 +36,7 @@ export function LogEntry({
       </div>
       <div className="flex-1 break-all leading-relaxed">
         <span className="terminal-node-chip mr-2 inline-flex items-center rounded px-1.5 py-0.5 text-micro md:text-mini">
-          {log.nodeName ?? t("logs.system")}
+          {logNodeLabel(log, t)}
           {log.taskId ? (
             <span className="ml-1">
               | #{log.taskId}

@@ -172,7 +172,7 @@ describe("RotationUpload", () => {
 
     expect(pending).toHaveLength(1);
     expect(toastError).toHaveBeenCalledTimes(1);
-    expect(toastError).toHaveBeenCalledWith("文件过大（超过 100KB）");
+    expect(toastError).toHaveBeenCalledWith("文件过大（超过 128 KB）");
     expect(onNewPrivateKeyChange).not.toHaveBeenCalled();
   });
 
@@ -185,7 +185,7 @@ describe("RotationUpload", () => {
 
     expect(pending).toHaveLength(1);
     expect(pending[0].aborted).toBe(false);
-    expect(toastError).toHaveBeenCalledWith("文件过大（超过 100KB）");
+    expect(toastError).toHaveBeenCalledWith("文件过大（超过 128 KB）");
     act(() => pending[0].complete("FAKE_PRIVATE_KEY_FOR_TEST_ONLY"));
     expect(onNewPrivateKeyChange).toHaveBeenCalledTimes(1);
     expect(onNewPrivateKeyChange).toHaveBeenCalledWith("FAKE_PRIVATE_KEY_FOR_TEST_ONLY");

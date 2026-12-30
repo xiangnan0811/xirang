@@ -1,7 +1,7 @@
 import { Link, useLocation } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import { PanelLeftClose, PanelLeftOpen } from "lucide-react";
-import { backupFilesHref, BACKUP_FILES_PATH, getVisibleNavItems, isNavPathActive, navGroups } from "@/components/layout/navigation";
+import { backupFilesHref, BACKUP_FILES_PATH, getVisibleNavItems, groupNavItems, isNavPathActive } from "@/components/layout/navigation";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
@@ -40,7 +40,7 @@ export function DesktopSidebar({
         : "text-muted-foreground hover:bg-accent hover:text-accent-foreground",
     );
 
-  const pinnedItems = allItems.filter((item) => item.group === "pinned");
+  const { groups, pinned: pinnedItems } = groupNavItems(allItems);
 
   return (
     <aside
@@ -50,11 +50,7 @@ export function DesktopSidebar({
       )}
     >
       <nav className="flex flex-1 flex-col pt-3 overflow-y-auto thin-scrollbar pb-2">
-        {navGroups.map((group, groupIndex) => {
-          const groupItems = allItems.filter((item) => item.group === group.key);
-          if (groupItems.length === 0) return null;
-
-          return (
+        {groups.map((group, groupIndex) => (
             <div key={group.key} className={cn(groupIndex > 0 && "mt-4")}>
               {/* Group label — hidden in collapsed mode */}
               {!isCollapsed && (
@@ -64,7 +60,7 @@ export function DesktopSidebar({
               )}
 
               <div className="flex flex-col gap-0.5">
-                {groupItems.map((item) => {
+                {group.items.map((item) => {
                   const Icon = item.icon;
                   const active = isNavPathActive(item.path, location.pathname);
                   return (
@@ -94,8 +90,7 @@ export function DesktopSidebar({
                 })}
               </div>
             </div>
-          );
-        })}
+        ))}
       </nav>
 
       <Separator className="my-3" />

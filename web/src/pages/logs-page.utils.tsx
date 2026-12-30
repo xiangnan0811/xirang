@@ -1,3 +1,4 @@
+import type { TFunction } from "i18next";
 import type { LogEvent, TaskStatus } from "@/types/domain";
 import { ApiError, formatTime, getAuthIdentitySnapshot } from "@/lib/api/core";
 
@@ -40,6 +41,11 @@ export function getLevelClass(level: "info" | "warn" | "error") {
     return "text-[hsl(var(--terminal-level-warning))]";
   }
   return "text-[hsl(var(--terminal-level-info))]";
+}
+
+/** A task row whose node is not known is not a system row. */
+export function logNodeLabel(log: LogEvent, t: TFunction): string {
+  return log.nodeName || t(log.taskId ? "logs.unknownNode" : "logs.system");
 }
 
 export function parseToMillis(log: LogEvent) {

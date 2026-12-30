@@ -16,14 +16,22 @@ import {
   TaskStatusSummary,
 } from "@/pages/tasks-page.summary";
 import type { TasksViewProps } from "@/pages/tasks-page.utils";
-import { buildChainParentMap, isTaskPausedStat, taskExecutorLabelKey } from "@/pages/tasks-page.utils";
+import {
+  buildChainParentMap,
+  currentTaskStatus,
+  isTaskPausedStat,
+  linkedWriteRefusal,
+  taskExecutorLabelKey,
+} from "@/pages/tasks-page.utils";
 
 export const TasksTable = React.memo(function TasksTable({
   loading,
   requestFailed,
+  inventoryEmpty = false,
   tasks,
   visibleTasks,
   pendingByTaskId,
+  followers,
   chainTasks,
   resetFilters,
   setCreateDialogOpen,
@@ -62,7 +70,7 @@ export const TasksTable = React.memo(function TasksTable({
 
   const chainParentMap = buildChainParentMap(chainTasks ?? tasks);
   const pageTaskIdSet = new Set(tasks.map((task) => task.id));
-  const columnCount = canWriteTasks ? 7 : 6;
+  const columnCount = canWriteTasks ? 6 : 5;
 
   return (
     <div
@@ -71,11 +79,11 @@ export const TasksTable = React.memo(function TasksTable({
       // eslint-disable-next-line jsx-a11y/no-noninteractive-tabindex
       tabIndex={0}
       aria-label={t("tasks.tableRegionAriaLabel")}
-      className="hidden overflow-x-auto rounded-lg border border-border bg-card md:block focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+      className="tasks-table-region hidden overflow-x-auto rounded-lg border border-border bg-card md:block focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
     >
-      <table className="w-full min-w-[880px] text-left text-sm">
+      <table className="w-full border-separate border-spacing-0 text-left text-sm [&_td]:border-b [&_td]:border-border [&_th]:border-b [&_th]:border-border">
         <thead>
-          <tr className="border-b border-border bg-muted/35 text-mini uppercase tracking-wide text-muted-foreground">
+          <tr className="bg-secondary text-mini uppercase tracking-wide text-muted-foreground">
             {canWriteTasks ? (
               <th scope="col" className="w-10 px-2.5 py-2.5">
                 <input
@@ -88,12 +96,11 @@ export const TasksTable = React.memo(function TasksTable({
                 />
               </th>
             ) : null}
-            <th scope="col" className="min-w-[165px] px-3 py-2.5">{t("tasks.columnTask")}</th>
-            <th scope="col" className="min-w-[88px] whitespace-nowrap px-3 py-2.5">{t("tasks.columnNode")}</th>
-            <th scope="col" className="min-w-[165px] px-3 py-2.5">{t("tasks.columnStatus")}</th>
-            <th scope="col" className="min-w-[195px] px-3 py-2.5">{t("tasks.columnSchedule")}</th>
-            <th scope="col" className="min-w-[195px] px-3 py-2.5">{t("tasks.columnLatestRun")}</th>
-            <th scope="col" className="w-[1%] whitespace-nowrap px-3 py-2.5 text-right">{t("tasks.columnActions")}</th>
+            <th scope="col" className="min-w-[160px] px-2.5 py-2.5">{t("tasks.columnTask")}</th>
+            <th scope="col" className="min-w-[150px] px-2.5 py-2.5">{t("tasks.columnStatus")}</th>
+            <th scope="col" className="min-w-[150px] px-2.5 py-2.5">{t("tasks.columnSchedule")}</th>
+            <th scope="col" className="min-w-[150px] px-2.5 py-2.5">{t("tasks.columnLatestRun")}</th>
+            <th scope="col" className="sticky right-0 z-10 w-[1%] whitespace-nowrap border-l border-border bg-secondary px-2.5 py-2.5 text-right">{t("tasks.columnActions")}</th>
           </tr>
         </thead>
         <tbody>
@@ -109,10 +116,9 @@ export const TasksTable = React.memo(function TasksTable({
                 <tr
                   key={task.id}
                   data-selected={selectedTaskSet.has(task.id) ? "true" : undefined}
-                  className={cn(
-                    "border-b border-border transition-colors duration-200 ease-out hover:bg-muted/40 data-[selected=true]:bg-primary/5",
-                    (isTaskPausedStat(task) || isIndentedChild) && "bg-muted/20",
-                  )}
+                  data-muted={isTaskPausedStat(task) || isIndentedChild ? "true" : undefined}
+                  data-failed={currentTaskStatus(task) === "failed" && !linkedWriteRefusal(task) ? "true" : undefined}
+                  className="tasks-table-row"
                 >
                   {canWriteTasks ? (
                     <td className="w-10 px-2.5 py-2.5 align-top">
@@ -126,7 +132,7 @@ export const TasksTable = React.memo(function TasksTable({
                     </td>
                   ) : null}
 
-                  <td className="min-w-[165px] px-3 py-2.5 align-top">
+                  <td className="min-w-[160px] px-2.5 py-2.5 align-top">
                     <div className={cn("flex items-start gap-1.5", isIndentedChild && "pl-6")}>
                       {isParent ? (
                         <button
@@ -149,16 +155,13 @@ export const TasksTable = React.memo(function TasksTable({
                           task={task}
                           title={taskTitle}
                           executorLabel={t(taskExecutorLabelKey(task.executorType))}
+                          nodeLabel={task.nodeName}
                         />
                       </div>
                     </div>
                   </td>
 
-                  <td className="min-w-[88px] whitespace-nowrap px-3 py-2.5 align-top text-muted-foreground">
-                    {task.nodeName}
-                  </td>
-
-                  <td className="min-w-[165px] max-w-[240px] space-y-1 px-3 py-2.5 align-top">
+                  <td className="min-w-[150px] max-w-[240px] space-y-1 px-2.5 py-2.5 align-top">
                     <TaskStatusSummary task={task} databaseRepair={databaseRepair} />
                     <TaskStatusNote task={task} />
                     {accessLinks?.(task)}
@@ -173,21 +176,22 @@ export const TasksTable = React.memo(function TasksTable({
                     />
                   </td>
 
-                  <td className="min-w-[195px] px-3 py-2.5 align-top">
+                  <td className="min-w-[150px] px-2.5 py-2.5 align-top">
                     <TaskScheduleSummary task={task} databaseRepair={databaseRepair} />
                   </td>
 
-                  <td className="min-w-[195px] space-y-1 px-3 py-2.5 align-top">
+                  <td className="min-w-[150px] space-y-1 px-2.5 py-2.5 align-top">
                     <TaskActiveProgress task={task} name={taskTitle} />
                     <TaskLatestRun task={task} databaseRepair={databaseRepair} />
                   </td>
 
-                  <td className="w-[1%] whitespace-nowrap px-3 py-2.5 text-right align-top">
+                  <td className="tasks-table-sticky-cell sticky right-0 w-[1%] whitespace-nowrap border-l border-border px-2.5 py-2.5 text-right align-top">
                     <TaskActionsMenu
                       reviewStorage={backupRisk(assetIssues?.get(task.id)) === "mismatch"}
                       layout="row"
                       task={task}
                       pendingAction={pendingByTaskId[task.id]}
+                      followers={followers?.get(task.id)}
                       canWriteTasks={canWriteTasks}
                       canTriggerTasks={canTriggerTasks}
                       canConnectTaskPreview={canConnectTaskPreview}
@@ -218,15 +222,26 @@ export const TasksTable = React.memo(function TasksTable({
           ) : !loading && !requestFailed ? (
             <tr>
               <td colSpan={columnCount} className="px-3 py-6">
-                <FilteredEmptyState
-                  className="py-8"
-                  title={t("tasks.emptyTitle")}
-                  description={t("tasks.emptyDesc")}
-                  onReset={resetFilters}
-                  onCreate={canWriteTasks ? (event) => setCreateDialogOpen(true, event.currentTarget) : undefined}
-                  createLabel={t("tasks.emptyCreateLabel")}
-                  createIcon={Plus}
-                />
+                {inventoryEmpty ? (
+                  <FilteredEmptyState
+                    className="py-8"
+                    title={t("tasks.inventoryEmptyTitle")}
+                    description={t("tasks.inventoryEmptyDesc")}
+                    onCreate={canWriteTasks ? (event) => setCreateDialogOpen(true, event.currentTarget) : undefined}
+                    createLabel={t("tasks.emptyCreateLabel")}
+                    createIcon={Plus}
+                  />
+                ) : (
+                  <FilteredEmptyState
+                    className="py-8"
+                    title={t("tasks.noMatches")}
+                    description={t("tasks.emptyDesc")}
+                    onReset={resetFilters}
+                    onCreate={canWriteTasks ? (event) => setCreateDialogOpen(true, event.currentTarget) : undefined}
+                    createLabel={t("tasks.emptyCreateLabel")}
+                    createIcon={Plus}
+                  />
+                )}
               </td>
             </tr>
           ) : null}

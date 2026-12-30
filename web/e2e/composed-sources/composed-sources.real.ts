@@ -55,12 +55,13 @@ test("publishes real SSH sources, browses their point, and filters by source", a
   await page.getByRole("button", { name: "New task", exact: true }).first().click();
   const editor = page.getByRole("dialog", { name: "New Task" });
   await editor.getByLabel("Task Name").fill(taskName);
-  await editor.getByLabel("Target Node").selectOption(String(nodeID));
-  await editor.getByLabel("Executor Type").selectOption("composed");
+  await editor.getByLabel("Which node holds the data").selectOption(String(nodeID));
+  await editor.getByRole("radio", { name: "Files and databases together" }).check();
   for (const [index, location, output] of [[0, first, "alpha"], [1, second, "beta"], [2, third, "metadata/proof.txt"]] as const) {
     await editor.getByRole("button", { name: "Add files" }).click();
-    await editor.getByLabel("Source file or directory").nth(index).fill(location);
-    await editor.getByLabel("Output path in recovery point").nth(index).fill(output);
+    await editor.getByRole("textbox", { name: "File or directory" }).nth(index).fill(location);
+    await editor.getByText("Exclude patterns and location in the backup").nth(index).click();
+    await editor.getByLabel("Location in the backup", { exact: true }).nth(index).fill(output);
   }
   const checkResponse = page.waitForResponse((res) => res.url().endsWith("/tasks/composed/preflight") && res.request().method() === "POST");
   await editor.getByRole("button", { name: "Check sources" }).click();

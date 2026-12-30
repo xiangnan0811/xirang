@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button";
 import { InlineAlert } from "@/components/ui/inline-alert";
 import { Select } from "@/components/ui/select";
 import { ViewModeToggle } from "@/components/ui/view-mode-toggle";
+import { cn } from "@/lib/utils";
 
 import { AssetBulkBar } from "./asset-bulk-bar";
 import { AssetGrid } from "./asset-grid";
@@ -25,6 +26,7 @@ export interface AssetBrowserProps {
   onNavigateDirectory?: (entryId?: string) => void;
   onSearch: (query: string, scope: BackupAssetsScope) => void;
   onSearchDraftChange: (value: string) => void;
+  canSearchCurrent?: boolean;
   onToggleSelection: (ref: BackupAssetResultRow["ref"]) => void;
   onClearSelection: () => void;
   canExport?: boolean;
@@ -32,10 +34,13 @@ export interface AssetBrowserProps {
   canRecover?: boolean;
   onRecover?: () => void;
   onOpen: (row: BackupAssetResultRow, position: Pick<BackupAssetsRestorationAnchor, "index" | "offset">) => void;
+  onOpenVersions?: AssetBrowserProps["onOpen"];
   onLoadMore: () => void;
   onRefreshResults?: () => void;
   restorationAnchor?: BackupAssetsRestorationAnchor | null;
   onRestorationComplete?: () => void;
+  /** Workspace tools that fold into the search row on a phone. */
+  mobileTools?: ReactNode;
 }
 
 export function AssetBrowser({
@@ -44,6 +49,7 @@ export function AssetBrowser({
   onNavigateDirectory,
   onSearch,
   onSearchDraftChange,
+  canSearchCurrent,
   onToggleSelection,
   onClearSelection,
   canExport = false,
@@ -51,12 +57,15 @@ export function AssetBrowser({
   canRecover = false,
   onRecover,
   onOpen,
+  onOpenVersions,
   onLoadMore,
   onRefreshResults,
   restorationAnchor = null,
   onRestorationComplete,
+  mobileTools,
 }: AssetBrowserProps) {
   const { t } = useTranslation();
+  const [toolsOpen, setToolsOpen] = useState(false);
   const [activeKey, setActiveKey] = useState<string | null>(() => routeActiveKey(state));
   const pendingNavigationFocusRef = useRef<"root" | "current" | null>(null);
   const rootBreadcrumbRef = useRef<HTMLButtonElement>(null);
@@ -96,97 +105,150 @@ export function AssetBrowser({
     pendingNavigationFocusRef.current = null;
   }, [directory, state.result.status, state.route.parentEntryId]);
 
+  const hasRecoveryPoint = state.route.recoveryPointId !== undefined;
+  const currentScopeAvailable = canSearchCurrent ?? hasRecoveryPoint;
+  const showDirectoryControls = hasRecoveryPoint && state.route.view === "browse";
+  const showResultControls =
+    hasRecoveryPoint ||
+    state.route.view === "search" ||
+    state.route.savedSearchId !== undefined ||
+    state.result.rows.length > 0;
+  const hasSelection = state.selection.size > 0;
+  const sortControl = showResultControls ? (
+    <Select
+      aria-label={t("backupAssets.browser.sort")}
+      value={sortValue(state.route)}
+      disabled={state.route.savedSearchId !== undefined}
+      className="touch-target min-h-11 lg:min-h-9"
+      containerClassName={cn("min-w-0 w-full max-w-full sm:w-40", !toolsOpen && "max-sm:hidden")}
+      onChange={(event) => onRoutePatch(sortPatch(event.target.value))}
+    >
+      {state.route.view === "search" ? (
+        <option value="relevance_desc">{t("backupAssets.sort.relevance")}</option>
+      ) : null}
+      <option value="name_asc">{t("backupAssets.sort.nameAsc")}</option>
+      {state.route.view === "browse" ? (
+        <option value="name_desc">{t("backupAssets.sort.nameDesc")}</option>
+      ) : null}
+      {state.route.view === "browse" ? (
+        <option value="size_desc">{t("backupAssets.sort.sizeDesc")}</option>
+      ) : null}
+      <option value="modified_at_desc">{t("backupAssets.sort.modifiedDesc")}</option>
+    </Select>
+  ) : null;
+  const viewModeControl = showResultControls ? (
+    <ViewModeToggle
+      value={state.route.layout === "grid" ? "cards" : "list"}
+      onChange={(mode) => onRoutePatch({ layout: mode === "cards" ? "grid" : "list" })}
+      groupLabel={t("backupAssets.browser.layout")}
+      cardsButtonLabel={t("backupAssets.browser.grid")}
+      listButtonLabel={t("backupAssets.browser.list")}
+      cardsText={t("backupAssets.browser.grid")}
+      listText={t("backupAssets.browser.list")}
+      className={cn("shrink-0 justify-self-end p-0", !toolsOpen && "max-sm:hidden")}
+      buttonClassName="touch-target min-h-11 gap-0.5 px-2 sm:gap-2 sm:px-3 lg:min-h-8"
+    />
+  ) : null;
+
   return (
-    <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-      <nav
-        aria-label={t("backupAssets.browser.breadcrumb")}
-        className="flex h-11 shrink-0 items-center gap-0.5 overflow-x-auto border-b border-border bg-muted/15 px-2 lg:h-10"
-      >
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon"
-          aria-label={t("backupAssets.actions.upDirectory")}
-          title={t("backupAssets.actions.upDirectory")}
-          disabled={atRoot || directory?.current === undefined || directory?.current === null}
-          className="touch-target min-h-11 min-w-11 shrink-0 lg:min-h-11 lg:min-w-11"
-          onClick={() => navigateDirectory(directory?.parent?.entryId)}
+    <div className={`flex min-h-0 flex-1 flex-col overflow-y-auto${hasSelection ? " backup-browser-has-selection" : ""}`}>
+      {showDirectoryControls ? (
+        <nav
+          aria-label={t("backupAssets.browser.breadcrumb")}
+          className="flex h-11 shrink-0 items-center gap-0.5 overflow-x-auto border-b border-border bg-muted/15 px-2 lg:h-10"
         >
-          <ArrowUp className="size-4" aria-hidden />
-        </Button>
-        <Button
-          ref={rootBreadcrumbRef}
-          type="button"
-          variant="ghost"
-          size="sm"
-          aria-current={atRoot ? "page" : undefined}
-          className="touch-target min-h-11 shrink-0 px-2 text-xs lg:min-h-11"
-          onClick={() => navigateDirectory()}
-        >
-          {t("backupAssets.context.rootDirectory")}
-        </Button>
-        {breadcrumb.map((item, index) => {
-          const isCurrent = index === breadcrumb.length - 1;
-          return (
-          <span key={item.ref.entryId} className="flex shrink-0 items-center gap-0.5">
-            <ChevronRight className="size-3.5 text-muted-foreground" aria-hidden />
-            <Button
-              ref={isCurrent ? currentBreadcrumbRef : undefined}
-              type="button"
-              variant="ghost"
-              size="sm"
-              aria-current={isCurrent ? "page" : undefined}
-              className="touch-target min-h-11 max-w-48 px-2 text-xs lg:min-h-11"
-              onClick={() => navigateDirectory(item.ref.entryId)}
-            >
-              <span className="truncate">{item.name}</span>
-            </Button>
-          </span>
-          );
-        })}
-      </nav>
-      <div className="grid shrink-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-2 border-b border-border px-2 py-2">
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            aria-label={t("backupAssets.actions.upDirectory")}
+            title={t("backupAssets.actions.upDirectory")}
+            disabled={atRoot || directory?.current === undefined || directory?.current === null}
+            className="touch-target min-h-11 min-w-11 shrink-0 lg:min-h-11 lg:min-w-11"
+            onClick={() => navigateDirectory(directory?.parent?.entryId)}
+          >
+            <ArrowUp className="size-4" aria-hidden />
+          </Button>
+          <Button
+            ref={rootBreadcrumbRef}
+            type="button"
+            variant="ghost"
+            size="sm"
+            aria-current={atRoot ? "page" : undefined}
+            className="touch-target min-h-11 shrink-0 px-2 text-xs lg:min-h-11"
+            onClick={() => navigateDirectory()}
+          >
+            {t("backupAssets.context.rootDirectory")}
+          </Button>
+          {breadcrumb.map((item, index) => {
+            const isCurrent = index === breadcrumb.length - 1;
+            return (
+            <span key={item.ref.entryId} className="flex shrink-0 items-center gap-0.5">
+              <ChevronRight className="size-3.5 text-muted-foreground" aria-hidden />
+              <Button
+                ref={isCurrent ? currentBreadcrumbRef : undefined}
+                type="button"
+                variant="ghost"
+                size="sm"
+                aria-current={isCurrent ? "page" : undefined}
+                className="touch-target min-h-11 max-w-48 px-2 text-xs lg:min-h-11"
+                onClick={() => navigateDirectory(item.ref.entryId)}
+              >
+                <span className="truncate">{item.name}</span>
+              </Button>
+            </span>
+            );
+          })}
+        </nav>
+      ) : null}
+      <div className="grid shrink-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-2 border-b border-border px-2 py-2 max-sm:gap-y-1 max-sm:py-1">
         <AssetSearch
           draft={state.searchDraft}
           submittedQuery={state.submittedSearchQuery}
           scope={state.route.scope}
+          allowCurrentScope={currentScopeAvailable}
           disabled={state.result.status === "loading" && state.result.rows.length === 0}
           locked={state.route.savedSearchId !== undefined}
           searchActive={state.route.view === "search"}
+          toolsOpen={toolsOpen}
+          onToolsToggle={() => setToolsOpen((open) => !open)}
           onDraftChange={onSearchDraftChange}
           onSearch={onSearch}
         />
-        <Select
-          aria-label={t("backupAssets.browser.sort")}
-          value={sortValue(state.route)}
-          disabled={state.route.savedSearchId !== undefined}
-          className="touch-target min-h-11 lg:min-h-9"
-          containerClassName="w-40 max-w-full min-w-0"
-          onChange={(event) => onRoutePatch(sortPatch(event.target.value))}
-        >
-          {state.route.view === "search" ? (
-            <option value="relevance_desc">{t("backupAssets.sort.relevance")}</option>
-          ) : null}
-          <option value="name_asc">{t("backupAssets.sort.nameAsc")}</option>
-          {state.route.view === "browse" ? (
-            <option value="name_desc">{t("backupAssets.sort.nameDesc")}</option>
-          ) : null}
-          {state.route.view === "browse" ? (
-            <option value="size_desc">{t("backupAssets.sort.sizeDesc")}</option>
-          ) : null}
-          <option value="modified_at_desc">{t("backupAssets.sort.modifiedDesc")}</option>
-        </Select>
-        <ViewModeToggle
-          value={state.route.layout === "grid" ? "cards" : "list"}
-          onChange={(mode) => onRoutePatch({ layout: mode === "cards" ? "grid" : "list" })}
-          groupLabel={t("backupAssets.browser.layout")}
-          cardsButtonLabel={t("backupAssets.browser.grid")}
-          listButtonLabel={t("backupAssets.browser.list")}
-          cardsText={t("backupAssets.browser.grid")}
-          listText={t("backupAssets.browser.list")}
-          className="shrink-0 justify-self-end p-0"
-          buttonClassName="touch-target min-h-11 lg:min-h-8"
-        />
+        {hasSelection ? (
+          <div className="backup-bulk-bar-slot col-span-full flex min-w-0 flex-wrap items-center gap-2">
+            <AssetBulkBar
+              count={state.selection.size}
+              canExport={canExport}
+              canRecover={canRecover}
+              onClear={onClearSelection}
+              onExport={onExport}
+              onRecover={onRecover}
+              onInspect={() => {
+                if (selectedRow) {
+                  onOpen(selectedRow, {
+                    index: state.result.rows.indexOf(selectedRow),
+                    offset: 0,
+                  });
+                }
+              }}
+            />
+            {showResultControls ? (
+              <div className="backup-bulk-bar-controls ml-auto flex min-w-0 flex-wrap items-center justify-end gap-2">
+                {sortControl}
+                {viewModeControl}
+              </div>
+            ) : null}
+          </div>
+        ) : showResultControls ? (
+          <>
+            {sortControl}
+            {viewModeControl}
+          </>
+        ) : null}
+        {mobileTools ? (
+          <div className={cn("col-span-full min-w-0", !toolsOpen && "hidden")}>{mobileTools}</div>
+        ) : null}
       </div>
 
       {state.result.status === "ready" && state.result.coverage !== "complete" ? (
@@ -223,13 +285,14 @@ export function AssetBrowser({
         onActiveChange={handleActiveChange}
         onSelectionToggle={onToggleSelection}
         onOpen={onOpen}
+        onOpenVersions={onOpenVersions}
         onRefreshResults={onRefreshResults}
         restorationAnchor={restorationAnchor}
         onRestorationComplete={finishRestoration}
       />
 
       {state.result.nextCursor && (state.result.status !== "failed" || state.result.rows.length > 0) ? (
-        <div className="flex h-11 shrink-0 items-center justify-center border-t border-border">
+        <div className="flex min-h-11 shrink-0 items-center justify-center border-t border-border py-1">
           <Button type="button" variant="ghost" size="sm" className="touch-target min-h-11 lg:min-h-8" disabled={state.result.status === "loading"} onClick={onLoadMore}>
             {state.result.status === "loading" ? (
               <LoaderCircle className="size-4 animate-spin" aria-hidden />
@@ -240,23 +303,6 @@ export function AssetBrowser({
           </Button>
         </div>
       ) : null}
-
-      <AssetBulkBar
-        count={state.selection.size}
-        canExport={canExport}
-        canRecover={canRecover}
-        onClear={onClearSelection}
-        onExport={onExport}
-        onRecover={onRecover}
-        onInspect={() => {
-          if (selectedRow) {
-            onOpen(selectedRow, {
-              index: state.result.rows.indexOf(selectedRow),
-              offset: 0,
-            });
-          }
-        }}
-      />
       <span className="sr-only" aria-live="polite">
         {t("backupAssets.browser.resultSummary", { count: state.result.rows.length })}
       </span>
@@ -272,6 +318,7 @@ function ResultBody({
   onActiveChange,
   onSelectionToggle,
   onOpen,
+  onOpenVersions,
   onRefreshResults,
   restorationAnchor,
   onRestorationComplete,
@@ -282,7 +329,8 @@ function ResultBody({
   selectedKeys: ReadonlySet<string>;
   onActiveChange: (row: BackupAssetResultRow) => void;
   onSelectionToggle: (ref: BackupAssetResultRow["ref"]) => void;
-  onOpen: (row: BackupAssetResultRow, position: Pick<BackupAssetsRestorationAnchor, "index" | "offset">) => void;
+  onOpen: AssetBrowserProps["onOpen"];
+  onOpenVersions?: AssetBrowserProps["onOpen"];
   onRefreshResults?: () => void;
   restorationAnchor: BackupAssetsRestorationAnchor | null;
   onRestorationComplete?: () => void;
@@ -321,10 +369,10 @@ function ResultBody({
             : state.result.coverage === "unavailable"
               ? state.route.recoveryPointId
                 ? t("backupAssets.states.unavailableCoverage")
-                : t("backupAssets.states.selectRecoveryPoint")
+                : t("backupAssets.states.selectVersion")
               : state.route.recoveryPointId
                 ? t("backupAssets.states.noIndexedResults")
-                : t("backupAssets.states.selectRecoveryPoint");
+                : t("backupAssets.states.selectVersion");
     return (
       <BrowserState
         icon={<FolderSearch className="size-5" />}
@@ -340,6 +388,7 @@ function ResultBody({
     onActiveChange,
     onSelectionToggle,
     onOpen,
+    onOpenVersions,
     restorationAnchor,
     onRestorationComplete,
   };

@@ -1,21 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { useNavigate } from "react-router-dom";
-import { useAuth } from "@/context/auth-context.hooks";
-import { request } from "@/lib/api/core";
-import {
-  CheckCircle2,
-  ChevronLeft,
-  ChevronRight,
-  ExternalLink,
-  Key,
-  MonitorCheck,
-  PartyPopper,
-  Rocket,
-  Server,
-  ShieldCheck,
-  ClipboardList,
-} from "lucide-react";
+import { Link, useNavigate } from "react-router-dom";
+import { Container, Database, FolderOpen, type LucideIcon } from "lucide-react";
+import { DockerVolumesPanel } from "@/components/docker-volumes-panel";
+import { NodeConnectDialog } from "@/components/node-connect-dialog";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -23,422 +11,542 @@ import {
   DialogCloseButton,
   DialogContent,
   DialogDescription,
-  DialogFooter,
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { usePersistentState } from "@/hooks/use-persistent-state";
+import { Select } from "@/components/ui/select";
+import { useAuth } from "@/context/auth-context.hooks";
+import type { AuthRole } from "@/context/auth-context.shared";
+import { useNodesContext } from "@/context/nodes-context.hooks";
+import { useTasksContext } from "@/context/tasks-context.hooks";
+import { useReadScope } from "@/hooks/use-read-scope";
+import { apiClient } from "@/lib/api/client";
+import { getAuthSessionGeneration, isAuthTransitionActive } from "@/lib/api/core";
+import { backupEntryPath } from "@/lib/backup-navigation";
+import { createNodeBackupIntent } from "@/lib/node-backup-intent";
+import { describeNodeConnectionEvidence, getNodeLastTestStatus } from "@/lib/status";
 import { cn } from "@/lib/utils";
+import type { NodeRecord, TaskRecord } from "@/types/domain";
 
-/* -------------------------------------------------------------------------- */
-/*  类型                                                                       */
-/* -------------------------------------------------------------------------- */
+type BackupKind = "files" | "database" | "container";
+type DatabaseKind = "sqlite" | "postgres";
 
-interface WizardStep {
-  id: string;
-  title: string;
-  description: string;
-  icon: React.ReactNode;
-  /** 跳转路径，null 表示无链接（欢迎页 / 完成页） */
-  linkTo: string | null;
-  linkLabel: string | null;
+const KINDS: { id: BackupKind; icon: LucideIcon }[] = [
+  { id: "files", icon: FolderOpen },
+  { id: "database", icon: Database },
+  { id: "container", icon: Container },
+];
+const NEW_NODE = "__new__";
+const LISTED_NODES = 5;
+
+// "Later" keeps the card folded until the next sign-in or reload; only the explicit choice below is stored.
+let laterGeneration: number | null = null;
+
+/**
+ * Overview entry to backup setup. It opens by itself only while no server has a verified backup record, and stays a
+ * single line otherwise. What it says about each server's tasks comes from saved tasks and their finished runs, never
+ * from clicks, connection tests or command tasks.
+ */
+export function SetupWizard() {
+  const { token, role } = useAuth();
+  const { key, transitioning } = useReadScope(token);
+  if (!token || !role || transitioning) return null;
+  return <SetupCard key={key} token={token} role={role} />;
 }
 
-/* -------------------------------------------------------------------------- */
-/*  组件                                                                       */
-/* -------------------------------------------------------------------------- */
+type NodeResult = "running" | "failed" | "notSuccessful" | "beforeRepair" | "neverRun" | "neverRunUnverified" | "success"
+  | "recordOnly" | "noTask" | "noTaskSeen";
 
-const ICON_CLASS = "size-6";
+type NodeSetup = {
+  node: NodeRecord;
+  tasks: TaskRecord[];
+  /** The task the result is about: the one most in need of attention. */
+  task?: TaskRecord;
+  result: NodeResult;
+};
 
-export function SetupWizard() {
+// What needs attention first; servers whose latest backup succeeded come last.
+const RESULT_ORDER: NodeResult[] = [
+  "failed", "notSuccessful", "beforeRepair", "noTask", "noTaskSeen", "recordOnly", "neverRun", "neverRunUnverified", "running", "success",
+];
+
+function taskResult(task: TaskRecord, verified: boolean): NodeResult {
+  if (task.hasActiveRun) return "running";
+  if (task.lastFinishedStatus === undefined) return verified ? "neverRun" : "neverRunUnverified";
+  if (task.lastFinishedStatus === "failed") return "failed";
+  if (task.lastFinishedStatus !== "success") return "notSuccessful";
+  // That run wrote to the target a repair has since replaced.
+  return task.databaseRepair?.state === "ready" && task.databaseRepair.lastFinishedRelation === "before_repair"
+    ? "beforeRepair"
+    : "success";
+}
+
+function describeNodes(nodes: NodeRecord[], backupTasks: TaskRecord[], tasksVerified: boolean): NodeSetup[] {
+  return nodes.map((node): NodeSetup => {
+    const tasks = backupTasks.filter((task) => task.nodeId === node.id);
+    if (tasks.length === 0) {
+      return { node, tasks, result: node.lastBackupInstant ? "recordOnly" : tasksVerified ? "noTask" : "noTaskSeen" };
+    }
+    const [first] = tasks
+      .map((task) => ({ task, result: taskResult(task, tasksVerified) }))
+      .sort((a, b) => RESULT_ORDER.indexOf(a.result) - RESULT_ORDER.indexOf(b.result));
+    return { node, tasks, ...first };
+  }).sort((a, b) => RESULT_ORDER.indexOf(a.result) - RESULT_ORDER.indexOf(b.result));
+}
+
+function SetupCard({ token, role }: { token: string; role: AuthRole }) {
   const { t } = useTranslation();
-  const { token } = useAuth();
   const navigate = useNavigate();
+  const headingId = useId();
+  const chooserId = useId();
+  const { nodes, nodesLoaded, nodesError, refreshNodes } = useNodesContext();
+  const { tasks, tasksLoaded, tasksError, tasksInventoryComplete, refreshTasks } = useTasksContext();
+  const [generation] = useState(getAuthSessionGeneration);
+  const [onboarded, setOnboarded] = useState<boolean | "failed" | null>(null);
+  const [attempt, setAttempt] = useState(0);
+  // What the user last did with the card; until then it opens or stays folded by the evidence.
+  const [opened, setOpened] = useState<boolean | null>(laterGeneration === generation ? false : null);
+  const [hiding, setHiding] = useState<"saving" | "failed" | null>(null);
+  // Held here, with the dialogs below, so a background refresh that changes the card cannot drop them.
+  const [kind, setKind] = useState<BackupKind | null>(null);
+  const [database, setDatabase] = useState<DatabaseKind>("postgres");
+  const [choice, setChoice] = useState<string | null>(null);
+  const [connecting, setConnecting] = useState(false);
+  const [volumesNode, setVolumesNode] = useState<{ id: number; name?: string } | null>(null);
 
-  const STEPS: WizardStep[] = [
-    {
-      id: "welcome",
-      title: t("setupWizard.steps.welcome.title"),
-      description: t("setupWizard.steps.welcome.description"),
-      icon: <Rocket className={ICON_CLASS} aria-hidden />,
-      linkTo: null,
-      linkLabel: null,
-    },
-    {
-      id: "ssh-key",
-      title: t("setupWizard.steps.sshKey.title"),
-      description: t("setupWizard.steps.sshKey.description"),
-      icon: <Key className={ICON_CLASS} aria-hidden />,
-      linkTo: "/app/ssh-keys",
-      linkLabel: t("setupWizard.steps.sshKey.linkLabel"),
-    },
-    {
-      id: "node",
-      title: t("setupWizard.steps.addNode.title"),
-      description: t("setupWizard.steps.addNode.description"),
-      icon: <Server className={ICON_CLASS} aria-hidden />,
-      linkTo: "/app/nodes",
-      linkLabel: t("setupWizard.steps.addNode.linkLabel"),
-    },
-    {
-      id: "policy",
-      title: t("setupWizard.steps.createPolicy.title"),
-      description: t("setupWizard.steps.createPolicy.description"),
-      icon: <ShieldCheck className={ICON_CLASS} aria-hidden />,
-      linkTo: "/app/policies",
-      linkLabel: t("setupWizard.steps.createPolicy.linkLabel"),
-    },
-    {
-      id: "task",
-      title: t("setupWizard.steps.testBackup.title"),
-      description: t("setupWizard.steps.testBackup.description"),
-      icon: <ClipboardList className={ICON_CLASS} aria-hidden />,
-      linkTo: "/app/tasks",
-      linkLabel: t("setupWizard.steps.testBackup.linkLabel"),
-    },
-    {
-      id: "complete",
-      title: t("setupWizard.steps.complete.title"),
-      description: t("setupWizard.steps.complete.description"),
-      icon: <PartyPopper className={ICON_CLASS} aria-hidden />,
-      linkTo: null,
-      linkLabel: null,
-    },
-  ];
-
-  const TOTAL_STEPS = STEPS.length;
-
-  const [wizardState, setWizardState] = usePersistentState<{
-    completed: boolean;
-    dismissed: boolean;
-    currentStep: number;
-  }>("xirang.setup-wizard", {
-    completed: false,
-    dismissed: false,
-    currentStep: 0,
-  });
-
-  const [showDialog, setShowDialog] = useState(false);
-  const [completing, setCompleting] = useState(false);
-  const dialogContentRef = useRef<HTMLDivElement | null>(null);
-
-  // 首次登录延迟弹出；用户已打开其他对话框时不叠加在其上，等它关闭后再弹出。
+  useEffect(() => { void refreshNodes(); }, [refreshNodes]);
   useEffect(() => {
-    if (wizardState.completed || wizardState.dismissed) return;
-    const openWhenUnobstructed = () => {
-      if (document.querySelector('[role="dialog"][data-state="open"], [role="alertdialog"][data-state="open"]')) {
-        timer = setTimeout(openWhenUnobstructed, 1000);
-        return;
+    const controller = new AbortController();
+    const settle = (value: boolean | "failed") => {
+      if (!controller.signal.aborted && getAuthSessionGeneration() === generation && !isAuthTransitionActive()) {
+        setOnboarded(value);
       }
-      setShowDialog(true);
     };
-    let timer = setTimeout(openWhenUnobstructed, 600);
-    return () => clearTimeout(timer);
-  }, [wizardState.completed, wizardState.dismissed]);
+    apiClient.getOnboarded(token, { signal: controller.signal }).then(settle, () => settle("failed"));
+    return () => controller.abort();
+  }, [token, generation, attempt]);
 
-  /* ---- 派生状态 ---- */
-  const step = wizardState.currentStep;
-  const currentStep = STEPS[step];
-  const isWelcome = step === 0;
-  const isComplete = step === TOTAL_STEPS - 1;
-  // 进度百分比：欢迎页 0%，完成页 100%
-  const progress = Math.round((step / (TOTAL_STEPS - 1)) * 100);
+  // Rows kept from an earlier read, or from a list that may lack some tasks, prove what they contain and nothing else.
+  const nodesVerified = nodesLoaded && !nodesError;
+  const tasksVerified = tasksLoaded && !tasksError && tasksInventoryComplete !== false;
+  const usableNodes = nodes.filter((node) => !node.archived);
+  const backupTasks = tasks.filter((task) => task.executorType !== undefined && task.executorType !== "command" && !task.archived);
+  const setups = describeNodes(usableNodes, backupTasks, tasksVerified);
+  // Only the verified node projection advances setup completion; task runs are shown separately.
+  const verifiedCount = setups.filter(({ node }) => node.lastBackupInstant !== undefined).length;
+  const settled = onboarded === true || verifiedCount > 0;
+  const expanded = opened ?? (onboarded === false && nodesVerified && tasksVerified && verifiedCount === 0);
 
-  /* ---- 后端标记 ---- */
-  const markOnboarded = useCallback(() => {
-    if (!token) {
+  const hide = async () => {
+    setHiding("saving");
+    try {
+      await apiClient.completeOnboarding(token);
+      if (getAuthSessionGeneration() !== generation) return;
+      setOnboarded(true);
+      setOpened(false);
+      setHiding(null);
+    } catch {
+      if (getAuthSessionGeneration() === generation) setHiding("failed");
+    }
+  };
+  const fold = () => {
+    laterGeneration = generation;
+    setOpened(false);
+  };
+  const unfold = () => {
+    laterGeneration = null;
+    setOpened(true);
+  };
+
+  const proceed = (nodeId: number) => {
+    if (kind === "container") {
+      setVolumesNode({ id: nodeId, name: nodes.find((node) => node.id === nodeId)?.name });
       return;
     }
-    void request("/me/onboarded", {
-      method: "POST",
-      token,
-    }).catch(() => {
-      /* best-effort */
+    navigate("/app/tasks", {
+      state: createNodeBackupIntent(nodeId, undefined, kind === "database" ? database : "files"),
     });
-  }, [token]);
+  };
 
-  /* ---- 操作 ---- */
-  const handleNext = useCallback(() => {
-    if (step < TOTAL_STEPS - 1) {
-      setWizardState((prev) => ({ ...prev, currentStep: prev.currentStep + 1 }));
-    }
-  }, [step, TOTAL_STEPS, setWizardState]);
-
-  const handlePrevious = useCallback(() => {
-    if (step > 0) {
-      setWizardState((prev) => ({ ...prev, currentStep: prev.currentStep - 1 }));
-    }
-  }, [step, setWizardState]);
-
-  const handleFinish = useCallback(() => {
-    setCompleting(true);
-    markOnboarded();
-    // 短暂延迟让用户看到完成状态
-    setTimeout(() => {
-      setWizardState((prev) => ({ ...prev, completed: true, dismissed: true }));
-      setShowDialog(false);
-      setCompleting(false);
-    }, 300);
-  }, [markOnboarded, setWizardState]);
-
-  const handleSkip = useCallback(() => {
-    setWizardState((prev) => ({ ...prev, completed: true, dismissed: true }));
-    setShowDialog(false);
-    markOnboarded();
-  }, [markOnboarded, setWizardState]);
-
-  const handleDialogClose = useCallback(
-    (open: boolean) => {
-      if (!open) {
-        // 用户主动关闭视作跳过
-        setWizardState((prev) => ({ ...prev, dismissed: true }));
-        markOnboarded();
-      }
-      setShowDialog(open);
-    },
-    [markOnboarded, setWizardState],
-  );
-
-  const handleNavigate = useCallback(
-    (path: string) => {
-      setWizardState((prev) => ({ ...prev, dismissed: true }));
-      setShowDialog(false);
-      markOnboarded();
-      navigate(path);
-    },
-    [markOnboarded, navigate, setWizardState],
-  );
-
-  // 键盘导航（仅在对话框内容区域聚焦时响应）
-  useEffect(() => {
-    if (!showDialog) return;
-
-    const el = dialogContentRef.current;
-    if (!el) return;
-
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "ArrowLeft" && !isWelcome) {
-        e.preventDefault();
-        handlePrevious();
-      } else if (e.key === "ArrowRight") {
-        e.preventDefault();
-        if (isComplete) {
-          handleFinish();
-        } else {
-          handleNext();
-        }
-      }
-    };
-
-    el.addEventListener("keydown", handleKeyDown);
-    return () => el.removeEventListener("keydown", handleKeyDown);
-  }, [showDialog, isWelcome, isComplete, handlePrevious, handleNext, handleFinish]);
-
-  // 已完成或已跳过则不渲染
-  if (wizardState.completed || wizardState.dismissed) {
-    return null;
-  }
+  const unread = !nodesLoaded || !tasksLoaded;
+  const readFailed = Boolean(nodesError || tasksError);
+  const evidence = unread
+    ? !readFailed ? "checking"
+      : nodesLoaded ? "tasksFailed"
+      : tasksLoaded ? "nodesFailed"
+      : "inventoryFailed"
+    : readFailed ? "outdated"
+    : tasksInventoryComplete === false ? "incomplete"
+    : null;
+  const showList = expanded && tasksLoaded && setups.length > 0;
+  const summary = usableNodes.length > 0
+    ? t(
+        !tasksLoaded
+          ? "setupWizard.summaryNodes"
+          : showList
+            ? "setupWizard.summaryWithTasks"
+            : "setupWizard.summary",
+        { count: usableNodes.length, done: verifiedCount },
+      )
+    : nodesVerified ? t(role === "admin" ? "setupWizard.noNodes" : "setupWizard.noVisibleNodes") : null;
+  const retry = readFailed ? (
+    <Button
+      size="sm"
+      variant="outline"
+      onClick={() => {
+        if (nodesError) void refreshNodes();
+        if (tasksError) void refreshTasks();
+      }}
+    >
+      {t("common.retry")}
+    </Button>
+  ) : null;
+  const neverShow = onboarded === false ? (
+    <Button size="sm" variant="ghost" loading={hiding === "saving"} onClick={() => void hide()}>
+      {t("setupWizard.neverShow")}
+    </Button>
+  ) : null;
+  const preference = onboarded === "failed" ? (
+    <span className="inline-flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
+      {t("setupWizard.preferenceFailed")}
+      <Button size="sm" variant="ghost" onClick={() => { setOnboarded(null); setAttempt((value) => value + 1); }}>
+        {t("setupWizard.preferenceRetry")}
+      </Button>
+    </span>
+  ) : null;
+  const hideFailed = hiding === "failed"
+    ? <span role="alert" className="text-sm text-destructive">{t("setupWizard.hideFailed")}</span>
+    : null;
 
   return (
-    <Dialog open={showDialog} onOpenChange={handleDialogClose}>
-      <DialogContent ref={dialogContentRef} size="md" className="sm:max-w-xl glass-panel border-border/70 overflow-hidden">
-        {/* 欢迎页 / 完成页渐变背景 */}
-        {(isWelcome || isComplete) && (
-          <div className="absolute inset-0 z-0 bg-gradient-to-br from-primary/10 via-background to-secondary/5 pointer-events-none" />
-        )}
-        <DialogCloseButton className="z-10 bg-background/50 backdrop-blur-sm" />
-
-        {/* ---------- 头部 ---------- */}
-        <DialogHeader className="relative z-10 pt-4 pb-2">
-          <DialogTitle className="flex items-center gap-2.5 text-xl">
-            <span
-              className={cn(
-                "flex items-center justify-center rounded-lg p-1.5",
-                isComplete
-                  ? "bg-success/15 text-success"
-                  : "bg-primary/15 text-primary",
-              )}
-            >
-              {currentStep.icon}
-            </span>
-            {currentStep.title}
-          </DialogTitle>
-          <DialogDescription className="text-base mt-2">
-            {currentStep.description}
-          </DialogDescription>
-        </DialogHeader>
-
-        {/* ---------- 主体 ---------- */}
-        <DialogBody className="relative z-10 py-6">
-          {/* 欢迎页：能力卡片 */}
-          {isWelcome && (
-            <div className="grid grid-cols-3 gap-3">
-              {[
-                { icon: <ShieldCheck className="size-5" aria-hidden />, label: t("setupWizard.capabilities.backupMgmt"), desc: t("setupWizard.capabilities.backupMgmtDesc") },
-                { icon: <MonitorCheck className="size-5" aria-hidden />, label: t("setupWizard.capabilities.nodeMonitor"), desc: t("setupWizard.capabilities.nodeMonitorDesc") },
-                { icon: <ClipboardList className="size-5" aria-hidden />, label: t("setupWizard.capabilities.policySchedule"), desc: t("setupWizard.capabilities.policyScheduleDesc") },
-              ].map((item) => (
-                <div
-                  key={item.label}
-                  className="glass-panel p-4 flex flex-col items-center text-center space-y-2 border-border/40"
-                >
-                  <div className="p-2.5 bg-primary/10 rounded-full text-primary">
-                    {item.icon}
-                  </div>
-                  <h3 className="font-medium text-sm">{item.label}</h3>
-                  <p className="text-xs text-muted-foreground">{item.desc}</p>
-                </div>
-              ))}
+    <>
+      {expanded ? (
+        <section aria-labelledby={headingId} className="rounded-lg border border-border bg-card p-4 shadow-sm md:p-5">
+          <h2 id={headingId} className="text-base font-semibold">
+            {t(settled ? "setupWizard.settledTitle" : "setupWizard.title")}
+          </h2>
+          {summary ? <p className="mt-1 text-sm text-muted-foreground">{summary}</p> : null}
+          {evidence ? (
+            <div role="status" className="mt-2 flex flex-wrap items-center gap-2 text-sm">
+              <span className="min-w-0 [overflow-wrap:anywhere]">{t(`setupWizard.${evidence}`)}</span>
+              {retry}
             </div>
+          ) : null}
+          {showList ? (
+            <NodeSetupList
+              setups={setups}
+              onSetUp={role === "viewer" ? undefined : (nodeId) => {
+                setOpened(true);
+                setChoice(String(nodeId));
+                document.getElementById(chooserId)?.querySelector<HTMLInputElement>("input:enabled")?.focus();
+              }}
+            />
+          ) : null}
+          {role === "viewer" ? (
+            <p className="mt-3 text-sm">{t("setupWizard.viewer")}</p>
+          ) : role === "operator" && usableNodes.length === 0 ? (
+            nodesVerified ? <p className="mt-3 text-sm">{t("setupWizard.operatorNoNodes")}</p> : null
+          ) : (
+            <BackupChooser
+              id={chooserId}
+              isAdmin={role === "admin"}
+              nodes={usableNodes}
+              nodesVerified={nodesVerified}
+              kind={kind}
+              database={database}
+              choice={choice}
+              onKind={(next) => {
+                // Once in use, the card must not fold because a refresh brought other evidence.
+                setOpened(true);
+                setKind(next);
+                if (choice === null && usableNodes.length === 1) setChoice(String(usableNodes[0].id));
+              }}
+              onDatabase={setDatabase}
+              onChoice={setChoice}
+              onConnect={() => setConnecting(true)}
+              onProceed={proceed}
+            />
           )}
+          <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-border pt-3">
+            <Link className="mr-auto text-sm text-primary underline underline-offset-4" to={backupEntryPath(role)}>
+              {t("setupWizard.findHistory")}
+            </Link>
+            {preference}
+            {hideFailed}
+            <Button size="sm" variant="ghost" onClick={fold}>{t(settled ? "setupWizard.fold" : "setupWizard.later")}</Button>
+            {neverShow}
+          </div>
+        </section>
+      ) : (
+        <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border bg-card px-4 py-2 text-sm">
+          <span role="status" className="mr-auto min-w-0 text-muted-foreground [overflow-wrap:anywhere]">
+            {summary}{summary && evidence ? " " : null}{evidence ? t(`setupWizard.${evidence}`) : null}
+          </span>
+          {retry}
+          {preference}
+          {hideFailed}
+          <Button size="sm" variant="outline" onClick={unfold}>
+            {t(settled ? "setupWizard.open" : "setupWizard.resume")}
+          </Button>
+          {settled ? null : neverShow}
+        </div>
+      )}
 
-          {/* 中间步骤：进度条 + 步骤指示器 + 操作链接 */}
-          {!isWelcome && !isComplete && (
-            <div className="space-y-6">
-              {/* 进度条 */}
-              <div className="space-y-2">
-                <div className="flex items-center justify-between text-sm font-medium">
-                  <span className="text-muted-foreground">{t("setupWizard.configProgress")}</span>
-                  <span className="text-primary">{progress}%</span>
-                </div>
-                <div className="h-2 rounded-full bg-muted/60 overflow-hidden backdrop-blur-sm">
-                  <div
-                    className="h-full bg-primary transition-[width] duration-500 ease-in-out"
-                    style={{ width: `${progress}%` }}
-                  />
-                </div>
-              </div>
+      {role === "admin" ? (
+        <NodeConnectDialog
+          open={connecting}
+          onCancel={() => setConnecting(false)}
+          onConnected={(nodeId) => {
+            setConnecting(false);
+            setChoice(String(nodeId));
+            proceed(nodeId);
+          }}
+        />
+      ) : null}
+      <Dialog open={volumesNode !== null} onOpenChange={(open) => { if (!open) setVolumesNode(null); }}>
+        <DialogContent size="lg">
+          <DialogHeader>
+            <DialogTitle>{t("nodes.tabDockerVolumes")}</DialogTitle>
+            <DialogDescription>
+              {volumesNode?.name ?? t("common.nodeDefault", { id: volumesNode?.id ?? "" })}
+            </DialogDescription>
+            <DialogCloseButton />
+          </DialogHeader>
+          <DialogBody>
+            {volumesNode ? (
+              <DockerVolumesPanel
+                key={volumesNode.id}
+                nodeId={volumesNode.id}
+                token={token}
+                onSelectPath={(path) => navigate("/app/tasks", { state: createNodeBackupIntent(volumesNode.id, path, "files", "docker") })}
+              />
+            ) : null}
+          </DialogBody>
+        </DialogContent>
+      </Dialog>
+    </>
+  );
+}
 
-              {/* 步骤指示器（点状） */}
-              <div className="flex items-center justify-center gap-2">
-                {STEPS.slice(1, -1).map((s, index) => {
-                  const stepIndex = index + 1;
-                  const isDone = stepIndex < step;
-                  const isCurrent = stepIndex === step;
-
-                  return (
-                    <button
-                      key={s.id}
-                      type="button"
-                      onClick={() =>
-                        setWizardState((prev) => ({ ...prev, currentStep: stepIndex }))
-                      }
-                      className={cn(
-                        "flex items-center justify-center rounded-full transition-[color,background-color,transform] duration-300",
-                        isCurrent
-                          ? "size-8 border-2 border-primary bg-primary/10"
-                          : isDone
-                            ? "size-8 border-2 border-success/50 bg-success/10"
-                            : "size-8 border-2 border-border/50 bg-muted/20 opacity-60 hover:opacity-90",
-                      )}
-                      aria-label={t("setupWizard.jumpToStep", { title: s.title })}
-                      aria-current={isCurrent ? "step" : undefined}
-                    >
-                      {isDone ? (
-                        <CheckCircle2 className="size-4 text-success" aria-hidden />
-                      ) : (
-                        <span
-                          className={cn(
-                            "text-xs font-semibold",
-                            isCurrent ? "text-primary" : "text-muted-foreground",
-                          )}
-                        >
-                          {index + 1}
-                        </span>
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
-
-              {currentStep.id === "task" ? (
-                <p data-testid="setup-wizard-security-note" className="text-sm leading-6 text-muted-foreground">
-                  {t("setupWizard.securityPreparation")}
+function NodeSetupList({ setups, onSetUp }: { setups: NodeSetup[]; onSetUp?: (nodeId: number) => void }) {
+  const { t } = useTranslation();
+  return (
+    <>
+      <ul aria-label={t("setupWizard.nodeList")} className="mt-3 divide-y divide-border rounded-md border border-border">
+        {setups.slice(0, LISTED_NODES).map((setup) => {
+          const { node, tasks, task, result } = setup;
+          const paused = tasks.filter((item) => !item.enabled || item.policyEnabled === false).length;
+          // Being paused outweighs the plan: a paused task runs neither on schedule nor by hand.
+          const plan = !task ? null
+            : !task.enabled || task.policyEnabled === false ? "paused"
+            : task.cronSpec ? "scheduled"
+            : task.dependsOnTaskId ? "chained"
+            : "manual";
+          return (
+            <li key={node.id} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-2 text-sm">
+              <div className="mr-auto min-w-0">
+                <p className="font-medium [overflow-wrap:anywhere]">{node.name}</p>
+                <p className={cn(
+                  "text-xs text-muted-foreground [overflow-wrap:anywhere]",
+                  (result === "failed" || result === "notSuccessful") && "text-[hsl(var(--destructive-text))]",
+                )}>
+                  {t(`setupWizard.result.${result}`, {
+                    name: task?.name || task?.policyName,
+                    time: task ? task.lastFinishedAt ?? t("setupWizard.timeUnknown") : node.lastBackupAt,
+                  })}
                 </p>
-              ) : null}
-
-              {/* 操作链接按钮 */}
-              {currentStep.linkTo && currentStep.linkLabel && (
-                <div className="flex justify-center pt-2">
-                  <Button
-                    variant="outline"
-                    className="gap-2"
-                    onClick={() => handleNavigate(currentStep.linkTo!)}
+                {plan ? (
+                  <p className="text-xs text-muted-foreground">
+                    {t(`setupWizard.plan.${plan}`)}
+                    {tasks.length > 1 ? ` ${t("setupWizard.moreTasks", { count: tasks.length, paused })}` : null}
+                  </p>
+                ) : null}
+              </div>
+              {task ? (
+                <Button asChild size="sm" variant="ghost">
+                  <Link
+                    to={`/app/tasks?taskIds=${tasks.map((item) => item.id).join(",")}`}
+                    aria-label={t("setupWizard.openTasksOf", { name: node.name })}
                   >
-                    <ExternalLink className="size-4" aria-hidden />
-                    {currentStep.linkLabel}
-                  </Button>
-                </div>
-              )}
+                    {t("setupWizard.openTask")}
+                  </Link>
+                </Button>
+              ) : onSetUp ? (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  aria-label={t("setupWizard.setUpNode", { name: node.name })}
+                  onClick={() => onSetUp(node.id)}
+                >
+                  {t("setupWizard.setUp")}
+                </Button>
+              ) : null}
+              {task?.lastFinishedRunId && (result === "failed" || result === "notSuccessful") ? (
+                <Button asChild size="sm" variant="ghost">
+                  <Link
+                    to={`/app/logs?task=${task.id}&run=${task.lastFinishedRunId}`}
+                    aria-label={t("setupWizard.openRunOf", { name: node.name })}
+                  >
+                    {t("setupWizard.openRun")}
+                  </Link>
+                </Button>
+              ) : null}
+            </li>
+          );
+        })}
+      </ul>
+      {setups.length > LISTED_NODES ? (
+        <Link className="mt-2 inline-block text-sm text-primary underline underline-offset-4" to="/app/nodes">
+          {t("setupWizard.moreNodes", { count: setups.length - LISTED_NODES })}
+        </Link>
+      ) : null}
+    </>
+  );
+}
+
+function BackupChooser({ id: formId, isAdmin, nodes, nodesVerified, kind, database, choice, onKind, onDatabase, onChoice, onConnect, onProceed }: {
+  id: string;
+  isAdmin: boolean;
+  nodes: NodeRecord[];
+  nodesVerified: boolean;
+  kind: BackupKind | null;
+  database: DatabaseKind;
+  /** The server the user picked; it stays picked even after it left the list. */
+  choice: string | null;
+  onKind: (kind: BackupKind) => void;
+  onDatabase: (database: DatabaseKind) => void;
+  onChoice: (choice: string | null) => void;
+  onConnect: () => void;
+  onProceed: (nodeId: number) => void;
+}) {
+  const { t } = useTranslation();
+  const selectRef = useRef<HTMLSelectElement>(null);
+  const [refused, setRefused] = useState(false);
+  const firstServer = isAdmin && nodesVerified && nodes.length === 0 && choice === null;
+  const node = nodes.find((item) => String(item.id) === choice);
+  // Another server must never take the place of one that is gone: it would back up the wrong source.
+  const missing = choice !== null && choice !== NEW_NODE && !node;
+  const selected = firstServer || (isAdmin && choice === NEW_NODE) ? NEW_NODE : node ? String(node.id) : "";
+  const error = missing ? "setupWizard.serverMissing" : refused && selected === "" ? "setupWizard.serverRequired" : null;
+
+  return (
+    <form
+      id={formId}
+      className="mt-4 space-y-4"
+      noValidate
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (!kind) return;
+        if (selected === NEW_NODE) onConnect();
+        else if (node) onProceed(node.id);
+        else {
+          setRefused(true);
+          selectRef.current?.focus();
+        }
+      }}
+    >
+      <fieldset className="min-w-0">
+        <legend className="text-sm font-medium">{t("setupWizard.chooseKind")}</legend>
+        <div className="mt-2 grid gap-2 md:grid-cols-3">
+          {KINDS.map(({ id, icon: Icon }) => {
+            // Database sources are configured by administrators only.
+            const disabled = id === "database" && !isAdmin;
+            return (
+              <label
+                key={id}
+                className={cn(
+                  "flex cursor-pointer items-start gap-3 rounded-md border border-border p-3 has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-ring",
+                  kind === id && "border-primary bg-primary/5",
+                  disabled && "cursor-not-allowed opacity-60",
+                )}
+              >
+                <input
+                  type="radio"
+                  name={`${formId}-kind`}
+                  className="mt-1 size-4 shrink-0 accent-primary dark:[color-scheme:dark]"
+                  checked={kind === id}
+                  disabled={disabled}
+                  aria-describedby={`${formId}-${id}`}
+                  onChange={() => onKind(id)}
+                />
+                <Icon className="mt-0.5 size-4 shrink-0 text-muted-foreground" aria-hidden />
+                <span className="min-w-0 text-sm font-medium">
+                  {t(`setupWizard.kind.${id}.title`)}
+                  <span id={`${formId}-${id}`} className="mt-0.5 block text-xs font-normal text-muted-foreground">
+                    {t(disabled ? "setupWizard.databaseAdminOnly" : `setupWizard.kind.${id}.description`)}
+                  </span>
+                </span>
+              </label>
+            );
+          })}
+        </div>
+      </fieldset>
+
+      {kind || choice !== null ? (
+        <div className="flex flex-wrap items-start gap-3">
+          {kind === "database" ? (
+            <div className="w-full sm:w-52">
+              <label htmlFor={`${formId}-database`} className="mb-1 block text-sm font-medium">{t("setupWizard.databaseKind")}</label>
+              <Select
+                id={`${formId}-database`}
+                value={database}
+                onChange={(event) => onDatabase(event.target.value === "sqlite" ? "sqlite" : "postgres")}
+              >
+                <option value="postgres">PostgreSQL</option>
+                <option value="sqlite">SQLite</option>
+              </Select>
+            </div>
+          ) : null}
+          {firstServer ? null : (
+            <div className="w-full min-w-0 sm:w-80">
+              <label htmlFor={`${formId}-node`} className="mb-1 block text-sm font-medium">{t("setupWizard.server")}</label>
+              <Select
+                ref={selectRef}
+                id={`${formId}-node`}
+                value={selected}
+                aria-invalid={error ? true : undefined}
+                aria-describedby={error || node ? `${formId}-node-note` : undefined}
+                onChange={(event) => onChoice(event.target.value || null)}
+              >
+                <option value="">{t("setupWizard.serverPlaceholder")}</option>
+                {nodes.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+                {isAdmin ? <option value={NEW_NODE}>{t("setupWizard.newServer")}</option> : null}
+              </Select>
+              {error ? (
+                <p id={`${formId}-node-note`} role="alert" className="mt-1 text-xs text-destructive">{t(error)}</p>
+              ) : node ? (
+                <ConnectionNote id={`${formId}-node-note`} node={node} />
+              ) : null}
             </div>
           )}
+          <Button type="submit" disabled={!kind} className={cn("w-full sm:w-auto", !firstServer && "sm:mt-6")}>
+            {t(selected === NEW_NODE
+              ? "setupWizard.connect"
+              : kind === "container" ? "setupWizard.chooseVolume" : "setupWizard.createTask")}
+          </Button>
+        </div>
+      ) : null}
+    </form>
+  );
+}
 
-          {/* 完成页 */}
-          {isComplete && (
-            <div className="flex flex-col items-center text-center space-y-4 py-4">
-              <div className="p-4 bg-success/10 rounded-full text-success">
-                <CheckCircle2 className="size-10" aria-hidden />
-              </div>
-              <div className="space-y-1">
-                <p className="text-sm text-muted-foreground">
-                  {t("setupWizard.completeHint1")}
-                </p>
-                <p className="text-sm text-muted-foreground">
-                  {t("setupWizard.completeHint2")}
-                </p>
-              </div>
-            </div>
-          )}
-        </DialogBody>
-
-        {/* ---------- 底部按钮 ---------- */}
-        <DialogFooter className="relative z-10 pt-2 pb-4 flex items-center sm:justify-between">
-          {/* 左侧：跳过 */}
-          <div className="flex items-center">
-            {!isWelcome && !isComplete && (
-              <Button
-                variant="ghost"
-                size="sm"
-                onClick={handleSkip}
-                className="text-muted-foreground hover:text-foreground"
-              >
-                {t("setupWizard.skipGuide")}
-              </Button>
-            )}
-          </div>
-
-          {/* 右侧：导航按钮 */}
-          <div className="flex items-center gap-2">
-            {!isWelcome && (
-              <Button variant="outline" onClick={handlePrevious}>
-                <ChevronLeft className="mr-1 size-4" aria-hidden />
-                {t("common.prev")}
-              </Button>
-            )}
-
-            {isWelcome ? (
-              <Button onClick={handleNext} className="w-full sm:w-auto px-8 gap-2">
-                {t("setupWizard.startSetup")}
-                <ChevronRight className="size-4" aria-hidden />
-              </Button>
-            ) : isComplete ? (
-              <Button
-                onClick={handleFinish}
-                loading={completing}
-                className="bg-success hover:bg-success/90 text-success-foreground px-8 gap-2"
-              >
-                <CheckCircle2 className="size-4" aria-hidden />
-                {t("common.finish")}
-              </Button>
-            ) : (
-              <Button onClick={handleNext} className="px-6 gap-2">
-                {t("common.next")}
-                <ChevronRight className="size-4" aria-hidden />
-              </Button>
-            )}
-          </div>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
+/** What the latest connection test proves about the settings that would be used now. */
+function ConnectionNote({ id, node }: { id: string; node: NodeRecord }) {
+  const { t } = useTranslation();
+  const { kind, testedAt } = describeNodeConnectionEvidence(node);
+  const status = getNodeLastTestStatus(node);
+  const state = kind !== "current" ? kind
+    : status === "online" ? "passed"
+    : status === "offline" ? "failed"
+    : "unavailable";
+  return (
+    <p id={id} className="mt-1 text-xs text-muted-foreground">
+      {t(`setupWizard.connection.${state}`, { time: testedAt ?? t("setupWizard.timeUnknown") })}{" "}
+      {state === "passed" ? null : (
+        <Link className="text-primary underline underline-offset-4" to={`/app/nodes?nodeId=${node.id}`}>
+          {t("setupWizard.checkConnection")}
+        </Link>
+      )}
+    </p>
   );
 }

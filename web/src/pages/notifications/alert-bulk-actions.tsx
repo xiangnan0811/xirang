@@ -55,7 +55,7 @@ export function AlertBulkActions({
   };
 
   return (
-    <div className="flex items-center gap-1">
+    <div className="flex flex-wrap items-center gap-1">
       {canTriggerTasks ? (
         <Button
           size="sm"
@@ -66,6 +66,14 @@ export function AlertBulkActions({
           {t("tasks.executionGuidance.retryAction")}
         </Button>
       ) : null}
+      <Button
+        size="sm"
+        variant="outline"
+        aria-expanded={deliveryOpen}
+        onClick={() => onToggleDeliveries(alert.id)}
+      >
+        {t("notifications.deliveryRecords")}
+      </Button>
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
           <Button

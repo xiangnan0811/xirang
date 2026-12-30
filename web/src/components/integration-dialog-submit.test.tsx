@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { I18nextProvider } from "react-i18next";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -73,7 +73,7 @@ function withProviders(
 }
 
 async function fillCreateDialog(user: ReturnType<typeof userEvent.setup>) {
-  await user.type(screen.getByLabelText(/通道名称|Channel name/), "Operations email");
+  await user.type(screen.getByLabelText(/渠道名称|Channel name/), "Operations email");
   await user.type(screen.getByLabelText(/收件邮箱|Recipient email/), "ops@example.com");
 }
 
@@ -85,7 +85,7 @@ async function openCreateHint(
     <IntegrationCreateDialog open onOpenChange={() => {}} onSave={onSave} />,
   );
   await fillCreateDialog(user);
-  await user.click(screen.getByRole("button", { name: /保存通道|Save Channel/ }));
+  await user.click(screen.getByRole("button", { name: /保存渠道|Save Channel/ }));
   expect(await screen.findByText("endpoint domain hint")).toBeInTheDocument();
 }
 
@@ -193,7 +193,7 @@ describe("integration dialog submit boundaries", () => {
     );
     await fillCreateDialog(user);
 
-    await user.click(screen.getByRole("button", { name: /保存通道|Save Channel/ }));
+    await user.click(screen.getByRole("button", { name: /保存渠道|Save Channel/ }));
 
     await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
     expect(onSave).toHaveBeenCalledWith(
@@ -218,7 +218,7 @@ describe("integration dialog submit boundaries", () => {
     );
     await fillCreateDialog(user);
 
-    await user.click(screen.getByRole("button", { name: /保存通道|Save Channel/ }));
+    await user.click(screen.getByRole("button", { name: /保存渠道|Save Channel/ }));
     expect(onSave).toHaveBeenCalledTimes(1);
 
     // Dialog is closed while save is pending
@@ -250,7 +250,7 @@ describe("integration dialog submit boundaries", () => {
     );
     await fillCreateDialog(user);
 
-    await user.click(screen.getByRole("button", { name: /保存通道|Save Channel/ }));
+    await user.click(screen.getByRole("button", { name: /保存渠道|Save Channel/ }));
     expect(onSave).toHaveBeenCalledTimes(1);
 
     // Stale identity occurs during save
@@ -320,8 +320,50 @@ describe("integration dialog submit boundaries", () => {
     );
     await fillCreateDialog(user);
 
-    await user.click(screen.getByRole("button", { name: /保存通道|Save Channel/ }));
+    await user.click(screen.getByRole("button", { name: /保存渠道|Save Channel/ }));
 
     expect(onSave).not.toHaveBeenCalled();
+  });
+
+  it("describes the create threshold dynamically for 1, 2, and 7 via aria-describedby", () => {
+    withProviders(
+      <IntegrationCreateDialog open onOpenChange={() => {}} onSave={vi.fn<CreateSave>()} />,
+    );
+    const input = screen.getByLabelText(/告警阈值|Alert threshold/);
+    expect(input).toHaveValue(2);
+    expect(input).toHaveAccessibleDescription(/同一节点不足 2 条待处理告警时不发送/);
+    expect(input).toHaveAccessibleDescription(/只数同一节点当前“待处理”的告警/);
+    expect(input).toHaveAccessibleDescription(/不是失败或重试次数/);
+    expect(input).toHaveAccessibleDescription(/静默和冷却仍会阻止发送/);
+    expect(input).toHaveAccessibleDescription(/命中升级策略的告警按升级策略发送/);
+
+    fireEvent.change(input, { target: { value: "1" } });
+    expect(input).toHaveValue(1);
+    expect(input).toHaveAccessibleDescription(/有 1 条待处理告警即可发送/);
+
+    fireEvent.change(input, { target: { value: "7" } });
+    expect(input).toHaveValue(7);
+    expect(input).toHaveAccessibleDescription(/同一节点不足 7 条待处理告警时不发送/);
+  });
+
+  it("describes the edit threshold dynamically from the integration value for 1, 2, and 7", () => {
+    withProviders(
+      <IntegrationEditorDialog
+        open
+        onOpenChange={() => {}}
+        integration={{ ...editorIntegration, failThreshold: 7 }}
+        onSave={vi.fn<EditorSave>()}
+      />,
+    );
+    const input = screen.getByLabelText(/告警阈值|Alert threshold/);
+    expect(input).toHaveValue(7);
+    expect(input).toHaveAccessibleDescription(/同一节点不足 7 条待处理告警时不发送/);
+    expect(input).toHaveAccessibleDescription(/命中升级策略的告警按升级策略发送/);
+
+    fireEvent.change(input, { target: { value: "1" } });
+    expect(input).toHaveAccessibleDescription(/有 1 条待处理告警即可发送/);
+
+    fireEvent.change(input, { target: { value: "2" } });
+    expect(input).toHaveAccessibleDescription(/同一节点不足 2 条待处理告警时不发送/);
   });
 });

@@ -15,6 +15,15 @@ export class StepUpPausedError extends Error {
   }
 }
 
+export class StepUpCancelledError extends Error {
+  readonly code = "STEP_UP_CANCELLED";
+
+  constructor() {
+    super(i18n.t("stepUp.cancelled"));
+    this.name = "StepUpCancelledError";
+  }
+}
+
 function rejectActiveAuthTransition(holdsCachedProof: boolean): void {
   if (!isAuthTransitionActive()) return;
   if (holdsCachedProof) throw new AuthTransitionRejectedError();

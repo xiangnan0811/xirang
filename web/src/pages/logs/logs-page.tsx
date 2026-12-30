@@ -19,7 +19,6 @@ import { InlineAlert } from "@/components/ui/inline-alert";
 import {
   DataSurface,
   DataSurfaceContent,
-  DataSurfaceHeader,
   DataSurfaceToolbar,
 } from "@/components/ui/data-surface";
 import { PageHero } from "@/components/ui/page-hero";
@@ -40,6 +39,7 @@ import {
   isActiveTaskStatus,
   parseToMillis,
   formatLogTime,
+  logNodeLabel,
   minLogId,
   parseLogsRunScope,
   authIdentityMatches,
@@ -107,6 +107,7 @@ function LogsPageSession({
     tasksLoading,
     tasksError,
     tasksLoaded,
+    tasksInventoryComplete,
   } = useTasksContext();
 
   useEffect(() => {
@@ -130,12 +131,16 @@ function LogsPageSession({
   const [storedSelectedTask, setSelectedTask] = usePersistentState<string>(selectedTaskStorageKey, "all");
   const [storedKeyword, setKeyword] = usePersistentState<string>(keywordStorageKey, "");
   // Run/invalid-run identity comes only from the URL; persisted task-log preferences never apply.
-  const selectedTask = isTaskMode ? searchParams.get("task") ?? storedSelectedTask : "all";
+  const hasNodeParam = searchParams.has("node");
+  const hasTaskParam = searchParams.has("task");
+  const selectedTask = isTaskMode
+    ? searchParams.get("task") ?? (hasNodeParam ? "all" : storedSelectedTask)
+    : "all";
   const selectedNode = isTaskMode
-    ? searchParams.get("node") ?? (searchParams.has("task") ? "all" : storedSelectedNode)
+    ? searchParams.get("node") ?? (hasTaskParam ? "all" : storedSelectedNode)
     : "all";
   const keyword = isTaskMode
-    ? searchParams.get("q") ?? (searchParams.has("task") ? "" : storedKeyword)
+    ? searchParams.get("q") ?? (hasTaskParam || hasNodeParam ? "" : storedKeyword)
     : searchParams.get("q") ?? "";
   const [historyLogs, setHistoryLogs] = useState<LogEvent[]>([]);
   const [historyCursor, setHistoryCursor] = useState<number | null>(null);
@@ -355,10 +360,7 @@ function LogsPageSession({
     for (const log of [...logs, ...historyLogs]) {
       const enriched: LogEvent = {
         ...log,
-        nodeName:
-          log.nodeName ??
-          (log.taskId ? taskNodeMap.get(log.taskId) : t("logs.system")) ??
-          t("logs.system"),
+        nodeName: log.nodeName || (log.taskId ? taskNodeMap.get(log.taskId) : t("logs.system")),
       };
       const key = enriched.logId ? `log-${enriched.logId}` : enriched.id;
       if (!dedup.has(key)) {
@@ -375,29 +377,24 @@ function LogsPageSession({
     });
   }, [historyLogs, isTaskMode, logs, t, tasks]);
 
-  const filteredLogs = useMemo(() => {
+  // Rows whose node is unknown cannot match a node filter; count them so the gap is visible.
+  const { filteredLogs, unattributedCount } = useMemo(() => {
     const keywordValue = keyword.trim().toLowerCase();
-    return mergedLogs.filter((log) => {
-      if (isTaskMode) {
-        if (selectedNode !== "all" && log.nodeName !== selectedNode) {
-          return false;
-        }
-        if (
-          selectedTask !== "all" &&
-          String(log.taskId ?? "") !== selectedTask
-        ) {
-          return false;
-        }
+    const rows: LogEvent[] = [];
+    let unattributed = 0;
+    for (const log of mergedLogs) {
+      if (isTaskMode && selectedTask !== "all" && String(log.taskId ?? "") !== selectedTask) continue;
+      if (keywordValue) {
+        const text =
+          `${logNodeLabel(log, t)} ${log.taskId ?? "-"} ${log.level} ${log.message} ${log.errorCode ?? ""}`
+            .toLowerCase()
+            .trim();
+        if (!text.includes(keywordValue)) continue;
       }
-      if (!keywordValue) {
-        return true;
-      }
-      const text =
-        `${log.nodeName ?? t("logs.system")} ${log.taskId ?? "-"} ${log.level} ${log.message} ${log.errorCode ?? ""}`
-          .toLowerCase()
-          .trim();
-      return text.includes(keywordValue);
-    });
+      if (!isTaskMode || selectedNode === "all" || log.nodeName === selectedNode) rows.push(log);
+      else if (!log.nodeName) unattributed += 1;
+    }
+    return { filteredLogs: rows, unattributedCount: unattributed };
   }, [isTaskMode, keyword, mergedLogs, selectedNode, selectedTask, t]);
   const runDataVisible = isRunMode && runVerified && !historyBlocked;
   const displayLogs = isTaskMode
@@ -522,6 +519,10 @@ function LogsPageSession({
     setWsProgress(next);
   }
 
+  // Demo mode has no server inventory to confirm.
+  const taskListIncomplete = Boolean(token) && tasksLoaded && !tasksError && tasksInventoryComplete === false;
+  // While a reread is running, the loaded rows may already be out of date.
+  const taskListReady = tasksLoaded && !tasksLoading && !tasksError && !taskListIncomplete;
   const runningTasks = tasks.filter(
     (task) => task.status === "running" || task.status === "retrying",
   );
@@ -537,8 +538,10 @@ function LogsPageSession({
       ) : 0;
   const normalizedProgress = Math.min(100, Math.max(0, progressValue || 0));
   const showAggregateProgress = selectedTask === "all" && runningTasks.length > 0;
+  const taskListNotice = tasksError
+    ? t(selectedTask === "all" ? "logs.taskListUnavailableAll" : "logs.taskListUnavailable")
+    : taskListIncomplete ? t("logs.taskListIncomplete") : null;
 
-  const taskListReady = tasksLoaded && !tasksLoading && !tasksError;
   const selectedTaskInList = tasks.some((task) => String(task.id) === selectedTask);
 
   const syncSearchParams = (patch: {
@@ -626,7 +629,7 @@ function LogsPageSession({
         const taskText = log.taskId
           ? t("logs.taskIdLabel", { id: log.taskId })
           : t("logs.global");
-        return `[${formatLogTime(log.timestamp)}] [${log.level.toUpperCase()}] [${log.nodeName ?? t("logs.system")}] [${taskText}] ${log.message}`;
+        return `[${formatLogTime(log.timestamp)}] [${log.level.toUpperCase()}] [${logNodeLabel(log, t)}] [${taskText}] ${log.message}`;
       })
       .join("\n");
     const body = lines || t("logs.noLogsExport");
@@ -884,17 +887,16 @@ function LogsPageSession({
       ) : (
         <PageHero
           title={t("logs.pageTitle")}
-          subtitle={t("logs.pageDesc")}
           meta={
             <>
               <Badge tone={connected ? "success" : "neutral"}>
                 {connected ? t("logs.connected") : t("logs.disconnected")}
               </Badge>
-              <Badge tone={runningTasks.length > 0 ? "info" : "neutral"}>
-                {t("logs.runningTasksMeta", { count: runningTasks.length })}
+              <Badge tone={taskListReady && runningTasks.length > 0 ? "info" : "neutral"}>
+                {taskListReady ? t("logs.runningTasksMeta", { count: runningTasks.length }) : t("logs.runningTasksUnknown")}
               </Badge>
-              <Badge tone={failedTasks > 0 ? "destructive" : "neutral"}>
-                {t("logs.failedTasksMeta", { count: failedTasks })}
+              <Badge tone={taskListReady && failedTasks > 0 ? "destructive" : "neutral"}>
+                {taskListReady ? t("logs.failedTasksMeta", { count: failedTasks }) : t("logs.failedTasksUnknown")}
               </Badge>
             </>
           }
@@ -911,10 +913,6 @@ function LogsPageSession({
       ) : null}
 
       <DataSurface>
-        <DataSurfaceHeader
-          title={isRunMode ? <span className="break-all">{runIdentityLabel}</span> : t("logs.taskSurfaceTitle")}
-          description={isRunMode ? undefined : t("logs.taskSurfaceDesc")}
-        />
         <DataSurfaceToolbar className="space-y-4">
           <LogsFilterBar
             mode={isRunMode ? "run" : "task"}
@@ -927,13 +925,15 @@ function LogsPageSession({
             connectionWarning={isTaskMode ? connectionWarning : null}
             progressValue={progressValue}
             normalizedProgress={normalizedProgress}
-            showProgress={isTaskMode && (focusedTask !== null || showAggregateProgress)}
+            showProgress={isTaskMode && taskListReady && (focusedTask !== null || showAggregateProgress)}
+            progressUnknown={isTaskMode && !taskListReady}
             filteredCount={displayLogs.length}
             totalCount={isTaskMode ? (historyBlocked ? 0 : mergedLogs.length) : (runDataVisible ? mergedLogs.length : 0)}
             errorCode={isTaskMode ? focusedTask?.errorCode : undefined}
             taskListReady={taskListReady}
             logActionsDisabled={logActionsDisabled}
             diagnosticDisabled={diagnosticDisabled}
+            diagnosticDisabledReason={isTaskMode && selectedTask === "all" ? t("logs.diagnostic.selectTask") : undefined}
             onNodeChange={(value) => {
               if (!isTaskMode) return;
               setSelectedNode(value);
@@ -957,13 +957,26 @@ function LogsPageSession({
               setFullScreen(true);
             }}
           />
-          {isTaskMode && selectedTask === "all" ? (
-            <p className="text-sm text-muted-foreground">{t("logs.diagnostic.selectTask")}</p>
+          {isTaskMode && taskListNotice ? (
+            <div className="flex flex-wrap items-center gap-3">
+              <InlineAlert tone={tasksError ? "warning" : "info"} className="min-w-0 flex-1 basis-64">{taskListNotice}</InlineAlert>
+              <Button
+                variant="outline"
+                size="sm"
+                className="aria-disabled:opacity-50"
+                aria-label={t("logs.retryTaskList")}
+                aria-disabled={tasksLoading || undefined}
+                onClick={() => { if (!tasksLoading) void refreshTasks(); }}
+              >
+                {t(tasksLoading ? "common.loading" : "common.retry")}
+              </Button>
+            </div>
           ) : null}
-          {isTaskMode && selectedTask !== "all" && tasksError ? (
-            <InlineAlert tone="warning">{t("logs.taskListUnavailable")}</InlineAlert>
-          ) : isTaskMode && selectedTask !== "all" && taskListReady && !selectedTaskInList ? (
+          {isTaskMode && selectedTask !== "all" && taskListReady && !selectedTaskInList ? (
             <p className="text-sm text-muted-foreground">{t("logs.historicalTaskHint")}</p>
+          ) : null}
+          {isTaskMode && !historyBlocked && unattributedCount > 0 ? (
+            <p role="status" className="text-sm text-muted-foreground">{t("logs.unattributedRows", { count: unattributedCount })}</p>
           ) : null}
         </DataSurfaceToolbar>
 

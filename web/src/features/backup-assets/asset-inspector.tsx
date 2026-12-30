@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, type ReactNode } from "react";
 import { ChevronLeft, ChevronRight, Heart, HeartOff, RotateCcw, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
@@ -7,6 +7,7 @@ import type { BackupAsset, BackupAssetFavorite, BackupRecoveryPoint } from "@/ty
 
 import type { BackupAssetsInspectorTab } from "./backup-assets-route-state";
 import { AssetVersions } from "./asset-versions";
+import { formatBackupTime } from "./backup-time";
 
 const INSPECTOR_TABS: BackupAssetsInspectorTab[] = [
   "preview",
@@ -24,6 +25,7 @@ export interface AssetInspectorProps {
   preview: React.ReactNode;
   evidence: React.ReactNode;
   diff: React.ReactNode;
+  metadataDownload?: ReactNode;
   canManageFavorite?: boolean;
   favoriteState?: BackupAssetFavorite["state"] | null;
   favoritePending?: boolean;
@@ -49,6 +51,7 @@ export function AssetInspector({
   preview,
   evidence,
   diff,
+  metadataDownload,
   canManageFavorite = false,
   favoriteState,
   favoritePending = false,
@@ -82,78 +85,88 @@ export function AssetInspector({
 
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-      <header className="flex h-11 shrink-0 items-center gap-1 border-b border-border px-2">
-        <div className="min-w-0 flex-1 px-1">
-          <h2 ref={titleRef} className="truncate text-sm font-medium" title={asset.name} tabIndex={-1}>
+      <header className="flex min-h-11 shrink-0 flex-wrap items-center gap-x-2 gap-y-1 border-b border-border px-2 py-1.5">
+        <div className="min-w-0 flex-1 basis-36 px-1 max-sm:basis-full">
+          <h2
+            ref={titleRef}
+            className="break-words text-sm font-medium [overflow-wrap:anywhere]"
+            title={asset.name}
+            tabIndex={-1}
+          >
             {asset.name}
           </h2>
         </div>
-        {canManageFavorite && favoriteMembershipKnown && onToggleFavorite ? (
+        <div className="flex shrink-0 flex-wrap items-center justify-end gap-1">
+          {canManageFavorite && favoriteMembershipKnown && onToggleFavorite ? (
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              className="touch-target size-11 shrink-0 lg:size-8"
+              aria-label={favoriteLabel}
+              title={favoriteLabel}
+              disabled={favoritePending}
+              onClick={onToggleFavorite}
+            >
+              {isFavorite ? (
+                <HeartOff className="size-4" aria-hidden />
+              ) : (
+                <Heart className="size-4" aria-hidden />
+              )}
+            </Button>
+          ) : null}
+          {canRecover && onRecover ? (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="touch-target min-h-11 shrink-0 gap-1.5 px-2.5 lg:min-h-8"
+              onClick={onRecover}
+            >
+              <RotateCcw className="size-4 shrink-0" aria-hidden />
+              <span>
+                {t(asset.entryType === "file"
+                  ? "backupAssets.actions.recoverThisFile"
+                  : "backupAssets.actions.recoverThisItem")}
+              </span>
+            </Button>
+          ) : null}
           <Button
             type="button"
             variant="ghost"
             size="icon"
             className="touch-target size-11 shrink-0 lg:size-8"
-            aria-label={favoriteLabel}
-            title={favoriteLabel}
-            disabled={favoritePending}
-            onClick={onToggleFavorite}
+            aria-label={t("backupAssets.actions.previousAsset")}
+            title={t("backupAssets.actions.previousAsset")}
+            disabled={!hasPrevious}
+            onClick={onPrevious}
           >
-            {isFavorite ? (
-              <HeartOff className="size-4" aria-hidden />
-            ) : (
-              <Heart className="size-4" aria-hidden />
-            )}
+            <ChevronLeft className="size-4" aria-hidden />
           </Button>
-        ) : null}
-        {canRecover && onRecover ? (
           <Button
             type="button"
             variant="ghost"
             size="icon"
             className="touch-target size-11 shrink-0 lg:size-8"
-            aria-label={t("backupAssets.actions.recoverThisItem")}
-            title={t("backupAssets.actions.recoverThisItem")}
-            onClick={onRecover}
+            aria-label={t("backupAssets.actions.nextAsset")}
+            title={t("backupAssets.actions.nextAsset")}
+            disabled={!hasNext}
+            onClick={onNext}
           >
-            <RotateCcw className="size-4" aria-hidden />
+            <ChevronRight className="size-4" aria-hidden />
           </Button>
-        ) : null}
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon"
-          className="touch-target size-11 shrink-0 lg:size-8"
-          aria-label={t("backupAssets.actions.previousAsset")}
-          title={t("backupAssets.actions.previousAsset")}
-          disabled={!hasPrevious}
-          onClick={onPrevious}
-        >
-          <ChevronLeft className="size-4" aria-hidden />
-        </Button>
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon"
-          className="touch-target size-11 shrink-0 lg:size-8"
-          aria-label={t("backupAssets.actions.nextAsset")}
-          title={t("backupAssets.actions.nextAsset")}
-          disabled={!hasNext}
-          onClick={onNext}
-        >
-          <ChevronRight className="size-4" aria-hidden />
-        </Button>
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon"
-          className="touch-target size-11 shrink-0 lg:size-8"
-          aria-label={t("backupAssets.actions.closeInspector")}
-          title={t("backupAssets.actions.closeInspector")}
-          onClick={onClose}
-        >
-          <X className="size-4" aria-hidden />
-        </Button>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            className="touch-target size-11 shrink-0 lg:size-8"
+            aria-label={t("backupAssets.actions.closeInspector")}
+            title={t("backupAssets.actions.closeInspector")}
+            onClick={onClose}
+          >
+            <X className="size-4" aria-hidden />
+          </Button>
+        </div>
       </header>
 
       <div
@@ -194,10 +207,24 @@ export function AssetInspector({
           aria-labelledby={`backup-assets-inspector-tab-${tab}`}
           aria-label={t(`backupAssets.inspector.tabs.${tab}`)}
           hidden={activeTab !== tab}
-          className="min-h-0 flex-1 overflow-y-auto"
+          className={tab === "preview"
+            ? "flex min-h-0 flex-1 flex-col overflow-y-auto"
+            : "min-h-0 flex-1 overflow-y-auto"}
         >
           {activeTab === tab
-            ? panelFor(tab, asset, recoveryPoint, preview, evidence, diff, t, token, versionOwnerKey, onOpenVersion)
+            ? panelFor(
+                tab,
+                asset,
+                recoveryPoint,
+                preview,
+                evidence,
+                diff,
+                metadataDownload,
+                t,
+                token,
+                versionOwnerKey,
+                onOpenVersion
+              )
             : null}
         </section>
       ))}
@@ -234,6 +261,7 @@ function panelFor(
   preview: React.ReactNode,
   evidence: React.ReactNode,
   diff: React.ReactNode,
+  metadataDownload: ReactNode | undefined,
   t: (key: string, options?: Record<string, unknown>) => string,
   token: string | null,
   versionOwnerKey?: string,
@@ -262,33 +290,68 @@ function panelFor(
       </div>
     );
   }
-  return <AssetMetadata asset={asset} t={t} />;
+  return (
+    <AssetMetadata
+      asset={asset}
+      recoveryPoint={recoveryPoint}
+      metadataDownload={metadataDownload}
+      t={t}
+    />
+  );
 }
 
 function AssetMetadata({
   asset,
+  recoveryPoint,
+  metadataDownload,
   t,
 }: {
   asset: BackupAsset;
+  recoveryPoint: BackupRecoveryPoint;
+  metadataDownload?: ReactNode;
   t: (key: string, options?: Record<string, unknown>) => string;
 }) {
-  const rows = [
-    [t("backupAssets.inspector.metadata.mimeType"), asset.mimeType || "-"],
-    [t("backupAssets.inspector.metadata.entryType"), t(`backupAssets.inspector.entryType.${asset.entryType}`)],
-    [t("backupAssets.inspector.metadata.size"), String(asset.size)],
-    [t("backupAssets.inspector.metadata.modified"), asset.modifiedAt?.slice(0, 16).replace("T", " ") ?? "-"],
-    [t("backupAssets.inspector.metadata.mode"), asset.mode || "-"],
-    [t("backupAssets.inspector.metadata.owner"), asset.owner || "-"],
-    [t("backupAssets.inspector.metadata.fingerprint"), asset.fingerprintStrength],
+  const rows: Array<{ key: string; label: string; value: string; numeric?: boolean }> = [
+    { key: "mimeType", label: t("backupAssets.inspector.metadata.mimeType"), value: asset.mimeType || "-" },
+    {
+      key: "entryType",
+      label: t("backupAssets.inspector.metadata.entryType"),
+      value: t(`backupAssets.inspector.entryType.${asset.entryType}`),
+    },
+    { key: "size", label: t("backupAssets.inspector.metadata.size"), value: String(asset.size), numeric: true },
+    {
+      key: "modified",
+      label: t("backupAssets.inspector.metadata.modified"),
+      value: formatBackupTime(asset.modifiedAt),
+      numeric: true,
+    },
+    {
+      key: "capturedAt",
+      label: t("backupAssets.composedSources.fields.capturedAt"),
+      value: formatBackupTime(recoveryPoint.capturedAt),
+      numeric: true,
+    },
+    { key: "mode", label: t("backupAssets.inspector.metadata.mode"), value: asset.mode || "-" },
+    { key: "owner", label: t("backupAssets.inspector.metadata.owner"), value: asset.owner || "-" },
+    {
+      key: "fingerprint",
+      label: t("backupAssets.inspector.metadata.fingerprint"),
+      value: asset.fingerprintStrength,
+    },
   ];
   return (
-    <dl className="divide-y divide-border px-3">
-      {rows.map(([label, value]) => (
-        <div key={label} className="grid grid-cols-[minmax(7rem,0.8fr)_minmax(0,1.2fr)] gap-3 py-2 text-xs">
-          <dt className="text-muted-foreground">{label}</dt>
-          <dd className="min-w-0 break-words text-right">{value}</dd>
-        </div>
-      ))}
-    </dl>
+    <div>
+      {metadataDownload}
+      <dl className="divide-y divide-border px-3">
+        {rows.map(({ key, label, value, numeric }) => (
+          <div key={key} className="grid grid-cols-[minmax(7rem,0.8fr)_minmax(0,1.2fr)] gap-3 py-2 text-xs">
+            <dt className="text-muted-foreground">{label}</dt>
+            <dd className={numeric ? "min-w-0 break-words text-right tabular-nums" : "min-w-0 break-words text-right"}>
+              {value}
+            </dd>
+          </div>
+        ))}
+      </dl>
+    </div>
   );
 }

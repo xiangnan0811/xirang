@@ -378,7 +378,7 @@ function HistoryResults({ token, rules, query, onPageChange, onRetry }: Props & 
               </tr></thead>
               <tbody>{items.map((row) => <tr key={row.id} className="border-b border-border align-top last:border-0">
                 <td className="whitespace-nowrap px-3 py-3"><time dateTime={row.createdAt}>{formatTime(row.createdAt)}</time><p className="text-xs text-muted-foreground"><HistoryLogId id={row.id} /></p></td>
-                <td className="max-w-64 px-3 py-3"><HistoryRule row={row} rules={rules} /></td>
+                <td className="min-w-[150px] max-w-64 px-3 py-3"><HistoryRule row={row} rules={rules} /></td>
                 <td className="px-3 py-3"><HistoryEvent row={row} /></td>
                 <td className="px-3 py-3"><HistoryAction row={row} /></td>
                 <td className="px-3 py-3"><HistoryOutcome row={row} /></td>

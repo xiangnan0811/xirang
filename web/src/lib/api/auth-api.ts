@@ -205,6 +205,18 @@ export type LoginCaptchaPayload = {
 
 export function createAuthApi() {
   return {
+    /** Whether this user chose not to see the backup setup card again. */
+    async getOnboarded(token: string, options?: { signal?: AbortSignal }): Promise<boolean> {
+      const raw = await request<{ user?: { onboarded?: unknown } } | null>("/me", { token, signal: options?.signal });
+      if (typeof raw?.user?.onboarded !== "boolean") {
+        throw new Error("invalid current user response");
+      }
+      return raw.user.onboarded;
+    },
+
+    async completeOnboarding(token: string): Promise<void> {
+      await request("/me/onboarded", { method: "POST", token });
+    },
     async getCaptcha(): Promise<CaptchaResponse> {
       const raw = await request<RawCaptchaResponse>("/auth/captcha", { method: "GET" });
       const enabled = Boolean(raw?.enabled);

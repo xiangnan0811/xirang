@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { ApiError, getAuthSessionGeneration } from "@/lib/api/core";
 import {
@@ -67,7 +67,7 @@ function classifyFailure(error: unknown): RecoveryHistoryFailure {
   if (error instanceof InvalidHistoryProductError) return { error: "invalid_response", retryAfterSeconds: null };
   if (!(error instanceof ApiError)) return { error: "generic", retryAfterSeconds: null };
   const status = error.httpStatus ?? error.status;
-  if (status === 403) return { error: "forbidden", retryAfterSeconds: null };
+  if (status === 401 || status === 403) return { error: "forbidden", retryAfterSeconds: null };
   if (status === 429) {
     const after = error.retryAfter;
     return {
@@ -121,8 +121,11 @@ export function useRecoveryHistory({
   const active = enabled && token !== null && filter !== null;
   const scope = active ? JSON.stringify([token, filterKey, pageSize]) : null;
   const requestKey = scope === null ? null : JSON.stringify([scope, nonce]);
+  const moreControllerRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
+    moreControllerRef.current?.abort();
+    moreControllerRef.current = null;
     if (requestKey === null || scope === null || token === null || filter === null) return;
     const controller = new AbortController();
     const generation = getAuthSessionGeneration();
@@ -146,12 +149,21 @@ export function useRecoveryHistory({
       },
       (error: unknown) => {
         if (!live()) return;
-        setSettled({ key: requestKey, ok: false, failure: classifyFailure(error) });
+        const classified = classifyFailure(error);
+        const forbidden = classified.error === "forbidden";
+        if (forbidden) setView((current) => current !== null && current.scope === scope ? null : current);
+        // A next page this refresh aborted never settles by itself.
+        setMore((current) => current !== null && current.scope === scope && (forbidden || current.status === "loading")
+          ? null
+          : current);
+        setSettled({ key: requestKey, ok: false, failure: classified });
       },
     ).finally(() => window.clearTimeout(slowTimer));
     return () => {
       window.clearTimeout(slowTimer);
       controller.abort();
+      moreControllerRef.current?.abort();
+      moreControllerRef.current = null;
     };
     // `filter`, `token` and `pageSize` are identified by `scope`, which is part of `requestKey`.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -189,15 +201,18 @@ export function useRecoveryHistory({
   const refresh = useCallback(() => setNonce((value) => value + 1), []);
 
   const loadMore = useCallback(() => {
-    if (shown === null || shown.nextCursor === null || token === null || filter === null) return;
+    if (shown === null || shown.nextCursor === null || token === null || filter === null || requestKey === null) return;
     if (moreScoped?.status === "loading" || loading) return;
     const cursor = shown.nextCursor;
     const pageScope = shown.scope;
     const generation = getAuthSessionGeneration();
+    const controller = new AbortController();
+    moreControllerRef.current?.abort();
+    moreControllerRef.current = controller;
     setMore({ scope: pageScope, cursor, status: "loading" });
-    readPage(token, filter, pageSize, cursor).then(
+    readPage(token, filter, pageSize, cursor, controller.signal).then(
       (page) => {
-        if (generation !== getAuthSessionGeneration()) return;
+        if (controller.signal.aborted || generation !== getAuthSessionGeneration()) return;
         setView((current) => {
           if (current === null || current.scope !== pageScope || current.nextCursor !== cursor) return current;
           const seen = new Set(current.items.map((item) => item.jobId));
@@ -212,13 +227,22 @@ export function useRecoveryHistory({
         setMore((current) => current !== null && current.scope === pageScope && current.cursor === cursor ? null : current);
       },
       (error: unknown) => {
-        if (generation !== getAuthSessionGeneration()) return;
+        if (controller.signal.aborted || generation !== getAuthSessionGeneration()) return;
+        const classified = classifyFailure(error);
+        if (classified.error === "forbidden") {
+          setView((current) => current !== null && current.scope === pageScope ? null : current);
+          setMore((current) => current !== null && current.scope === pageScope ? null : current);
+          setSettled({ key: requestKey, ok: false, failure: classified });
+          return;
+        }
         setMore((current) => current !== null && current.scope === pageScope && current.cursor === cursor
-          ? { scope: pageScope, cursor, status: "error", failure: classifyFailure(error) }
+          ? { scope: pageScope, cursor, status: "error", failure: classified }
           : current);
       },
-    );
-  }, [filter, loading, moreScoped?.status, pageSize, shown, token]);
+    ).finally(() => {
+      if (moreControllerRef.current === controller) moreControllerRef.current = null;
+    });
+  }, [filter, loading, moreScoped?.status, pageSize, requestKey, shown, token]);
 
   return {
     view: shown === null ? null : {

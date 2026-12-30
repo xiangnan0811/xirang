@@ -15,7 +15,10 @@ export type AlertFiltersProps = {
   onStatusChange: (value: string) => void;
   viewMode: ViewMode;
   onViewModeChange: (value: ViewMode) => void;
-  total: number;
+  /** Null when the size of the current filter scope is not known. */
+  total: number | null;
+  totalLoading?: boolean;
+  keywordPending?: boolean;
   onReset: () => void;
 };
 
@@ -29,6 +32,8 @@ export function AlertFilters({
   viewMode,
   onViewModeChange,
   total,
+  totalLoading = false,
+  keywordPending = false,
   onReset,
 }: AlertFiltersProps) {
   const { t } = useTranslation();
@@ -36,7 +41,13 @@ export function AlertFilters({
   return (
     <>
       <div className="flex flex-wrap items-center justify-between gap-4">
-        <p className="text-xs text-muted-foreground">{t("common.totalItems", { total })}</p>
+        <p aria-live="polite" className="text-xs text-muted-foreground">
+          {keywordPending
+            ? t("notifications.alertListUpdatingKeyword")
+            : total !== null
+              ? t("common.totalItems", { total })
+              : t(totalLoading ? "common.loading" : "notifications.alertListTotalUnknown")}
+        </p>
         <div className="flex items-center gap-2">
           <ViewModeToggle
             value={viewMode}

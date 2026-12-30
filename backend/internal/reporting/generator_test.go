@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,13 +21,24 @@ import (
 // test in this package. Pinning to a literal date keeps the suite stable.
 var reportingTimeAnchor = time.Date(2026, 4, 1, 12, 30, 0, 0, time.UTC)
 
+var reportingDBSequence atomic.Uint64
+
 func openReportingTestDB(t *testing.T) *gorm.DB {
 	t.Helper()
-	dsn := fmt.Sprintf("file:%s?mode=memory&cache=shared&_loc=UTC", t.Name())
+	dsn := fmt.Sprintf("file:%s-%d?mode=memory&cache=shared&_loc=UTC", t.Name(), reportingDBSequence.Add(1))
 	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{})
 	if err != nil {
 		t.Fatalf("open db: %v", err)
 	}
+	pool, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := pool.Close(); err != nil {
+			t.Error(err)
+		}
+	})
 	if err := db.AutoMigrate(
 		&model.Node{},
 		&model.Task{},
@@ -258,6 +270,9 @@ func TestGenerate_FailureTopN_TruncatesAndSorts(t *testing.T) {
 	if err := json.Unmarshal([]byte(report.TopFailures), &failures); err != nil {
 		t.Fatalf("unmarshal TopFailures: %v", err)
 	}
+	if report.TotalRuns != 55 || report.FailedRuns != 55 {
+		t.Fatalf("expected all 55 failed attempts including composed runs, got %d total, %d failed", report.TotalRuns, report.FailedRuns)
+	}
 	if len(failures) != 5 {
 		t.Fatalf("Top N should truncate to 5, got %d entries", len(failures))
 	}
@@ -271,6 +286,58 @@ func TestGenerate_FailureTopN_TruncatesAndSorts(t *testing.T) {
 	// Highest two counts among 1..10 are 10 and 9 (10 nodes seeded: i+1 fails).
 	if failures[0].Count != 10 {
 		t.Fatalf("top entry Count: want 10, got %d", failures[0].Count)
+	}
+}
+
+func TestGenerate_FailureTopNUsesLatestStartedFailure(t *testing.T) {
+	db := openReportingTestDB(t)
+	end := reportingTimeAnchor
+	node := model.Node{Name: "rank", Host: "h", Username: "u", BackupDir: "/rank"}
+	if err := db.Create(&node).Error; err != nil {
+		t.Fatal(err)
+	}
+	names := []string{"time", "tie", "empty"}
+	for _, name := range names {
+		task := model.Task{NodeID: node.ID, Name: name, ExecutorType: "rsync"}
+		if err := db.Create(&task).Error; err != nil {
+			t.Fatal(err)
+		}
+		add := func(ago time.Duration, trigger, message string) {
+			t.Helper()
+			started := end.Add(-ago)
+			run := model.TaskRun{TaskID: task.ID, NodeIDSnapshot: node.ID, ExecutorTypeSnapshot: task.ExecutorType, Status: "failed", TriggerType: trigger, StartedAt: &started, LastError: message}
+			if err := db.Create(&run).Error; err != nil {
+				t.Fatal(err)
+			}
+			if message == "b-second" {
+				// Migrations wrote bare UTC while current GORM includes an offset.
+				if err := db.Exec("UPDATE task_runs SET started_at = ? WHERE id = ?", started.Format(time.DateTime), run.ID).Error; err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		switch name {
+		case "time":
+			add(time.Minute, "retry", "a-newer")
+			add(2*time.Minute, "manual", "z-older")
+		case "tie":
+			add(time.Minute, "cron", "z-first")
+			add(time.Minute, "retry", "b-second")
+		case "empty":
+			add(2*time.Minute, "manual", "z-older")
+			add(time.Minute, "retry", "")
+		}
+		add(time.Second, "restore", "not a backup")
+		add(0, "manual", "outside window")
+	}
+	entries, err := buildTopFailures(db, []uint{node.ID}, end.Add(-time.Hour), end)
+	if err != nil || len(entries) != 3 {
+		t.Fatalf("failure groups: %+v, err=%v", entries, err)
+	}
+	for i, want := range []string{"a-newer", "b-second", ""} {
+		if entries[i].Count != 2 || entries[i].LastErr != want || entries[i].TaskName != names[i] {
+			t.Fatalf("wrong latest failure or tie order: %+v", entries)
+		}
 	}
 }
 
@@ -292,6 +359,9 @@ func TestGenerate_EmptyData_NoPanic(t *testing.T) {
 	report, err := Generate(db, cfg, base.AddDate(0, 0, -7), base)
 	if err != nil {
 		t.Fatalf("Generate: %v", err)
+	}
+	if msg := buildReportMessage(cfg, report); !strings.Contains(msg, "无运行样本") || strings.Contains(msg, "%") || strings.Contains(msg, "0ms") {
+		t.Fatalf("empty report incorrectly quantified: %s", msg)
 	}
 	if report.TotalRuns != 0 || report.SuccessRate != 0 || report.AvgDurationMs != 0 {
 		t.Fatalf("empty-data report should be all zeros, got %+v", report)
@@ -445,6 +515,13 @@ func TestMatchField(t *testing.T) {
 		if got != tt.want {
 			t.Fatalf("matchField(%q, %d) = %v, want %v", tt.expr, tt.value, got, tt.want)
 		}
+	}
+}
+
+func TestBuildReportMessageAllFailed(t *testing.T) {
+	msg := buildReportMessage(model.ReportConfig{Name: "weekly"}, &model.Report{TotalRuns: 1, FailedRuns: 1})
+	if !strings.Contains(msg, "0.0%（0/1）") || !strings.Contains(msg, "平均耗时：0ms") {
+		t.Fatalf("real zero metrics lost: %s", msg)
 	}
 }
 
@@ -684,8 +761,12 @@ func seedReportFixtureFailureTopN(t *testing.T, db *gorm.DB, base time.Time, n i
 			t.Fatalf("seed topn node: %v", err)
 		}
 		taskID := uint(i + 100)
+		executor := "rsync"
+		if i == n+4 {
+			executor = "composed"
+		}
 		if err := db.Create(&model.Task{
-			ID: taskID, Name: fmt.Sprintf("topn-task-%d", i), NodeID: nodeID, ExecutorType: "rsync",
+			ID: taskID, Name: fmt.Sprintf("topn-task-%d", i), NodeID: nodeID, ExecutorType: executor,
 		}).Error; err != nil {
 			t.Fatalf("seed topn task: %v", err)
 		}
@@ -695,7 +776,7 @@ func seedReportFixtureFailureTopN(t *testing.T, db *gorm.DB, base time.Time, n i
 			started := base.AddDate(0, 0, -1).Add(time.Duration(k) * time.Minute)
 			finished := started.Add(10 * time.Second)
 			if err := db.Create(&model.TaskRun{
-				TaskID: taskID, NodeIDSnapshot: nodeID, ExecutorTypeSnapshot: "rsync",
+				TaskID: taskID, NodeIDSnapshot: nodeID, ExecutorTypeSnapshot: executor,
 				Status: "failed", LastError: "boom",
 				StartedAt: &started, FinishedAt: &finished, DurationMs: 10000,
 			}).Error; err != nil {
@@ -768,7 +849,10 @@ func TestComputeRPOAndRTO_WithTargets(t *testing.T) {
 		t.Fatalf("seed restore run: %v", err)
 	}
 
-	actualRPO, actualRTO, rpoCompliant, rtoCompliant := computeRPOAndRTO(db, []uint{node.ID})
+	actualRPO, actualRTO, rpoCompliant, rtoCompliant, err := computeRPOAndRTO(db, []uint{node.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	if actualRPO == nil {
 		t.Fatal("expected actualRPO not nil")
@@ -819,7 +903,10 @@ func TestComputeRPOAndRTO_NoTargets(t *testing.T) {
 		t.Fatalf("seed policy_node: %v", err)
 	}
 
-	actualRPO, actualRTO, rpoCompliant, rtoCompliant := computeRPOAndRTO(db, []uint{node.ID})
+	actualRPO, actualRTO, rpoCompliant, rtoCompliant, err := computeRPOAndRTO(db, []uint{node.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	if actualRPO != nil {
 		t.Fatalf("expected actualRPO nil when no RPO target, got %d", *actualRPO)
@@ -858,7 +945,10 @@ func TestComputeRPOAndRTO_NoRuns(t *testing.T) {
 		t.Fatalf("seed policy_node: %v", err)
 	}
 
-	actualRPO, actualRTO, rpoCompliant, rtoCompliant := computeRPOAndRTO(db, []uint{node.ID})
+	actualRPO, actualRTO, rpoCompliant, rtoCompliant, err := computeRPOAndRTO(db, []uint{node.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	// 无 TaskRun 数据 → actual 为 nil（无数据），compliant 为 false（不达标）
 	if actualRPO != nil {
@@ -986,7 +1076,10 @@ func TestGenerate_IncludesRPOAndRTO(t *testing.T) {
 func TestComputeRPOAndRTO_EmptyNodeIDs(t *testing.T) {
 	db := openReportingTestDB(t)
 
-	actualRPO, actualRTO, rpoCompliant, rtoCompliant := computeRPOAndRTO(db, []uint{})
+	actualRPO, actualRTO, rpoCompliant, rtoCompliant, err := computeRPOAndRTO(db, []uint{})
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	if actualRPO != nil || actualRTO != nil || rpoCompliant != nil || rtoCompliant != nil {
 		t.Fatal("expected all nil for empty nodeIDs")
@@ -1010,7 +1103,10 @@ func TestComputePolicyRPO_SingleRun(t *testing.T) {
 		t.Fatalf("seed run: %v", err)
 	}
 
-	rpo := computePolicyRPO(db, []uint{task.ID})
+	rpo, err := computePolicyRPO(db, []uint{task.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if rpo != nil {
 		t.Fatalf("expected nil RPO with single run, got %d", *rpo)
 	}
@@ -1036,7 +1132,10 @@ func TestComputePolicyRPO_ExcludesRestoreAndDrill(t *testing.T) {
 		}
 	}
 
-	rpo := computePolicyRPO(db, []uint{task.ID})
+	rpo, err := computePolicyRPO(db, []uint{task.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if rpo != nil {
 		t.Fatalf("expected nil RPO when only restore/drill runs, got %d", *rpo)
 	}

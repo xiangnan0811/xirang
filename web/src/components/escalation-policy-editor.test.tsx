@@ -20,6 +20,7 @@ vi.mock("react-i18next", () => ({
     t: (key: string, opts?: Record<string, unknown>) => {
       const map: Record<string, string> = {
         "escalation.newButton": "新建策略",
+        "escalation.empty.hint": "创建策略以启用告警多级升级",
         "escalation.fields.name": "名称",
         "escalation.fields.description": "描述",
         "escalation.fields.minSeverity": "最低生效严重度",
@@ -187,19 +188,69 @@ describe("EscalationPolicyEditor", () => {
     expect(screen.getByText("第 2 级")).toBeTruthy();
   });
 
-  it("validation: empty name blocks Save button", async () => {
+  it("validation: hides errors on initial open, reveals after interaction, and provides a dialog description with pinned footer", async () => {
     renderEditor();
 
-    await waitFor(() => screen.getByText("Email通道"));
-    fireEvent.click(screen.getByText("Email通道"));
+    const dialog = screen.getByRole("dialog");
+    expect(dialog).toHaveAttribute("aria-describedby");
+    expect(screen.getByText("创建策略以启用告警多级升级")).toBeInTheDocument();
+    expect(screen.queryByText("名称不能为空")).not.toBeInTheDocument();
+    expect(screen.queryByText("每级至少选择 1 个通道")).not.toBeInTheDocument();
 
-    const saveButton = screen.getByText("保存");
+    await waitFor(() => screen.getByText("Email通道"));
+    const saveButton = screen.getByRole("button", { name: "保存" });
     expect(saveButton).toBeDisabled();
 
-    const nameInput = screen.getByLabelText("名称") as HTMLInputElement;
-    fireEvent.change(nameInput, { target: { value: "ok" } });
+    // Selecting then clearing a channel reveals level integration error
+    fireEvent.click(screen.getByText("Email通道"));
+    fireEvent.click(screen.getByText("Email通道"));
+    expect(screen.getByText("每级至少选择 1 个通道")).toBeInTheDocument();
+    fireEvent.click(screen.getByText("Email通道"));
+    expect(screen.queryByText("每级至少选择 1 个通道")).not.toBeInTheDocument();
 
+    // Blurring an empty name reveals the name validation error
+    const nameInput = screen.getByLabelText("名称") as HTMLInputElement;
+    fireEvent.blur(nameInput);
+    expect(screen.getByText("名称不能为空")).toBeInTheDocument();
+    expect(saveButton).toBeDisabled();
+
+    fireEvent.change(nameInput, { target: { value: "ok" } });
+    expect(screen.queryByText("名称不能为空")).not.toBeInTheDocument();
     await waitFor(() => expect(saveButton).not.toBeDisabled());
+  });
+
+  it("reveals adjacent level delay conflict immediately when editing an earlier level disables Save", async () => {
+    const threeLevelPolicy: EscalationPolicy = {
+      ...samplePolicy,
+      levels: [
+        { delaySeconds: 0, integrationIds: [1], severityOverride: "critical", tags: [] },
+        { delaySeconds: 300, integrationIds: [1], severityOverride: "", tags: [] },
+        { delaySeconds: 600, integrationIds: [1], severityOverride: "", tags: [] },
+      ],
+    };
+    renderEditor({ policy: threeLevelPolicy });
+
+    await waitFor(() => expect(screen.getAllByText("Email通道")).toHaveLength(3));
+    const saveButton = screen.getByRole("button", { name: "保存" });
+    expect(saveButton).toBeEnabled();
+
+    const delayInputs = screen.getAllByLabelText("延迟 (秒)");
+    expect(delayInputs).toHaveLength(3);
+
+    fireEvent.change(delayInputs[1], { target: { value: "700" } });
+
+    expect(saveButton).toBeDisabled();
+    const delayAlert = screen.getByRole("alert");
+    expect(delayAlert).toHaveTextContent("延迟必须严格递增");
+    expect(delayInputs[2]).toHaveAttribute("aria-invalid", "true");
+    expect(delayInputs[2]).toHaveAttribute("aria-describedby", delayAlert.id);
+    expect(delayInputs[1]).not.toHaveAttribute("aria-invalid");
+
+    fireEvent.change(delayInputs[1], { target: { value: "500" } });
+
+    expect(screen.queryByText("延迟必须严格递增")).not.toBeInTheDocument();
+    expect(delayInputs[2]).not.toHaveAttribute("aria-invalid");
+    expect(saveButton).toBeEnabled();
   });
 
   it("max levels: '+ Add level' button disabled at 5 levels", async () => {

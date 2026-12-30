@@ -1,9 +1,10 @@
 import "@testing-library/jest-dom/vitest";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import userEvent from "@testing-library/user-event";
+import userEvent, { type UserEvent } from "@testing-library/user-event";
 import { runAxe } from "@/test/a11y-helpers";
 import { ApiError } from "@/lib/api/core";
+import { InlineKeyOutcomeUnknownError } from "@/lib/write-outcome";
 import type { NodeRecord, SSHKeyRecord } from "@/types/domain";
 import { NodeEditorDialog } from "./node-editor-dialog";
 
@@ -111,10 +112,12 @@ describe("NodeEditorDialog", () => {
 
     await user.type(screen.getByLabelText("节点名称"), "edge-01");
     await user.type(screen.getByLabelText("主机地址"), "10.0.0.8");
+    expect(screen.getByLabelText("SSH 用户名")).toHaveValue("");
+    await user.type(screen.getByLabelText("SSH 用户名"), "backup");
     await user.selectOptions(screen.getByLabelText("SSH 密钥"), "key-1");
     const backupDir = screen.getByLabelText("备份目录标识");
     expect(backupDir).toHaveValue("edge-01");
-    expect(backupDir).toHaveAccessibleDescription("留空时根据节点名称自动生成。备份数据的实际存放位置以各任务配置为准。");
+    expect(backupDir).toHaveAccessibleDescription("根据节点名称自动生成，可以修改。备份数据的实际存放位置以各任务配置为准。");
     expect(screen.queryByText(/\/backup\//)).not.toBeInTheDocument();
     await user.click(submitButton());
 
@@ -125,7 +128,8 @@ describe("NodeEditorDialog", () => {
       name: "edge-01",
       host: "10.0.0.8",
       port: 22,
-      username: "root",
+      username: "backup",
+      useSudo: false,
       authType: "key",
       keyId: "key-1",
       basePath: "/",
@@ -215,6 +219,7 @@ describe("NodeEditorDialog", () => {
 
     await user.type(screen.getByLabelText("节点名称"), "edge-01");
     await user.type(screen.getByLabelText("主机地址"), "10.0.0.8");
+    await user.type(screen.getByLabelText("SSH 用户名"), "backup");
     await user.selectOptions(screen.getByLabelText("SSH 密钥"), "key-1");
     fireEvent.change(field, { target: { value: "  " } });
     await user.click(submitButton());
@@ -604,7 +609,7 @@ describe("NodeEditorDialog", () => {
     const dialog = screen.getByRole("dialog");
     expect(dialog).toContainElement(document.activeElement as HTMLElement);
     expect(screen.getByRole("button", { name: /Cancel|取消/ })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Close" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "关闭" })).toBeDisabled();
 
     await user.keyboard("{Escape}");
     expect(onOpenChange).not.toHaveBeenCalled();
@@ -682,6 +687,7 @@ describe("NodeEditorDialog", () => {
 
     await user.type(screen.getByLabelText("节点名称"), "edge-02");
     await user.type(screen.getByLabelText("主机地址"), "10.0.0.9");
+    await user.type(screen.getByLabelText("SSH 用户名"), "backup");
     await user.type(screen.getByLabelText("标签"), "edge");
     await user.selectOptions(screen.getByLabelText("SSH 密钥"), "__new__");
     await user.type(screen.getByLabelText("密钥名称"), "edge-key");
@@ -853,6 +859,170 @@ describe("NodeEditorDialog", () => {
     });
     expect(screen.getByLabelText("主机地址")).toHaveValue("10.10.0.11");
     expect(submitButton()).toBeEnabled();
+  });
+
+  async function fillCreateForm(user: UserEvent) {
+    await user.type(screen.getByLabelText("节点名称"), "edge-01");
+    await user.type(screen.getByLabelText("主机地址"), "10.0.0.8");
+    await user.type(screen.getByLabelText("SSH 用户名"), "backup");
+    await user.selectOptions(screen.getByLabelText("SSH 密钥"), "key-1");
+  }
+
+  it("refuses an unusable host at its field and saves a bare IPv6 address", async () => {
+    const user = userEvent.setup();
+    const { onSave } = renderEditor();
+    await fillCreateForm(user);
+    const host = screen.getByLabelText("主机地址");
+
+    for (const [value, error] of [
+      ["127.0.0.1", "不能使用本机或回环地址"],
+      ["::1", "不能使用本机或回环地址"],
+      ["[2001:db8::7]", "请去掉方括号"],
+      ["ssh://host", "请输入有效的主机名"],
+    ]) {
+      fireEvent.change(host, { target: { value } });
+      await user.click(submitButton());
+      expect(host).toHaveFocus();
+      expect(host).toHaveAccessibleDescription(new RegExp(error));
+    }
+    expect(onSave).not.toHaveBeenCalled();
+
+    fireEvent.change(host, { target: { value: "2001:db8::7" } });
+    await user.click(submitButton());
+    expect(onSave.mock.calls[0][0].host).toBe("2001:db8::7");
+  });
+
+  it("opens the collapsed settings when the invalid field is inside them", async () => {
+    const user = userEvent.setup();
+    renderEditor({ editingNode: makeNode() });
+    const field = screen.getByLabelText("基础路径");
+    expect(field).not.toBeVisible();
+
+    fireEvent.change(field, { target: { value: "relative" } });
+    await user.click(submitButton());
+    expect(field).toBeVisible();
+    expect(field).toHaveFocus();
+  });
+
+  it.each([
+    ["Escape", (user: UserEvent) => user.keyboard("{Escape}")],
+    ["the close button", (user: UserEvent) => user.click(screen.getByRole("button", { name: "关闭" }))],
+    ["Cancel", (user: UserEvent) => user.click(screen.getByRole("button", { name: "取消" }))],
+  ])("asks before %s drops an edited draft", async (_name, leave) => {
+    const user = userEvent.setup();
+    const onOpenChange = vi.fn();
+    renderEditor({ onOpenChange });
+    await user.type(screen.getByLabelText("节点名称"), "edge-01");
+
+    await leave(user);
+    await user.click(await screen.findByRole("button", { name: "继续编辑" }));
+    expect(onOpenChange).not.toHaveBeenCalled();
+    expect(screen.getByLabelText("节点名称")).toHaveValue("edge-01");
+
+    await leave(user);
+    await user.click(await screen.findByRole("button", { name: "放弃修改" }));
+    await waitFor(() => expect(onOpenChange).toHaveBeenCalledExactlyOnceWith(false));
+  });
+
+  it("closes an untouched form without asking", async () => {
+    const user = userEvent.setup();
+    const onOpenChange = vi.fn();
+    renderEditor({ onOpenChange });
+    await user.keyboard("{Escape}");
+    expect(onOpenChange).toHaveBeenCalledExactlyOnceWith(false);
+  });
+
+  it("never sends a create again when its outcome is unknown and only offers saved nodes of that name", async () => {
+    const user = userEvent.setup();
+    const onSave = vi.fn<SaveFn>().mockRejectedValue(new TypeError("Failed to fetch"));
+    const saved = makeNode({ id: 77, name: "edge-01", host: "10.0.0.8" });
+    const onListNodes = vi.fn<() => Promise<NodeRecord[]>>()
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValueOnce([makeNode()])
+      .mockResolvedValueOnce([makeNode(), saved]);
+    const onAdoptNode = vi.fn();
+    renderEditor({ onSave, onListNodes, onAdoptNode });
+    await user.type(screen.getByLabelText("节点名称"), "edge-01");
+    await user.type(screen.getByLabelText("主机地址"), "10.0.0.8");
+    await user.type(screen.getByLabelText("SSH 用户名"), "backup");
+    await user.selectOptions(screen.getByLabelText("认证方式"), "password");
+    await user.type(screen.getByLabelText("SSH 密码"), "secret");
+    await user.click(submitButton());
+
+    expect(await screen.findByText(/无法确认服务器是否已保存/)).toBeInTheDocument();
+    expect(screen.getByLabelText("SSH 密码")).toHaveValue("");
+    expect(submitButton()).toBeDisabled();
+    fireEvent.submit(screen.getByLabelText("节点名称").closest("form")!);
+    expect(onListNodes).not.toHaveBeenCalled();
+
+    const check = () => user.click(screen.getByRole("button", { name: "核对服务器列表" }));
+    await check();
+    expect(await screen.findByText("未能读取服务器列表，请重试核对。")).toBeInTheDocument();
+    await check();
+    expect(await screen.findByText(/未找到不能证明保存失败/)).toBeInTheDocument();
+    await check();
+    await user.click(await screen.findByRole("button", { name: "继续编辑「edge-01」" }));
+    expect(onAdoptNode).toHaveBeenCalledExactlyOnceWith(saved);
+    expect(onSave).toHaveBeenCalledTimes(1);
+  });
+
+  it("drops an inline private key whose creation is unconfirmed and stops offering a new one", async () => {
+    const user = userEvent.setup();
+    const onSave = vi.fn<SaveFn>().mockRejectedValue(new InlineKeyOutcomeUnknownError(new TypeError("Failed to fetch")));
+    const onReloadKeys = vi.fn();
+    renderEditor({ onSave, onReloadKeys });
+    await fillCreateForm(user);
+    await user.selectOptions(screen.getByLabelText("SSH 密钥"), "__new__");
+    await user.type(screen.getByLabelText("内联新密钥"), "PRIVATE KEY");
+    await user.click(submitButton());
+
+    const select = await screen.findByLabelText("SSH 密钥");
+    await waitFor(() => expect(select).toHaveFocus());
+    expect(select).toHaveAccessibleDescription(/无法确认新密钥是否已保存/);
+    expect(screen.queryByLabelText("内联新密钥")).not.toBeInTheDocument();
+    expect(screen.queryByRole("option", { name: "新建并绑定密钥" })).not.toBeInTheDocument();
+    await user.click(submitButton());
+    expect(onSave).toHaveBeenCalledTimes(1);
+    await user.click(screen.getByRole("button", { name: "重新读取密钥" }));
+    expect(onReloadKeys).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not call an unreadable key list empty", () => {
+    const { unmount } = renderEditor({ sshKeys: [], sshKeysError: "network", onReloadKeys: vi.fn() });
+    expect(screen.getByText(/无法读取 SSH 密钥/)).toBeInTheDocument();
+    expect(screen.queryByText(/还没有已保存的 SSH 密钥/)).not.toBeInTheDocument();
+    expect(screen.getByLabelText("认证方式")).toHaveValue("key");
+    unmount();
+    renderEditor({ sshKeys: [] });
+    expect(screen.queryByText(/还没有已保存的 SSH 密钥/)).not.toBeInTheDocument();
+  });
+
+  it("starts with a password when no saved key is usable, without counting that as an edit", async () => {
+    const user = userEvent.setup();
+    const onOpenChange = vi.fn();
+    renderEditor({ sshKeys: [{ ...sshKeys[0], disabled: true }], sshKeysLoaded: true, onOpenChange });
+    expect(screen.getByLabelText("认证方式")).toHaveValue("password");
+    expect(screen.queryByLabelText("内联新密钥")).not.toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    expect(onOpenChange).toHaveBeenCalledExactlyOnceWith(false);
+
+    await user.selectOptions(screen.getByLabelText("认证方式"), "key");
+    expect(screen.queryByLabelText("内联新密钥")).not.toBeInTheDocument();
+    await user.selectOptions(screen.getByLabelText("SSH 密钥"), "__new__");
+    expect(screen.getByLabelText("内联新密钥")).toBeInTheDocument();
+  });
+
+  it("keeps the user's own sign-in choice when the key list arrives later", async () => {
+    const user = userEvent.setup();
+    const props = { onOpenChange: () => {}, onSave: vi.fn<SaveFn>() };
+    const { rerender } = render(<NodeEditorDialog open {...props} sshKeys={[]} sshKeysLoading />);
+    await user.selectOptions(screen.getByLabelText("SSH 密钥"), "__new__");
+    await user.type(screen.getByLabelText("内联新密钥"), "PRIVATE KEY");
+    rerender(<NodeEditorDialog open {...props} sshKeys={[]} sshKeysLoaded />);
+    expect(screen.getByLabelText("内联新密钥")).toHaveValue("PRIVATE KEY");
+    rerender(<NodeEditorDialog open={false} {...props} sshKeys={sshKeys} sshKeysLoaded />);
+    rerender(<NodeEditorDialog open {...props} sshKeys={sshKeys} sshKeysLoaded />);
+    expect(screen.getByLabelText("认证方式")).toHaveValue("key");
   });
 
   it("has no axe violations in create and edit modes", async () => {

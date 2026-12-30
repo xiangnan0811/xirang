@@ -21,6 +21,7 @@ import {
   backupAssetsVersionModeKey,
   presentBackupAssetsCode,
 } from "./backup-assets-presenters";
+import { formatBackupTime } from "./backup-time";
 import type { BackupAssetsCollectionResource } from "./use-backup-assets-state";
 
 const ROOT_DIRECTORY_ID = "backup-assets-root";
@@ -143,7 +144,7 @@ export function AssetContextPanel({
             <option value="">{t("backupAssets.context.selectRecoveryPoint")}</option>
             {availableRecoveryPoints.map((point) => (
               <option key={point.id} value={point.id}>
-                {point.producingTaskName} · {formatTimestamp(point.capturedAt)}
+                {point.producingTaskName} · {formatBackupTime(point.capturedAt)}
               </option>
             ))}
           </Select>
@@ -159,6 +160,8 @@ export function AssetContextPanel({
             </span>
           </div>
           <dl className="grid grid-cols-[minmax(0,1fr)_auto] gap-x-3 gap-y-1 text-xs">
+            <dt className="text-muted-foreground">{t("backupAssets.composedSources.fields.capturedAt")}</dt>
+            <dd className="text-right tabular-nums">{formatBackupTime(selectedRecoveryPoint.capturedAt)}</dd>
             <dt className="text-muted-foreground">{t("backupAssets.context.lifecycle")}</dt>
             <dd>{t(`backupAssets.codes.recoveryPoint.${selectedRecoveryPoint.state}`)}</dd>
             <dt className="text-muted-foreground">{t("backupAssets.context.physical")}</dt>
@@ -295,8 +298,4 @@ function ContextSectionButton({ icon: Icon, label, count, onClick }: ContextSect
 
 function availableValues<T>(items: Array<CatalogProjection<T>>): T[] {
   return items.flatMap((item) => (item.status === "available" ? [item.value] : []));
-}
-
-function formatTimestamp(value: string | null): string {
-  return value ? value.slice(0, 16).replace("T", " ") : "-";
 }

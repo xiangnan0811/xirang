@@ -12,15 +12,12 @@ import { MobileNavigation } from "./mobile-navigation";
 const savedSearchId = "e".repeat(32);
 const filesSavedSearch = `?view=search&savedSearchId=${savedSearchId}`;
 
-function renderWithProviders(initialEntry = "/app/overview") {
+function renderWithProviders(initialEntry = "/app/overview", role: "admin" | "viewer" = "admin") {
   return render(
     <ThemeProvider>
       <I18nextProvider i18n={i18n}>
         <MemoryRouter initialEntries={[initialEntry]}>
-          {/* `role` 是组件自定义 prop（用户角色），并非 ARIA role；
-               jsx-a11y 误判为 role 属性。 */}
-          {/* eslint-disable-next-line jsx-a11y/aria-role */}
-          <MobileNavigation username="alice" role="admin" onLogout={vi.fn()} onRefresh={vi.fn()} />
+          <MobileNavigation username="alice" role={role} onLogout={vi.fn()} onRefresh={vi.fn()} />
         </MemoryRouter>
       </I18nextProvider>
     </ThemeProvider>
@@ -49,6 +46,35 @@ describe("MobileNavigation", () => {
     expect(moreButton).not.toHaveTextContent("nav.more");
   });
 
+  it.each([
+    ["/app/more", "viewer"],
+    ["/app/settings", "viewer"],
+    ["/app/backups/recovery", "viewer"],
+    ["/app/audit", "admin"],
+  ] as const)("marks the closed More tab as the location of %s", async (path, role) => {
+    await setLanguage("zh");
+    renderWithProviders(path, role);
+
+    const more = screen.getByRole("button", { name: "更多：打开快捷菜单" });
+    expect(more).toHaveAttribute("aria-current", "location");
+    expect(more).toHaveAttribute("aria-expanded", "false");
+    expect(more).toHaveClass("font-semibold");
+    for (const tab of screen.getAllByRole("link")) expect(tab).not.toHaveAttribute("aria-current");
+  });
+
+  it.each([
+    ["a primary tab", "/app/overview", "admin"],
+    ["a page inside a primary tab", "/app/nodes/7", "admin"],
+    ["a page the role is not offered", "/app/audit", "viewer"],
+  ] as const)("leaves More unmarked on %s", async (_label, path, role) => {
+    await setLanguage("zh");
+    renderWithProviders(path, role);
+
+    const more = screen.getByRole("button", { name: "更多：打开快捷菜单" });
+    expect(more).not.toHaveAttribute("aria-current");
+    expect(more).not.toHaveClass("font-semibold");
+  });
+
   it("抽屉具备对话框语义并支持 Esc 关闭且焦点回到触发按钮", async () => {
     await setLanguage("zh");
     const user = userEvent.setup();
@@ -61,14 +87,32 @@ describe("MobileNavigation", () => {
     await user.click(menuButton);
     expect(menuButton).toHaveAttribute("aria-expanded", "true");
 
-    const drawer = screen.getByRole("dialog", { name: /运维快捷操作/ });
-    // Drawer contains non-primary-tab items (Policies, Backups, Notifications, etc.)
-    expect(within(drawer).getAllByRole("link").length).toBeGreaterThan(0);
+    const drawerName = new RegExp(i18n.t("appShell.quickOps").replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+    const drawer = screen.getByRole("dialog", { name: drawerName });
+    // Bottom bar keeps 4 primary links + More (5 items total)
+    const bottomNav = screen.getByRole("navigation", { name: i18n.t("appShell.mobileNav") });
+    expect(within(bottomNav).getAllByRole("link")).toHaveLength(4);
+    expect(within(bottomNav).getAllByRole("button")).toHaveLength(1);
+
+    // Drawer places backup group first, followed by operate, automate, observe, and pinned settings
+    const backupLabel = within(drawer).getByText(i18n.t("nav.group.backup"));
+    const operateLabel = within(drawer).getByText(i18n.t("nav.group.operate"));
+    const automateLabel = within(drawer).getByText(i18n.t("nav.group.automate"));
+    const observeLabel = within(drawer).getByText(i18n.t("nav.group.observe"));
+    expect(backupLabel.compareDocumentPosition(operateLabel) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(operateLabel.compareDocumentPosition(automateLabel) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(automateLabel.compareDocumentPosition(observeLabel) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(within(drawer).getAllByRole("link").slice(0, 3).map((link) => link.getAttribute("href"))).toEqual([
+      "/app/backups/data",
+      "/app/backups/overview",
+      "/app/backups/recovery",
+    ]);
+    expect(within(drawer).getByRole("link", { name: i18n.t("nav.settings") })).toBeInTheDocument();
 
     fireEvent.keyDown(document, { key: "Escape" });
 
     await waitFor(() => {
-      expect(screen.queryByRole("dialog", { name: /运维快捷操作/ })).not.toBeInTheDocument();
+      expect(screen.queryByRole("dialog", { name: drawerName })).not.toBeInTheDocument();
     });
     expect(menuButton).toHaveFocus();
   });
@@ -100,24 +144,41 @@ describe("MobileNavigation", () => {
     renderWithProviders("/app/backups/data/");
 
     await user.click(screen.getByRole("button", { name: "更多：打开快捷菜单" }));
-    const backups = screen.getByRole("link", { name: "备份" });
+    const backups = screen.getByRole("link", { name: "备份文件" });
     expect(backups).toHaveAttribute("aria-current", "page");
     expect(backups).toHaveAttribute("href", "/app/backups/data");
   });
 
-  it("keeps Backups current on Overview and Recovery with a queryless Files href", async () => {
+  it("lists the backup pages separately and marks only the open one, with a queryless Files href", async () => {
     await setLanguage("zh");
     const user = userEvent.setup();
     const overview = renderWithProviders("/app/backups/overview?foo=1");
     await user.click(screen.getByRole("button", { name: "更多：打开快捷菜单" }));
-    expect(screen.getByRole("link", { name: "备份" })).toHaveAttribute("aria-current", "page");
-    expect(screen.getByRole("link", { name: "备份" })).toHaveAttribute("href", "/app/backups/data");
+    expect(screen.getByRole("link", { name: "备份概览" })).toHaveAttribute("aria-current", "page");
+    expect(screen.getByRole("link", { name: "备份文件" })).not.toHaveAttribute("aria-current");
+    expect(screen.getByRole("link", { name: "备份文件" })).toHaveAttribute("href", "/app/backups/data");
     overview.unmount();
 
     renderWithProviders("/app/backups/recovery?planId=abc");
     await user.click(screen.getByRole("button", { name: "更多：打开快捷菜单" }));
-    expect(screen.getByRole("link", { name: "备份" })).toHaveAttribute("aria-current", "page");
-    expect(screen.getByRole("link", { name: "备份" })).toHaveAttribute("href", "/app/backups/data");
+    expect(screen.getByRole("link", { name: "恢复" })).toHaveAttribute("aria-current", "page");
+    expect(screen.getByRole("link", { name: "备份文件" })).not.toHaveAttribute("aria-current");
+    expect(screen.getByRole("link", { name: "备份文件" })).toHaveAttribute("href", "/app/backups/data");
+  });
+
+  it("places only permitted backup entries first in the drawer for viewer", async () => {
+    await setLanguage("zh");
+    const user = userEvent.setup();
+    renderWithProviders("/app/overview", "viewer");
+
+    await user.click(screen.getByRole("button", { name: "更多：打开快捷菜单" }));
+    const drawer = screen.getByRole("dialog");
+    expect(within(drawer).getByText(i18n.t("nav.group.backup"))).toBeInTheDocument();
+    expect(within(drawer).getAllByRole("link").slice(0, 2).map((link) => link.getAttribute("href"))).toEqual([
+      "/app/backups/overview",
+      "/app/backups/recovery",
+    ]);
+    expect(within(drawer).queryByRole("link", { name: "备份文件" })).not.toBeInTheDocument();
   });
 
   it("preserves exact Files search on the Backups href only while on Files", async () => {
@@ -130,7 +191,7 @@ describe("MobileNavigation", () => {
     renderWithProviders(`/app/backups/data${filesSavedSearch}`);
 
     await user.click(screen.getByRole("button", { name: "更多：打开快捷菜单" }));
-    expect(screen.getByRole("link", { name: "备份" })).toHaveAttribute(
+    expect(screen.getByRole("link", { name: "备份文件" })).toHaveAttribute(
       "href",
       `/app/backups/data${filesSavedSearch}`,
     );

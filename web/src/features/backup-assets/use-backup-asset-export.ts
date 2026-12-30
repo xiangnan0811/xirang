@@ -12,7 +12,7 @@ import {
   backupSensitiveRuntime,
   beginBackupSensitiveAction,
 } from "@/features/backup-assets/backup-sensitive-runtime";
-import { StepUpPausedError } from "@/lib/sensitive-step-up";
+import { StepUpCancelledError, StepUpPausedError } from "@/lib/sensitive-step-up";
 import type {
   AssetRef,
   BackupExportArchiveFormat,
@@ -652,6 +652,24 @@ export function useBackupAssetExport(options: UseBackupAssetExportOptions) {
       schedulePoll(result.job, operation, () => { void loadStatus(result.job.id, operation); });
     } catch (error) {
       if (controller.signal.aborted || operation !== operationRef.current) return;
+      if (!requested && error instanceof StepUpCancelledError) {
+        if (!backupSensitiveCurrent(generation) || authTransitioningRef.current) {
+          updateState((value) => ({
+            ...value,
+            phase: "error",
+            error: "auth_transitioning",
+            unresolvedCreate: false,
+          }));
+          return;
+        }
+        updateState((value) => ({
+          ...value,
+          phase: "review",
+          error: null,
+          unresolvedCreate: false,
+        }));
+        return;
+      }
       const unknown = requested && (!(error instanceof ApiError) || error.status === 408 || error.status >= 500);
       updateState((value) => ({
         ...value,

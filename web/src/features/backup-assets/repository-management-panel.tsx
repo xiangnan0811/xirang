@@ -342,11 +342,11 @@ export function RepositoryManagementPanel({
                       <Badge tone="neutral">{t(backupAssetsImmutabilityKey(repository.immutabilityLevel))}</Badge>
                     </div>
                   </div>
-                  <div className="flex flex-wrap gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     {canBrowse ? (
                       <Button
                         type="button"
-                        variant="outline"
+                        variant="default"
                         size="sm"
                         aria-label={t("backupAssets.repositories.browse", { name: repository.displayName })}
                         onClick={() => onBrowse(repository.id)}
@@ -357,52 +357,97 @@ export function RepositoryManagementPanel({
                     ) : null}
                     {isAdmin ? (
                       <>
-                        <Button type="button" variant="outline" size="sm" aria-label={`${t("backupAssets.lifecycle.reconnect")} ${repository.displayName}`} onClick={() => { triggerRef.current = document.activeElement as HTMLButtonElement; setDialog({ kind: "reconnect", repositoryId: repository.id }); }}>
-                          {t("backupAssets.lifecycle.reconnect")}
-                        </Button>
-                        <Button type="button" variant="outline" size="sm" aria-label={`${t("backupAssets.lifecycle.reconcile")} ${repository.displayName}`} onClick={() => { triggerRef.current = document.activeElement as HTMLButtonElement; setDialog({ kind: "reconcile", repositoryId: repository.id }); }}>
-                          {t("backupAssets.lifecycle.reconcile")}
-                        </Button>
-                        <Button type="button" variant="outline" size="sm" aria-label={`${t("backupAssets.lifecycle.disconnect")} ${repository.displayName}`} onClick={() => { triggerRef.current = document.activeElement as HTMLButtonElement; setDialog({ kind: "disconnect", repositoryId: repository.id }); }}>
-                          {t("backupAssets.lifecycle.disconnect")}
-                        </Button>
-                        <Button
-                          type="button"
-                          variant="outline"
-                          size="sm"
-                          disabled={busy}
-                          aria-label={`${t("backupAssets.lifecycle.scanImports")} ${repository.displayName}`}
-                          onClick={() => runScanImports(repository.id, false)}
-                        >
-                          {t("backupAssets.lifecycle.scanImports")}
-                        </Button>
-                        {scanCursorByRepository[repository.id] ? (
+                        <div className="flex flex-wrap items-center gap-1">
                           <Button
                             type="button"
-                            variant="outline"
+                            variant="ghost"
                             size="sm"
-                            disabled={busy}
-                            aria-label={`${t("backupAssets.lifecycle.continueScan")} ${repository.displayName}`}
-                            onClick={() => runScanImports(repository.id, true)}
+                            aria-label={`${t("backupAssets.lifecycle.reconnect")} ${repository.displayName}`}
+                            onClick={(event) => {
+                              triggerRef.current = event.currentTarget;
+                              setDialog({ kind: "reconnect", repositoryId: repository.id });
+                            }}
                           >
-                            {t("backupAssets.lifecycle.continueScan")}
+                            {t("backupAssets.lifecycle.reconnect")}
                           </Button>
-                        ) : null}
-                        <Button type="button" variant="outline" size="sm" aria-label={`${t("backupAssets.lifecycle.rebuild")} ${repository.displayName}`} onClick={() => { triggerRef.current = document.activeElement as HTMLButtonElement; setDialog({ kind: "rebuild", repositoryId: repository.id }); }}>
-                          {t("backupAssets.lifecycle.rebuild")}
-                        </Button>
-                        {rebuildCursorByRepository[repository.id] ? (
                           <Button
                             type="button"
-                            variant="outline"
+                            variant={repository.status === "offline" ? "outline" : "ghost"}
+                            size="sm"
+                            aria-label={`${t("backupAssets.lifecycle.reconcile")} ${repository.displayName}`}
+                            onClick={(event) => {
+                              triggerRef.current = event.currentTarget;
+                              setDialog({ kind: "reconcile", repositoryId: repository.id });
+                            }}
+                          >
+                            {t("backupAssets.lifecycle.reconcile")}
+                          </Button>
+                        </div>
+                        <span aria-hidden="true" className="hidden h-4 w-px bg-border sm:inline-block" />
+                        <div className="flex flex-wrap items-center gap-1">
+                          <Button
+                            type="button"
+                            variant="ghost"
                             size="sm"
                             disabled={busy}
-                            aria-label={`${t("backupAssets.lifecycle.continueRebuild")} ${repository.displayName}`}
-                            onClick={() => runRebuildImports(repository.id, true)}
+                            aria-label={`${t("backupAssets.lifecycle.scanImports")} ${repository.displayName}`}
+                            onClick={() => runScanImports(repository.id, false)}
                           >
-                            {t("backupAssets.lifecycle.continueRebuild")}
+                            {t("backupAssets.lifecycle.scanImports")}
                           </Button>
-                        ) : null}
+                          {scanCursorByRepository[repository.id] ? (
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="sm"
+                              disabled={busy}
+                              aria-label={`${t("backupAssets.lifecycle.continueScan")} ${repository.displayName}`}
+                              onClick={() => runScanImports(repository.id, true)}
+                            >
+                              {t("backupAssets.lifecycle.continueScan")}
+                            </Button>
+                          ) : null}
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            aria-label={`${t("backupAssets.lifecycle.rebuild")} ${repository.displayName}`}
+                            onClick={(event) => {
+                              triggerRef.current = event.currentTarget;
+                              setDialog({ kind: "rebuild", repositoryId: repository.id });
+                            }}
+                          >
+                            {t("backupAssets.lifecycle.rebuild")}
+                          </Button>
+                          {rebuildCursorByRepository[repository.id] ? (
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="sm"
+                              disabled={busy}
+                              aria-label={`${t("backupAssets.lifecycle.continueRebuild")} ${repository.displayName}`}
+                              onClick={() => runRebuildImports(repository.id, true)}
+                            >
+                              {t("backupAssets.lifecycle.continueRebuild")}
+                            </Button>
+                          ) : null}
+                        </div>
+                        <span aria-hidden="true" className="hidden h-4 w-px bg-border sm:inline-block" />
+                        <div className="flex flex-wrap items-center gap-1">
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            className="text-destructive hover:bg-destructive/10 hover:text-destructive"
+                            aria-label={`${t("backupAssets.lifecycle.disconnect")} ${repository.displayName}`}
+                            onClick={(event) => {
+                              triggerRef.current = event.currentTarget;
+                              setDialog({ kind: "disconnect", repositoryId: repository.id });
+                            }}
+                          >
+                            {t("backupAssets.lifecycle.disconnect")}
+                          </Button>
+                        </div>
                       </>
                     ) : null}
                   </div>

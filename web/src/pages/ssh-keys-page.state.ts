@@ -15,7 +15,9 @@ import { useConfirm } from "@/hooks/use-confirm";
 import { usePageFilters } from "@/hooks/use-page-filters";
 import { usePersistentState } from "@/hooks/use-persistent-state";
 import { useClientPagination } from "@/hooks/use-client-pagination";
+import { isAbortError } from "@/hooks/inventory-request-state";
 import { getErrorMessage } from "@/lib/utils";
+import { isWriteOutcomeUnknown } from "@/lib/write-outcome";
 import type { NewSSHKeyInput, NodeRecord, SSHKeyRecord } from "@/types/domain";
 import type { SSHKeyReplacementOptions } from "@/lib/ssh-key-replacement";
 import { getAuthSessionGeneration, isAuthTransitionActive } from "@/lib/api/core";
@@ -43,10 +45,13 @@ const FILTER_CONFIG = {
 
 export function useSSHKeysPageState() {
   const { t } = useTranslation();
-  const { loading, globalSearch, setGlobalSearch } = useSharedContext();
+  const { globalSearch, setGlobalSearch } = useSharedContext();
   const { nodes, refreshNodes, nodesLoading, nodesLoaded, nodesError } = useNodesContext();
   const {
     sshKeys,
+    sshKeysLoaded,
+    sshKeysLoading,
+    sshKeysError,
     createSSHKey,
     updateSSHKey,
     deleteSSHKey,
@@ -102,7 +107,6 @@ export function useSSHKeysPageState() {
     setSortBy,
     deferredKeyword,
     reset: resetFilters,
-    isFiltered,
   } = usePageFilters(FILTER_CONFIG, globalSearch, setGlobalSearch);
 
   // ----- 视图模式 -----
@@ -360,22 +364,28 @@ export function useSSHKeysPageState() {
     ) => {
       if (!canManageSSHKeys) return;
       const generation = sessionGenerationRef.current;
-      if (keyId) {
-        const ok = await confirm({
-          title: t("sshRecovery.confirmEditTitle"),
-          description: t("sshRecovery.confirmEditDesc", { name: draft.name }),
-        });
-        if (!ok || !options.isCurrent() || !isCurrentSession(generation)) return;
-        await updateSSHKey(keyId, draft, options);
-      } else {
-        await createSSHKey(draft, options.isCurrent);
+      try {
+        if (keyId) {
+          const ok = await confirm({
+            title: t("sshRecovery.confirmEditTitle"),
+            description: t("sshRecovery.confirmEditDesc", { name: draft.name }),
+          });
+          if (!ok || !options.isCurrent() || !isCurrentSession(generation)) return;
+          await updateSSHKey(keyId, draft, options);
+        } else {
+          await createSSHKey(draft, options.isCurrent);
+        }
+      } catch (error) {
+        // The key may have been stored: the list behind the dialog is where the user checks before anything else.
+        if (!isAbortError(error) && isWriteOutcomeUnknown(error) && isCurrentSession(generation)) void refreshSSHKeys();
+        throw error;
       }
       if (!options.isCurrent() || !isCurrentSession(generation)) return;
       toast.success(t(keyId ? "sshKeys.keyUpdated" : "sshKeys.keyCreated", { name: draft.name }));
       setEditorOpen(false);
       setEditingKey(null);
     },
-    [canManageSSHKeys, confirm, createSSHKey, isCurrentSession, updateSSHKey, t],
+    [canManageSSHKeys, confirm, createSSHKey, isCurrentSession, refreshSSHKeys, updateSSHKey, t],
   );
 
   const handleDelete = useCallback(
@@ -385,6 +395,7 @@ export function useSSHKeysPageState() {
       const ok = await confirm({
         title: t("sshKeys.confirmDeleteTitle"),
         description: t("sshKeys.confirmDeleteDesc", { name: key.name }),
+        tone: "destructive",
       });
       if (!ok || !isCurrentSession(generation)) return;
       try {
@@ -418,7 +429,10 @@ export function useSSHKeysPageState() {
     sshKeys,
     nodes,
     nodesInventoryReliable: nodesLoaded && !nodesLoading && !nodesError,
-    loading,
+    // An empty list says "no keys" only once a read succeeded.
+    loading: sshKeys.length === 0 && !sshKeysError && (sshKeysLoading || !sshKeysLoaded),
+    sshKeysLoaded,
+    sshKeysError,
     canManageSSHKeys,
     captureSessionGeneration,
     isCurrentSession,
@@ -434,7 +448,6 @@ export function useSSHKeysPageState() {
     setSortBy,
     deferredKeyword,
     resetFilters,
-    isFiltered,
 
     // 视图
     viewMode,

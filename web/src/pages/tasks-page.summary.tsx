@@ -1,12 +1,12 @@
 import { useTranslation } from "react-i18next";
 import { Badge, type BadgeProps } from "@/components/ui/badge";
 import type { DatabaseRepairLookup } from "@/hooks/use-database-repair-previews";
-import { cronTimezoneNoteKey, describeCron } from "@/lib/cron-utils";
+import { describeCron, scheduleDisplayZone, splitCronZone } from "@/lib/cron-utils";
 import { formatTaskDuration, formatUtcOffset } from "@/lib/date-utils";
 import { getTaskStatusMeta } from "@/lib/status";
 import { taskErrorSummary, wasWriteProtected } from "@/lib/task-error-summary";
 import { cn } from "@/lib/utils";
-import { resolveTaskDisplayState, type TaskDisplayState } from "@/pages/tasks-page.actions-menu.utils";
+import { resolveTaskDisplayState, taskCopies, type TaskDisplayState } from "@/pages/tasks-page.actions-menu.utils";
 import {
   currentTaskStatus,
   distinctVerifyStatus,
@@ -175,6 +175,15 @@ export function TaskLatestRun({ task, databaseRepair }: TaskSummaryProps) {
   const outcomeStated = resolveTaskDisplayState(task, databaseRepair) === "result" && outcome === task.status;
   const showOutcome = outcome !== undefined && !outcomeStated;
   const runId = finished ? task.lastFinishedRunId : undefined;
+  const neverRun = !finished && !started && !active && !outcome;
+
+  if (neverRun) {
+    return (
+      <div className="space-y-0.5 text-xs tabular-nums text-muted-foreground">
+        <p>{t("tasks.neverRun")}</p>
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-0.5 text-xs tabular-nums text-muted-foreground">
@@ -206,12 +215,11 @@ export function TaskLatestRun({ task, databaseRepair }: TaskSummaryProps) {
         </p>
         <p>{t("tasks.lastDurationLabel", { duration: finished ? formatTaskDuration(task.lastDurationMs) : "—" })}</p>
       </div>
-      {!finished && !started && !active && !outcome ? <p>{t("tasks.neverRun")}</p> : null}
     </div>
   );
 }
 
-/** Plan in words where it can be explained, the expression exactly once, its timezone, then the server's next run. */
+/** Plan in words with its timezone where it can be explained, the expression exactly once, then the server's next run. */
 export function TaskScheduleSummary({ task, databaseRepair }: TaskSummaryProps) {
   const { t } = useTranslation();
   const paused = isTaskPausedStat(task) && resolveTaskDisplayState(task, databaseRepair) !== "setup_required";
@@ -242,9 +250,14 @@ export function TaskScheduleSummary({ task, databaseRepair }: TaskSummaryProps) 
         <Badge tone="neutral" className="text-micro whitespace-nowrap shrink-0 px-1.5 py-0">
           {t("tasks.typeCron")}
         </Badge>
-        {description ? <span className="text-foreground/90">{description}</span> : null}
+        {description ? (
+          <span className="text-foreground/90">
+            {t("cron.inZone", { schedule: description, zone: scheduleDisplayZone(task.cronSpec) })}
+          </span>
+        ) : null}
         <span className="break-all font-mono">{task.cronSpec}</span>
-        <span>{t(cronTimezoneNoteKey(task.cronSpec))}</span>
+        {/* An expression with its own zone already states it. */}
+        {!description && splitCronZone(task.cronSpec).zone === null ? <span>UTC</span> : null}
       </div>
       {paused ? (
         <p>{policyHint ?? t("tasks.pausedScheduleHint")}</p>
@@ -312,11 +325,13 @@ export function TaskIdentity({ task, title, executorLabel, nodeLabel }: {
   nodeLabel?: string;
 }) {
   const { t } = useTranslation();
+  const copies = taskCopies(task);
   return (
     <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted-foreground">
       <span className="tabular-nums">{t("tasks.taskIdShort", { id: task.id })}</span>
       {nodeLabel ? <span className="min-w-0 break-words">{nodeLabel}</span> : null}
       <span>{executorLabel}</span>
+      {copies ? <span>{t(copies === "versions" ? "tasks.copiesVersions" : "tasks.copiesLatest")}</span> : null}
       {task.policyName && task.policyName !== title ? (
         <span className="max-w-[160px] truncate" title={task.policyName}>{task.policyName}</span>
       ) : null}

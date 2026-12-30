@@ -3,12 +3,15 @@ import type { TaskRecord } from "@/types/domain";
 import { getTaskStatusMeta } from "@/lib/status";
 import {
   computeTaskStats,
+  currentTaskStatus,
   distinctVerifyStatus,
   getVisibleChainTasks,
   hasCurrentTaskError,
+  isTaskActivelyRunning,
   matchesTaskStatusFilter,
   orderTasksWithDependencyChains,
   sortTasks,
+  taskActivity,
   taskExecutorLabelKey,
   type TaskStatusFilter,
 } from "./tasks-page.utils";
@@ -87,6 +90,41 @@ describe("task inventory utilities", () => {
     // A current failure stays ahead of it, and the recorded one returns if the run ends without replacing it.
     expect(sortTasks([active, { ...task(2), status: "failed" }], "attention_recent").map((item) => item.id)).toEqual([2, 1]);
     expect(computeTaskStats([{ ...active, hasActiveRun: false, activeRunStatus: undefined }])).toMatchObject({ running: 0, attention: 1 });
+  });
+
+  it("counts and filters queued-only occurrences without inferring old pending and preserves active precedence", () => {
+    const filters: TaskStatusFilter[] = ["all", "attention", "active", "paused", "pending", "running", "retrying", "failed", "success"];
+    const queuedFailed: TaskRecord = { ...task(1), status: "failed", lastError: "old", hasActiveRun: false, hasQueuedExecution: true };
+    const queuedSuccess: TaskRecord = { ...task(2), status: "success", hasQueuedExecution: true };
+    const queuedIdlePending: TaskRecord = { ...task(3), status: "pending", hasActiveRun: false, hasQueuedExecution: true };
+    for (const item of [queuedFailed, queuedSuccess, queuedIdlePending]) {
+      expect(isTaskActivelyRunning(item)).toBe(true);
+      expect(taskActivity(item)).toBe("queued");
+      expect(currentTaskStatus(item)).toBe("pending");
+      expect(hasCurrentTaskError(item)).toBe(false);
+      expect(computeTaskStats([item])).toEqual({ pending: 0, running: 1, success: 0, attention: 0, paused: 0 });
+      expect(filters.filter((filter) => matchesTaskStatusFilter(item, filter))).toEqual(["all", "active"]);
+    }
+
+    for (const flag of [undefined, false] as const) {
+      const idlePending: TaskRecord = { ...task(4), status: "pending", hasActiveRun: false, hasQueuedExecution: flag };
+      expect(isTaskActivelyRunning(idlePending)).toBe(false);
+      expect(taskActivity(idlePending)).toBeNull();
+      expect(computeTaskStats([idlePending])).toEqual({ pending: 1, running: 0, success: 0, attention: 0, paused: 0 });
+      expect(filters.filter((filter) => matchesTaskStatusFilter(idlePending, filter))).toEqual(["all", "pending"]);
+    }
+
+    const mixedRunning: TaskRecord = { ...task(5), status: "failed", hasActiveRun: true, activeRunStatus: "running", hasQueuedExecution: true };
+    expect(taskActivity(mixedRunning)).toBe("running");
+    expect(filters.filter((filter) => matchesTaskStatusFilter(mixedRunning, filter))).toEqual(["all", "active", "running"]);
+
+    const mixedRetrying: TaskRecord = { ...task(6), status: "failed", hasActiveRun: true, activeRunStatus: "retrying", hasQueuedExecution: true };
+    expect(taskActivity(mixedRetrying)).toBe("retrying");
+    expect(filters.filter((filter) => matchesTaskStatusFilter(mixedRetrying, filter))).toEqual(["all", "active", "retrying"]);
+
+    const mixedPending: TaskRecord = { ...task(7), status: "failed", hasActiveRun: true, activeRunStatus: "pending", hasQueuedExecution: true };
+    expect(taskActivity(mixedPending)).toBe("queued");
+    expect(filters.filter((filter) => matchesTaskStatusFilter(mixedPending, filter))).toEqual(["all", "active"]);
   });
 
   it("treats a disabled policy as paused only when the server says so", () => {

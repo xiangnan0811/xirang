@@ -1,6 +1,8 @@
 import { StrictMode } from "react";
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, render as rtlRender, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import type { ReactElement } from "react";
+import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { AlertDeliveryStats } from "@/types/domain";
 import { DeliveryStatsCard } from "./notifications-page.delivery-stats";
@@ -29,6 +31,11 @@ function stats(partial: Omit<AlertDeliveryStats, "byIntegration"> & Partial<Pick
 }
 
 const collapsedStorageKey = "xirang.notifications.stats-collapsed";
+
+// Failure counts link to the failed-delivery list, so the card needs a router.
+function render(ui: ReactElement) {
+  return rtlRender(ui, { wrapper: MemoryRouter });
+}
 
 describe("DeliveryStatsCard", () => {
   beforeEach(() => {
@@ -431,5 +438,38 @@ describe("DeliveryStatsCard", () => {
     expect(screen.getByText("在线通道")).toBeInTheDocument();
     expect(screen.queryByText("退役封存")).not.toBeInTheDocument();
     expect(screen.queryByText("100%")).not.toBeInTheDocument();
+  });
+
+  it("links the window total and each failing channel to the matching failed list", async () => {
+    window.localStorage.setItem(collapsedStorageKey, "false");
+    const user = userEvent.setup();
+    const fetchAlertDeliveryStats = vi.fn(async (hours: number) => stats({
+      windowHours: hours, totalSent: 9, totalFailed: 3, successRate: 75,
+      byIntegration: [
+        { integrationId: "int-5", name: "运维邮箱", type: "email", sent: 4, failed: 3, successRate: 57.1 },
+        { integrationId: "int-6", name: "值班群", type: "slack", sent: 5, failed: 0, successRate: 100 },
+      ],
+    }));
+    render(<DeliveryStatsCard fetchAlertDeliveryStats={fetchAlertDeliveryStats} />);
+    await screen.findByText("运维邮箱");
+    await user.click(screen.getByRole("button", { name: "72h" }));
+    expect(await screen.findByRole("link", { name: "查看近 72 小时失败投递" }))
+      .toHaveAttribute("href", "/app/notifications?delivery=failed&hours=72");
+    expect(screen.getByRole("link", { name: "查看 3 条失败：渠道 运维邮箱，近 72 小时" }))
+      .toHaveAttribute("href", "/app/notifications?delivery=failed&hours=72&integration_id=5");
+    expect(within(screen.getByText("值班群").closest("div.rounded-xl") as HTMLElement).queryByRole("link")).not.toBeInTheDocument();
+  });
+
+  it("rereads the selected window when the page is refreshed", async () => {
+    window.localStorage.setItem(collapsedStorageKey, "false");
+    const user = userEvent.setup();
+    const fetchAlertDeliveryStats = vi.fn(async (hours: number) => stats({ windowHours: hours, totalSent: 1, totalFailed: 0, successRate: 100 }));
+    const view = render(<DeliveryStatsCard fetchAlertDeliveryStats={fetchAlertDeliveryStats} refreshVersion={0} />);
+    await user.click(await screen.findByRole("button", { name: "72h" }));
+    await screen.findByText("100%");
+    fetchAlertDeliveryStats.mockClear();
+    view.rerender(<DeliveryStatsCard fetchAlertDeliveryStats={fetchAlertDeliveryStats} refreshVersion={1} />);
+    await waitFor(() => expect(fetchAlertDeliveryStats).toHaveBeenCalledTimes(1));
+    expect(fetchAlertDeliveryStats).toHaveBeenCalledWith(72);
   });
 });

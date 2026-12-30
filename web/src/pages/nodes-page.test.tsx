@@ -8,6 +8,7 @@ import { MobileNavigation } from "@/components/layout/mobile-navigation";
 import { ThemeProvider } from "@/context/theme-context";
 import { ApiError, beginAuthTransitionBarrier, bumpAuthSessionGeneration, clearAuthTransitionBarrier } from "@/lib/api/core";
 import { STEP_UP_ACTIONS } from "@/lib/api/totp-api";
+import { consumeNodeBackupIntent } from "@/lib/node-backup-intent";
 import type { NodesContextValue } from "@/context/nodes-context.shared";
 import type { NewNodeInput, NodeConnectionProbeOutcome, NodeHostKeyIssueCode, NodeRecord, NodeSaveResult, TaskRecord } from "@/types/domain";
 
@@ -17,6 +18,8 @@ const {
   toastSuccessMock,
   toastInfoMock,
   toastErrorMock,
+  toastDismissMock,
+  toastIdRef,
   runNodeDoctorMock,
   trustNodeHostKeyMock,
   authRef,
@@ -42,6 +45,8 @@ const {
     toastSuccessMock: vi.fn(),
     toastErrorMock: vi.fn(),
     toastInfoMock: vi.fn(),
+    toastDismissMock: vi.fn(),
+    toastIdRef: { current: 0 },
     runNodeDoctorMock: vi.fn(),
     trustNodeHostKeyMock: vi.fn(),
     authRef: { current: { role: "admin" as "admin" | "operator" | "viewer", token: "test-token" } },
@@ -159,12 +164,14 @@ vi.mock("@/components/node-editor-dialog", () => ({
   NodeEditorDialog: ({
     open,
     onOpenChange,
+    onCloseAutoFocus,
     editingNode,
     onSave,
     onReloadNode,
   }: {
     open: boolean;
     onOpenChange?: (open: boolean) => void;
+    onCloseAutoFocus?: (event: Event) => void;
     editingNode: { id?: number; name: string; revision?: string } | null;
     onSave?: (input: {
       name: string;
@@ -209,7 +216,13 @@ vi.mock("@/components/node-editor-dialog", () => ({
             Reload saved node
           </button>
         ) : null}
-        <button type="button" onClick={() => onOpenChange?.(false)}>
+        <button
+          type="button"
+          onClick={() => {
+            onOpenChange?.(false);
+            onCloseAutoFocus?.(new Event("closeAutoFocus", { cancelable: true }));
+          }}
+        >
           Close editor
         </button>
       </div>
@@ -225,6 +238,7 @@ vi.mock("@/components/ui/toast-sonner", () => ({
     success: toastSuccessMock,
     error: toastErrorMock,
     info: toastInfoMock,
+    dismiss: toastDismissMock,
   },
 }));
 
@@ -316,22 +330,26 @@ function createContext(overrides?: Record<string, unknown>) {
     deleteNode: vi.fn().mockResolvedValue(undefined),
     deleteNodes: vi.fn().mockResolvedValue({ deleted: 0, notFoundIds: [] }),
     testNodeConnection: vi.fn().mockResolvedValue({ ok: true, message: "连接成功" }),
-    triggerNodeBackup: vi.fn().mockResolvedValue(undefined),
     refreshNodes: vi.fn().mockResolvedValue(undefined),
     nodesLoading: false,
     nodesError: null,
     nodesLoaded: true,
+    ...(overrides?.nodesLoading !== undefined ? { nodesLoading: overrides.nodesLoading } : {}),
+    ...(overrides?.nodesError !== undefined ? { nodesError: overrides.nodesError } : {}),
+    ...(overrides?.nodesLoaded !== undefined ? { nodesLoaded: overrides.nodesLoaded } : {}),
     ...(overrides?.nodes !== undefined ? { nodes: overrides.nodes } : {}),
     ...(overrides?.testNodeConnection !== undefined ? { testNodeConnection: overrides.testNodeConnection } : {}),
     ...(overrides?.createNode !== undefined ? { createNode: overrides.createNode } : {}),
     ...(overrides?.updateNode !== undefined ? { updateNode: overrides.updateNode } : {}),
     ...(overrides?.deleteNode !== undefined ? { deleteNode: overrides.deleteNode } : {}),
     ...(overrides?.deleteNodes !== undefined ? { deleteNodes: overrides.deleteNodes } : {}),
-    ...(overrides?.triggerNodeBackup !== undefined ? { triggerNodeBackup: overrides.triggerNodeBackup } : {}),
     ...(overrides?.refreshNodes !== undefined ? { refreshNodes: overrides.refreshNodes } : {}),
   };
   sshKeysRef.current = {
     sshKeys: [{ id: "key-1", name: "主机密钥" }],
+    sshKeysLoading: false,
+    sshKeysError: null,
+    sshKeysLoaded: true,
     refreshSSHKeys: vi.fn().mockResolvedValue(undefined),
     createSSHKey: vi.fn(),
     updateSSHKey: vi.fn(),
@@ -391,7 +409,7 @@ function renderNodesPage() {
 
 async function clickNodeEmergency(user: ReturnType<typeof userEvent.setup>, nodeName = "node-prod-1") {
   const card = screen.getByLabelText(`节点卡片 ${nodeName}`);
-  await user.click(within(card).getByRole("button", { name: "紧急备份" }));
+  await user.click(within(card).getByRole("button", { name: "紧急备份（批量触发）" }));
 }
 
 function rerenderAuth(
@@ -473,9 +491,12 @@ describe("NodesPage", () => {
     editorReloadResultMock.mockReset();
     navigateMock.mockReset();
     setSearchParamsMock.mockReset();
-    toastSuccessMock.mockReset();
-    toastErrorMock.mockReset();
-    toastInfoMock.mockReset();
+    toastIdRef.current = 0;
+    const allocateToastId = () => `toast-${++toastIdRef.current}`;
+    toastSuccessMock.mockReset().mockImplementation(allocateToastId);
+    toastErrorMock.mockReset().mockImplementation(allocateToastId);
+    toastInfoMock.mockReset().mockImplementation(allocateToastId);
+    toastDismissMock.mockReset();
     runNodeDoctorMock.mockReset();
     trustNodeHostKeyMock.mockReset();
     getTasksMock.mockReset();
@@ -550,7 +571,7 @@ describe("NodesPage", () => {
     searchParamsRef.current = new URLSearchParams("nodeId=1");
     renderNodesPage();
     const retest = screen.getByRole("button", { name: "复测已保存的连接" });
-    const other = screen.getAllByRole("button", { name: "测试节点 other 连接" })[0];
+    const other = screen.getAllByRole("button", { name: "测试连接：other" })[0];
     await user.click(retest);
     await user.click(other);
     expect(retest).toBeDisabled();
@@ -597,7 +618,7 @@ describe("NodesPage", () => {
     );
 
     const logLinks = screen.getAllByRole("link", {
-      name: /[Vv]iew logs.*node-prod-1|查看节点 node-prod-1 日志/,
+      name: /[Vv]iew [Ll]ogs.*node-prod-1|查看日志：node-prod-1/,
     });
     expect(logLinks[0]).toHaveAttribute("href", "/app/logs?node=node-prod-1");
   });
@@ -758,7 +779,7 @@ describe("NodesPage", () => {
     expect(screen.getByRole("menuitem", { name: /CSV 导入/ })).toBeInTheDocument();
     expect(screen.getByRole("menuitem", { name: /下载模板/ })).toBeInTheDocument();
     expect(screen.getByRole("menuitem", { name: /导出节点/ })).toBeInTheDocument();
-    expect(screen.queryByRole("dialog", { name: /运维快捷操作/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("dialog", { name: /更多/ })).not.toBeInTheDocument();
     await user.keyboard("{Escape}");
     await waitFor(() => {
       expect(screen.queryByRole("menuitem", { name: /导出节点/ })).not.toBeInTheDocument();
@@ -766,13 +787,13 @@ describe("NodesPage", () => {
     expect(nodeMore).toHaveFocus();
 
     await user.click(globalMore);
-    const drawer = screen.getByRole("dialog", { name: /运维快捷操作/ });
+    const drawer = screen.getByRole("dialog", { name: /更多/ });
     expect(globalMore).toHaveAttribute("aria-expanded", "true");
     expect(within(drawer).getAllByRole("link").length).toBeGreaterThan(0);
     expect(screen.queryByRole("menuitem", { name: /CSV 导入/ })).not.toBeInTheDocument();
     await user.keyboard("{Escape}");
     await waitFor(() => {
-      expect(screen.queryByRole("dialog", { name: /运维快捷操作/ })).not.toBeInTheDocument();
+      expect(screen.queryByRole("dialog", { name: /更多/ })).not.toBeInTheDocument();
     });
     expect(globalMore).toHaveFocus();
   });
@@ -789,7 +810,7 @@ describe("NodesPage", () => {
       </MemoryRouter>
     );
 
-    await user.click(screen.getAllByRole("button", { name: "测试节点 node-prod-1 连接" })[0]);
+    await user.click(screen.getAllByRole("button", { name: "测试连接：node-prod-1" })[0]);
 
     expect(await screen.findByRole("dialog", { name: /未知主机密钥/ })).toBeInTheDocument();
     expect(screen.getByText(HOST_KEY_FINGERPRINT)).toBeInTheDocument();
@@ -813,7 +834,7 @@ describe("NodesPage", () => {
       </MemoryRouter>
     );
 
-    await user.click(screen.getAllByRole("button", { name: "测试节点 node-prod-1 连接" })[0]);
+    await user.click(screen.getAllByRole("button", { name: "测试连接：node-prod-1" })[0]);
     await user.click(await screen.findByRole("button", { name: "信任并重试" }));
 
     await waitFor(() => {
@@ -837,7 +858,7 @@ describe("NodesPage", () => {
       </MemoryRouter>
     );
 
-    await user.click(screen.getAllByRole("button", { name: "测试节点 node-prod-1 连接" })[0]);
+    await user.click(screen.getAllByRole("button", { name: "测试连接：node-prod-1" })[0]);
 
     await waitFor(() => {
       expect(toastInfoMock).toHaveBeenCalledWith("node-prod-1：该结果已被更新的配置或测试取代，请重新测试连接确认。");
@@ -858,7 +879,7 @@ describe("NodesPage", () => {
       </MemoryRouter>
     );
 
-    await user.click(screen.getAllByRole("button", { name: "测试节点 node-prod-1 连接" })[0]);
+    await user.click(screen.getAllByRole("button", { name: "测试连接：node-prod-1" })[0]);
     await waitFor(() => expect(testNodeConnection).toHaveBeenCalledTimes(1));
     await act(async () => {
       await Promise.resolve();
@@ -886,7 +907,7 @@ describe("NodesPage", () => {
       </MemoryRouter>
     );
 
-    await user.click(screen.getAllByRole("button", { name: "测试节点 node-prod-1 连接" })[0]);
+    await user.click(screen.getAllByRole("button", { name: "测试连接：node-prod-1" })[0]);
     await user.click(await screen.findByRole("button", { name: "信任并重试" }));
 
     await waitFor(() => {
@@ -917,7 +938,7 @@ describe("NodesPage", () => {
       </MemoryRouter>
     );
 
-    await user.click(screen.getAllByRole("button", { name: "测试节点 node-prod-1 连接" })[0]);
+    await user.click(screen.getAllByRole("button", { name: "测试连接：node-prod-1" })[0]);
     await user.click(await screen.findByRole("button", { name: "信任并重试" }));
     await user.keyboard("{Escape}");
     const dialog = screen.getByRole("dialog");
@@ -956,8 +977,8 @@ describe("NodesPage", () => {
       </MemoryRouter>
     );
 
-    await user.click(screen.getAllByRole("button", { name: "测试节点 node-dr-2 连接" })[0]);
-    await user.click(screen.getAllByRole("button", { name: "测试节点 node-prod-1 连接" })[0]);
+    await user.click(screen.getAllByRole("button", { name: "测试连接：node-dr-2" })[0]);
+    await user.click(screen.getAllByRole("button", { name: "测试连接：node-prod-1" })[0]);
     await user.click(await screen.findByRole("button", { name: "信任并重试" }));
 
     await act(async () => {
@@ -985,7 +1006,7 @@ describe("NodesPage", () => {
     createContext({ testNodeConnection });
 
     const view = renderNodesPage();
-    await user.click(screen.getAllByRole("button", { name: "测试节点 node-prod-1 连接" })[0]);
+    await user.click(screen.getAllByRole("button", { name: "测试连接：node-prod-1" })[0]);
     await user.click(await screen.findByRole("button", { name: "信任并重试" }));
     await waitFor(() => expect(trustNodeHostKeyMock).toHaveBeenCalledTimes(1));
 
@@ -996,7 +1017,7 @@ describe("NodesPage", () => {
     bumpAuthSessionGeneration();
     rerenderAuth(view, { role: "admin", token: "test-token" });
 
-    await user.click(screen.getAllByRole("button", { name: "测试节点 node-prod-1 连接" })[0]);
+    await user.click(screen.getAllByRole("button", { name: "测试连接：node-prod-1" })[0]);
     await user.click(await screen.findByRole("button", { name: "信任并重试" }));
     await waitFor(() => expect(trustNodeHostKeyMock).toHaveBeenCalledTimes(2));
 
@@ -1039,7 +1060,7 @@ describe("NodesPage", () => {
       </MemoryRouter>
     );
 
-    await user.click(screen.getAllByRole("button", { name: "测试节点 node-prod-1 连接" })[0]);
+    await user.click(screen.getAllByRole("button", { name: "测试连接：node-prod-1" })[0]);
 
     expect(await screen.findByText(HOST_KEY_FINGERPRINT)).toBeInTheDocument();
     expect(screen.getByText("请联系管理员核对并信任该指纹。")).toBeInTheDocument();
@@ -1060,7 +1081,7 @@ describe("NodesPage", () => {
       </MemoryRouter>
     );
 
-    await user.click(screen.getAllByRole("button", { name: "测试节点 node-prod-1 连接" })[0]);
+    await user.click(screen.getAllByRole("button", { name: "测试连接：node-prod-1" })[0]);
 
     expect(await screen.findByRole("dialog", { name: /主机密钥不一致/ })).toBeInTheDocument();
     expect(screen.getByText(HOST_KEY_FINGERPRINT)).toBeInTheDocument();
@@ -1369,8 +1390,10 @@ describe("NodesPage", () => {
 
     renderNodesPage();
 
-    expect(screen.getByText("最近测试通过: 0")).toBeInTheDocument();
-    expect(screen.getByText("最近测试未通过: 2")).toBeInTheDocument();
+    const passedCard = screen.getByText("最近测试通过").closest("[data-tone]") as HTMLElement;
+    const failedCard = screen.getByText("最近测试未通过").closest("[data-tone]") as HTMLElement;
+    expect(within(passedCard).getByText("0")).toBeInTheDocument();
+    expect(within(failedCard).getByText("2")).toBeInTheDocument();
     // Only the node whose latest test failed matches "offline"; its raw "online" is not searched.
     expect(screen.getByText("当前筛选 1 / 2 个节点")).toBeInTheDocument();
   });
@@ -1387,8 +1410,10 @@ describe("NodesPage", () => {
 
     renderNodesPage();
 
-    expect(screen.getByText("最近测试通过: 1")).toBeInTheDocument();
-    expect(screen.getByText("最近测试未通过: 1")).toBeInTheDocument();
+    const passedCard = screen.getByText("最近测试通过").closest("[data-tone]") as HTMLElement;
+    const failedCard = screen.getByText("最近测试未通过").closest("[data-tone]") as HTMLElement;
+    expect(within(passedCard).getByText("1")).toBeInTheDocument();
+    expect(within(failedCard).getByText("1")).toBeInTheDocument();
     const cards = screen.getAllByLabelText(/^节点卡片 /);
     expect(cards.map((card) => card.getAttribute("aria-label"))).toEqual([
       "节点卡片 node-c-failed",
@@ -1426,7 +1451,7 @@ describe("NodesPage", () => {
     }
   });
 
-  it("节点页提供 Fleet Doctor 入口并展示诊断结果", async () => {
+  it("节点页提供诊断服务器入口并展示诊断结果", async () => {
     const user = userEvent.setup();
 
     render(
@@ -1435,10 +1460,10 @@ describe("NodesPage", () => {
       </MemoryRouter>
     );
 
-    await clickNodeMenuItem(user, screen.getByLabelText("节点卡片 node-prod-1"), "node-prod-1", /Fleet Doctor/);
+    await clickNodeMenuItem(user, screen.getByLabelText("节点卡片 node-prod-1"), "node-prod-1", /诊断服务器/);
 
     expect(runNodeDoctorMock).toHaveBeenCalledWith("test-token", 1, { signal: expect.any(AbortSignal) });
-    expect(await screen.findByRole("dialog", { name: /SSH Fleet Doctor/ })).toBeInTheDocument();
+    expect(await screen.findByRole("dialog", { name: /诊断服务器 —/ })).toBeInTheDocument();
     await waitFor(() => {
       expect(screen.getByText("SSH 认证失败")).toBeInTheDocument();
     });
@@ -1503,13 +1528,13 @@ describe("NodesPage", () => {
     const row = within(prodRow);
 
     expect(
-      row.getByRole("button", { name: /测试节点 node-prod-1 连接/ })
+      row.getByRole("button", { name: /测试连接：node-prod-1/ })
     ).toBeInTheDocument();
     expect(
-      row.getByRole("link", { name: /查看节点 node-prod-1 日志/ })
+      row.getByRole("link", { name: /查看日志：node-prod-1/ })
     ).toBeInTheDocument();
     expect(
-      row.getByRole("button", { name: /手动备份/ })
+      row.getByRole("button", { name: "创建备份任务：node-prod-1" })
     ).toBeInTheDocument();
 
     const overflowTrigger = row.getByRole("button", {
@@ -1518,7 +1543,7 @@ describe("NodesPage", () => {
     expect(overflowTrigger).toBeInTheDocument();
 
     expect(
-      row.queryByRole("button", { name: /运行节点 node-prod-1 Fleet Doctor/ })
+      row.queryByRole("button", { name: /诊断服务器/ })
     ).not.toBeInTheDocument();
     expect(
       row.queryByRole("button", { name: /删除节点 node-prod-1/ })
@@ -1527,7 +1552,7 @@ describe("NodesPage", () => {
     await user.click(overflowTrigger);
 
     expect(
-      screen.getByRole("menuitem", { name: /Fleet Doctor/ })
+      screen.getByRole("menuitem", { name: /诊断服务器/ })
     ).toBeInTheDocument();
     expect(
       screen.getByRole("menuitem", { name: /Web 终端/ })
@@ -1546,7 +1571,7 @@ describe("NodesPage", () => {
     ).toBeInTheDocument();
   });
 
-  it("桌面行更多菜单的 Fleet Doctor 菜单项触发诊断并打开结果对话框", async () => {
+  it("桌面行更多菜单的诊断服务器菜单项触发诊断并打开结果对话框", async () => {
     const user = userEvent.setup();
     window.localStorage.setItem("xirang.nodes.view", JSON.stringify("list"));
     createContext();
@@ -1565,10 +1590,10 @@ describe("NodesPage", () => {
     });
 
     await user.click(overflowTrigger);
-    await user.click(screen.getByRole("menuitem", { name: /Fleet Doctor/ }));
+    await user.click(screen.getByRole("menuitem", { name: /诊断服务器/ }));
 
     expect(runNodeDoctorMock).toHaveBeenCalledWith("test-token", 1, { signal: expect.any(AbortSignal) });
-    expect(await screen.findByRole("dialog", { name: /SSH Fleet Doctor/ })).toBeInTheDocument();
+    expect(await screen.findByRole("dialog", { name: /诊断服务器 —/ })).toBeInTheDocument();
   });
 
   it("桌面行更多菜单的删除菜单项触发确认流程并删除节点", async () => {
@@ -1593,7 +1618,7 @@ describe("NodesPage", () => {
     await user.click(overflowTrigger);
     await user.click(screen.getByRole("menuitem", { name: /删除节点/ }));
 
-    expect(confirmMock).toHaveBeenCalled();
+    expect(confirmMock).toHaveBeenCalledWith(expect.objectContaining({ tone: "destructive" }));
     await waitFor(() => {
       expect(deleteNodeMock).toHaveBeenCalledWith(1, expect.any(Function));
     });
@@ -1619,7 +1644,7 @@ describe("NodesPage", () => {
       await clickNodeMenuItem(user, card, "node-prod-1", /删除节点/);
     } else {
       await user.click(other);
-      await user.click(screen.getByRole("button", { name: /批量/ }));
+      await user.click(screen.getByRole("button", { name: "批量 (2)" }));
       await user.click(await screen.findByRole("menuitem", { name: "删除 (2)" }));
     }
 
@@ -1670,8 +1695,39 @@ describe("NodesPage", () => {
     expect(region).toHaveAttribute("tabindex", "0");
     expect(within(region).getByRole("table")).toBeInTheDocument();
     const row = within(within(region).getByRole("link", { name: "node-prod-1" }).closest("tr") as HTMLElement);
-    expect(row.getByRole("button", { name: "紧急备份" })).toBeInTheDocument();
-    expect(row.getByRole("button", { name: "手动备份" })).toBeInTheDocument();
+    const testBtn = row.getByRole("button", { name: "测试连接：node-prod-1" });
+    const backupBtn = row.getByRole("button", { name: "创建备份任务：node-prod-1" });
+    const emergencyBtn = row.getByRole("button", { name: "紧急备份（批量触发）" });
+    expect(emergencyBtn).toHaveTextContent(/^紧急备份$/);
+    expect(emergencyBtn).toHaveAttribute("title", "批量执行此节点符合条件的策略备份任务");
+
+    const logsLink = row.getByRole("link", { name: "查看日志：node-prod-1" });
+    const editBtn = row.getByRole("button", { name: "编辑节点：node-prod-1" });
+    const moreBtn = row.getByRole("button", { name: "节点 node-prod-1 更多操作" });
+    expect(logsLink).toHaveAttribute("title", "查看日志");
+    expect(logsLink).toHaveTextContent(/^$/);
+    expect(editBtn).toHaveAttribute("title", "编辑节点");
+    expect(editBtn).toHaveTextContent(/^$/);
+    expect(moreBtn).toHaveAttribute("title", "更多操作");
+
+    const textGroup = testBtn.parentElement as HTMLElement;
+    const iconGroup = logsLink.parentElement as HTMLElement;
+    expect(textGroup).toBe(backupBtn.parentElement);
+    expect(textGroup).toBe(emergencyBtn.parentElement);
+    expect(iconGroup).toBe(editBtn.parentElement);
+    expect(iconGroup).toBe(moreBtn.parentElement);
+    expect(textGroup).not.toBe(iconGroup);
+
+    const actionsWrapper = textGroup.parentElement as HTMLElement;
+    expect(actionsWrapper).toBe(iconGroup.parentElement);
+    expect(actionsWrapper).toHaveClass("flex-wrap", "justify-end", "min-w-[17.75rem]");
+    expect(textGroup).not.toHaveClass("border-t");
+    expect(iconGroup).not.toHaveClass("border-t");
+
+    const card = within(screen.getByLabelText("节点卡片 node-prod-1"));
+    expect(card.getByRole("button", { name: "紧急备份（批量触发）" })).toHaveTextContent(/^紧急备份（批量触发）$/);
+    expect(card.getByRole("link", { name: "查看日志：node-prod-1" })).toHaveTextContent(/^查看日志$/);
+    expect(card.getByRole("button", { name: "编辑节点：node-prod-1" })).toHaveTextContent(/^编辑节点$/);
   });
 
   it("从卡片更多菜单打开 Web 终端与 Doctor，关闭后回焦到该菜单触发按钮", async () => {
@@ -1689,10 +1745,10 @@ describe("NodesPage", () => {
     await waitFor(() => expect(screen.queryByRole("dialog", { name: /Web 终端/ })).not.toBeInTheDocument());
     await waitFor(() => expect(trigger).toHaveFocus());
 
-    await clickNodeMenuItem(user, card, "node-prod-1", /Fleet Doctor/);
-    expect(await screen.findByRole("dialog", { name: /SSH Fleet Doctor/ })).toBeInTheDocument();
+    await clickNodeMenuItem(user, card, "node-prod-1", /诊断服务器/);
+    expect(await screen.findByRole("dialog", { name: /诊断服务器 —/ })).toBeInTheDocument();
     await user.keyboard("{Escape}");
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: /SSH Fleet Doctor/ })).not.toBeInTheDocument());
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: /诊断服务器 —/ })).not.toBeInTheDocument());
     await waitFor(() => expect(trigger).toHaveFocus());
   });
 
@@ -1764,12 +1820,12 @@ describe("NodesPage", () => {
       renderNodesPage();
 
       const card = screen.getByLabelText("节点卡片 node-prod-1");
-      await clickNodeMenuItem(user, card, "node-prod-1", /Fleet Doctor/);
-      expect(await screen.findByRole("dialog", { name: /SSH Fleet Doctor/ })).toBeInTheDocument();
+      await clickNodeMenuItem(user, card, "node-prod-1", /诊断服务器/);
+      expect(await screen.findByRole("dialog", { name: /诊断服务器 —/ })).toBeInTheDocument();
 
       isVisible = (element) => element.closest("[data-node-actions-trigger]") === null;
       await user.keyboard("{Escape}");
-      await waitFor(() => expect(screen.queryByRole("dialog", { name: /SSH Fleet Doctor/ })).not.toBeInTheDocument());
+      await waitFor(() => expect(screen.queryByRole("dialog", { name: /诊断服务器 —/ })).not.toBeInTheDocument());
       await waitFor(() => expectInventoryRegionFocused(card));
     });
 
@@ -1918,7 +1974,7 @@ describe("NodesPage", () => {
 
     expect(confirmMock).toHaveBeenCalledWith({
       title: "紧急备份确认",
-      description: "确认对节点 node-prod-1 执行紧急备份？将立即触发该节点关联的所有备份策略。",
+      description: "确认批量执行节点 node-prod-1 符合条件的策略备份任务？仅触发任务，不代表备份已完成。",
     });
     expect(useStepUpActionMock).toHaveBeenCalledWith(
       STEP_UP_ACTIONS.taskManualTrigger,
@@ -1955,7 +2011,7 @@ describe("NodesPage", () => {
     expect(grantOrders[0]).toBeLessThan(grantOrders[1]);
     expect(grantOrders[1]).toBeLessThan(grantOrders[2]);
     expect(grantOrders[2]).toBeLessThan(submitOrder);
-    expect(toastSuccessMock).toHaveBeenCalledWith("紧急备份已触发：3 个任务已启动。");
+    expect(toastSuccessMock).toHaveBeenCalledWith("紧急备份已触发 3 个策略备份任务。");
     expect(toastErrorMock).not.toHaveBeenCalled();
   });
 
@@ -1978,7 +2034,8 @@ describe("NodesPage", () => {
     expect(grantMock).not.toHaveBeenCalled();
     expect(emergencyBackupMock).toHaveBeenCalledTimes(1);
     expect(emergencyBackupMock).toHaveBeenCalledWith("test-token", 1, EMERGENCY_PROOF);
-    expect(toastSuccessMock).toHaveBeenCalledWith("紧急备份已触发：0 个任务已启动。");
+    expect(toastInfoMock).toHaveBeenCalledWith("未触发任何策略备份任务（此节点当前没有符合条件的任务）。");
+    expect(toastSuccessMock).not.toHaveBeenCalled();
     expect(toastErrorMock).not.toHaveBeenCalled();
   });
 
@@ -2083,7 +2140,7 @@ describe("NodesPage", () => {
 
     renderNodesPage();
     const card = screen.getByLabelText("节点卡片 node-prod-1");
-    const button = within(card).getByRole("button", { name: "紧急备份" });
+    const button = within(card).getByRole("button", { name: "紧急备份（批量触发）" });
     await user.click(button);
     await user.click(button);
 
@@ -2111,12 +2168,35 @@ describe("NodesPage", () => {
 
     await waitFor(() => {
       expect(toastErrorMock).toHaveBeenCalledWith(
-        "紧急备份已触发：1 个任务已启动。 task 20: executor failed | task 11: skipped",
+        "紧急备份部分错误：已触发 1 个任务，2 项错误。 task 20: executor failed | task 11: skipped",
       );
     });
     expect(toastSuccessMock).not.toHaveBeenCalled();
     expect(emergencyBackupMock).toHaveBeenCalledTimes(1);
     expect(getTasksMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("紧急备份零受理且存在错误时报告失败而非部分成功", async () => {
+    const user = userEvent.setup();
+    getTasksMock.mockResolvedValue(emergencyInventory());
+    grantMock.mockResolvedValue({ id: 1, status: "active" });
+    emergencyBackupMock.mockResolvedValue({
+      triggered: 0,
+      taskIds: [],
+      errors: ["task 20: executor failed", "task 11: skipped"],
+    });
+    createContext();
+
+    renderNodesPage();
+    await clickNodeEmergency(user);
+
+    await waitFor(() => {
+      expect(toastErrorMock).toHaveBeenCalledWith(
+        "紧急备份失败：0 个任务已触发，2 项错误。 task 20: executor failed | task 11: skipped",
+      );
+    });
+    expect(toastSuccessMock).not.toHaveBeenCalled();
+    expect(toastInfoMock).not.toHaveBeenCalled();
   });
 
   it("紧急备份失败后不自动重放库存、授权或提交", async () => {
@@ -2139,7 +2219,7 @@ describe("NodesPage", () => {
   });
 
   function mobileNodeCard(name: string) {
-    const grid = document.querySelector(".space-y-3.p-2.md\\:hidden");
+    const grid = document.querySelector("[data-mobile-nodes-grid]");
     if (!(grid instanceof HTMLElement)) {
       throw new Error("未找到移动端节点卡片");
     }
@@ -2159,7 +2239,7 @@ describe("NodesPage", () => {
   ) {
     const scope = within(card);
     const operate = role !== "viewer";
-    for (const name of [/测试节点 node-prod-1 连接/, "手动备份", "紧急备份"] as const) {
+    for (const name of [/测试连接：node-prod-1/, "创建备份任务：node-prod-1", "紧急备份（批量触发）"] as const) {
       const button = scope.queryByRole("button", { name });
       if (operate) {
         expect(button).toBeInTheDocument();
@@ -2167,7 +2247,13 @@ describe("NodesPage", () => {
         expect(button).not.toBeInTheDocument();
       }
     }
-    for (const name of [/运行节点 node-prod-1 Fleet Doctor/, /浏览节点 node-prod-1 文件/, /编辑节点 node-prod-1/, /删除节点 node-prod-1/, /打开节点 node-prod-1 Web 终端/, "迁移"]) {
+    const directEdit = scope.queryByRole("button", { name: /编辑节点：node-prod-1/ });
+    if (role === "admin") {
+      expect(directEdit).toBeInTheDocument();
+    } else {
+      expect(directEdit).not.toBeInTheDocument();
+    }
+    for (const name of [/诊断服务器/, /浏览节点 node-prod-1 文件/, /删除节点 node-prod-1/, /打开节点 node-prod-1 Web 终端/, "迁移"]) {
       expect(scope.queryByRole("button", { name })).not.toBeInTheDocument();
     }
     const trigger = scope.queryByRole("button", { name: "节点 node-prod-1 更多操作" });
@@ -2177,7 +2263,7 @@ describe("NodesPage", () => {
     }
     expect(trigger).toBeInTheDocument();
     await user.click(trigger as HTMLElement);
-    expect(await screen.findByRole("menuitem", { name: /Fleet Doctor/ })).toBeInTheDocument();
+    expect(await screen.findByRole("menuitem", { name: /诊断服务器/ })).toBeInTheDocument();
     expect(screen.getByRole("menuitem", { name: /文件浏览/ })).toBeInTheDocument();
     for (const name of [/Web 终端/, /编辑节点/, /迁移/, /删除节点/]) {
       if (role === "admin") {
@@ -2187,7 +2273,7 @@ describe("NodesPage", () => {
       }
     }
     await user.keyboard("{Escape}");
-    await waitFor(() => expect(screen.queryByRole("menuitem", { name: /Fleet Doctor/ })).not.toBeInTheDocument());
+    await waitFor(() => expect(screen.queryByRole("menuitem", { name: /诊断服务器/ })).not.toBeInTheDocument());
   }
 
   it("管理员在桌面和移动端卡片使用同一套直出操作与更多菜单", async () => {
@@ -2214,7 +2300,7 @@ describe("NodesPage", () => {
     await expectCardActions(user, screen.getByLabelText("节点卡片 node-prod-1"), "operator");
     await expectCardActions(user, mobileNodeCard("node-prod-1"), "operator");
     expect(screen.queryByRole("button", { name: "新增节点" })).not.toBeInTheDocument();
-    expect(screen.getAllByRole("link", { name: /查看节点 node-prod-1 日志/ }).length).toBeGreaterThan(0);
+    expect(screen.getAllByRole("link", { name: /查看日志：node-prod-1/ }).length).toBeGreaterThan(0);
 
     await user.click(screen.getByRole("button", { name: "更多" }));
     expect(screen.queryByRole("menuitem", { name: /CSV 导入/ })).not.toBeInTheDocument();
@@ -2226,11 +2312,11 @@ describe("NodesPage", () => {
     expect(screen.queryByRole("menuitem", { name: /删除/ })).not.toBeInTheDocument();
     await user.keyboard("{Escape}");
 
-    await user.click(desktopCard.getByRole("button", { name: /测试节点 node-prod-1 连接/ }));
+    await user.click(desktopCard.getByRole("button", { name: /测试连接：node-prod-1/ }));
     await waitFor(() => {
       expect(testNodeConnection).toHaveBeenCalledWith(1);
     });
-    await user.click(desktopCard.getByRole("button", { name: "紧急备份" }));
+    await user.click(desktopCard.getByRole("button", { name: "紧急备份（批量触发）" }));
     await waitFor(() => {
       expect(emergencyBackupMock).toHaveBeenCalledWith("test-token", 1, EMERGENCY_PROOF);
     });
@@ -2250,8 +2336,8 @@ describe("NodesPage", () => {
     const mobileCard = within(mobileNodeCard("node-prod-1"));
     await expectCardActions(user, screen.getByLabelText("节点卡片 node-prod-1"), "viewer");
     await expectCardActions(user, mobileNodeCard("node-prod-1"), "viewer");
-    expect(desktopCard.getByRole("link", { name: /查看节点 node-prod-1 日志/ })).toHaveAttribute("href", "/app/logs?node=node-prod-1");
-    expect(mobileCard.getByRole("link", { name: /查看节点 node-prod-1 日志/ })).toHaveAttribute("href", "/app/logs?node=node-prod-1");
+    expect(desktopCard.getByRole("link", { name: /查看日志：node-prod-1/ })).toHaveAttribute("href", "/app/logs?node=node-prod-1");
+    expect(mobileCard.getByRole("link", { name: /查看日志：node-prod-1/ })).toHaveAttribute("href", "/app/logs?node=node-prod-1");
     expect(screen.queryByRole("button", { name: "新增节点" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /删除 \(0\)/ })).not.toBeInTheDocument();
 
@@ -2260,14 +2346,14 @@ describe("NodesPage", () => {
     expect(screen.getByRole("menuitem", { name: /下载模板/ })).toBeInTheDocument();
     expect(screen.getByRole("menuitem", { name: /导出节点/ })).toBeInTheDocument();
     await user.keyboard("{Escape}");
-    expect(screen.getByRole("button", { name: "模板" })).toBeInTheDocument();
 
-    await user.click(screen.getByRole("button", { name: "批量" }));
-    expect(screen.queryByRole("menuitem", { name: /批量执行命令/ })).not.toBeInTheDocument();
-    expect(screen.queryByRole("menuitem", { name: /删除/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^批量/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("checkbox", { name: "全选当前页可见节点" })).not.toBeInTheDocument();
+    expect(desktopCard.queryByRole("checkbox", { name: "选择节点 node-prod-1" })).not.toBeInTheDocument();
+    expect(mobileCard.queryByRole("checkbox", { name: "选择节点 node-prod-1" })).not.toBeInTheDocument();
   });
 
-  it("桌面列表里操作员保留诊断和文件浏览，只读用户不显示更多操作", async () => {
+  it("桌面列表里操作员保留诊断和文件浏览，只读用户不显示更多操作与选择列", async () => {
     const user = userEvent.setup();
     window.localStorage.setItem("xirang.nodes.view", JSON.stringify("list"));
     authRef.current.role = "operator";
@@ -2276,12 +2362,15 @@ describe("NodesPage", () => {
     const view = renderNodesPage();
     const table = screen.getByRole("table");
     const row = within(within(table).getByRole("link", { name: "node-prod-1" }).closest("tr") as HTMLElement);
-    expect(row.getByRole("button", { name: /测试节点 node-prod-1 连接/ })).toBeInTheDocument();
-    expect(row.getByRole("button", { name: "手动备份" })).toBeInTheDocument();
+    expect(within(table).getByRole("checkbox", { name: "全选当前页可见节点" })).toBeInTheDocument();
+    expect(row.getByRole("checkbox", { name: "选择节点 node-prod-1" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "批量" })).toBeInTheDocument();
+    expect(row.getByRole("button", { name: /测试连接：node-prod-1/ })).toBeInTheDocument();
+    expect(row.getByRole("button", { name: "创建备份任务：node-prod-1" })).toBeInTheDocument();
     expect(row.queryByRole("button", { name: /打开节点 node-prod-1 Web 终端/ })).not.toBeInTheDocument();
 
     await user.click(row.getByRole("button", { name: /节点 node-prod-1 更多操作/ }));
-    expect(screen.getByRole("menuitem", { name: /Fleet Doctor/ })).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: /诊断服务器/ })).toBeInTheDocument();
     expect(screen.getByRole("menuitem", { name: /文件浏览/ })).toBeInTheDocument();
     expect(screen.queryByRole("menuitem", { name: /Web 终端/ })).not.toBeInTheDocument();
     expect(screen.queryByRole("menuitem", { name: /编辑节点/ })).not.toBeInTheDocument();
@@ -2294,11 +2383,18 @@ describe("NodesPage", () => {
         <NodesPage />
       </MemoryRouter>,
     );
-    const viewerRow = within(within(screen.getByRole("table")).getByRole("link", { name: "node-prod-1" }).closest("tr") as HTMLElement);
-    expect(viewerRow.queryByRole("button", { name: /测试节点 node-prod-1 连接/ })).not.toBeInTheDocument();
-    expect(viewerRow.queryByRole("button", { name: "手动备份" })).not.toBeInTheDocument();
+    const viewerTable = screen.getByRole("table");
+    const viewerRow = within(within(viewerTable).getByRole("link", { name: "node-prod-1" }).closest("tr") as HTMLElement);
+    expect(screen.queryByRole("button", { name: /^批量/ })).not.toBeInTheDocument();
+    expect(within(viewerTable).queryByRole("checkbox", { name: "全选当前页可见节点" })).not.toBeInTheDocument();
+    expect(viewerRow.queryByRole("checkbox", { name: "选择节点 node-prod-1" })).not.toBeInTheDocument();
+    expect(viewerRow.queryByRole("button", { name: /测试连接：node-prod-1/ })).not.toBeInTheDocument();
+    expect(viewerRow.queryByRole("button", { name: "创建备份任务：node-prod-1" })).not.toBeInTheDocument();
     expect(viewerRow.queryByRole("button", { name: /节点 node-prod-1 更多操作/ })).not.toBeInTheDocument();
-    expect(viewerRow.getByRole("link", { name: /查看节点 node-prod-1 日志/ })).toBeInTheDocument();
+    const viewerLogs = viewerRow.getByRole("link", { name: "查看日志：node-prod-1" });
+    expect(viewerLogs).toHaveAttribute("title", "查看日志");
+    expect(viewerLogs).toHaveTextContent(/^$/);
+    expect(viewerLogs.parentElement?.parentElement).not.toHaveClass("min-w-[17.75rem]");
   });
 
   it("删除确认期间降级后不再删除", async () => {
@@ -2341,7 +2437,7 @@ describe("NodesPage", () => {
     createContext({ testNodeConnection });
 
     const view = renderNodesPage();
-    await user.click(screen.getAllByRole("button", { name: "测试节点 node-prod-1 连接" })[0]);
+    await user.click(screen.getAllByRole("button", { name: "测试连接：node-prod-1" })[0]);
     await user.click(await screen.findByRole("button", { name: "信任并重试" }));
     await waitFor(() => {
       expect(trustNodeHostKeyMock).toHaveBeenCalledTimes(1);
@@ -2378,7 +2474,7 @@ describe("NodesPage", () => {
     createContext({ testNodeConnection });
 
     renderNodesPage();
-    await user.click(screen.getAllByRole("button", { name: "测试节点 node-prod-1 连接" })[0]);
+    await user.click(screen.getAllByRole("button", { name: "测试连接：node-prod-1" })[0]);
     await user.click(await screen.findByRole("button", { name: "信任并重试" }));
     await waitFor(() => {
       expect(trustNodeHostKeyMock).toHaveBeenCalledTimes(1);
@@ -2479,6 +2575,132 @@ describe("NodesPage", () => {
     expect(toastErrorMock).not.toHaveBeenCalled();
   });
 
+  it("同一节点 500 失败后复测成功会替换旧错误提示，并在离开页面时清理提示", async () => {
+    const user = userEvent.setup();
+    const secondProbe = createDeferred<NodeConnectionProbeOutcome>();
+    const testNodeConnection = vi.fn()
+      .mockRejectedValueOnce(new ApiError(500, "连接测试失败：500"))
+      .mockReturnValueOnce(secondProbe.promise);
+    createContext({ testNodeConnection });
+
+    const view = renderNodesPage();
+    await user.click(screen.getAllByRole("button", { name: "测试连接：node-prod-1" })[0]);
+    await waitFor(() => {
+      expect(toastErrorMock).toHaveBeenCalledWith("连接测试失败：500");
+    });
+    const firstToastId = toastErrorMock.mock.results[0]?.value as string;
+    expect(firstToastId).toBe("toast-1");
+    expect(toastDismissMock).not.toHaveBeenCalled();
+
+    await user.click(screen.getAllByRole("button", { name: "测试连接：node-prod-1" })[0]);
+    expect(toastDismissMock).toHaveBeenCalledTimes(1);
+    expect(toastDismissMock).toHaveBeenCalledWith(firstToastId);
+    await act(async () => {
+      secondProbe.resolve({ ok: true, message: "连接成功" });
+    });
+    await waitFor(() => {
+      expect(toastSuccessMock).toHaveBeenCalledWith("node-prod-1：连接成功");
+    });
+    const secondToastId = toastSuccessMock.mock.results[0]?.value as string;
+    expect(secondToastId).toBe("toast-2");
+    expect(secondToastId).not.toBe(firstToastId);
+
+    toastDismissMock.mockClear();
+    view.unmount();
+    expect(toastDismissMock).toHaveBeenCalledTimes(1);
+    expect(toastDismissMock).toHaveBeenCalledWith(secondToastId);
+  });
+
+  it("不同节点的连接测试提示相互独立，离开页面时仅清理仍存在的节点测试提示", async () => {
+    const user = userEvent.setup();
+    const otherNode = revisedNode(REVISION_B, {
+      id: 2,
+      name: "node-dr-2",
+      host: "node-dr-2.example.com",
+      ip: "10.0.0.2",
+      address: "10.0.0.2",
+      tags: ["dr"],
+    });
+    const testNodeConnection = vi.fn((nodeId: number) =>
+      nodeId === 1
+        ? Promise.reject(new ApiError(500, "node 1 failed"))
+        : Promise.resolve({ ok: true, message: "连接成功" })
+    );
+    createContext({ nodes: [revisedNode(REVISION_A), otherNode], testNodeConnection });
+
+    const view = renderNodesPage();
+    await user.click(screen.getAllByRole("button", { name: "测试连接：node-prod-1" })[0]);
+    await waitFor(() => {
+      expect(toastErrorMock).toHaveBeenCalledWith("node 1 failed");
+    });
+    const node1ToastId = toastErrorMock.mock.results[0]?.value as string;
+
+    await user.click(screen.getAllByRole("button", { name: "测试连接：node-dr-2" })[0]);
+    await waitFor(() => {
+      expect(toastSuccessMock).toHaveBeenCalledWith("node-dr-2：连接成功");
+    });
+    const node2ToastId = toastSuccessMock.mock.results[0]?.value as string;
+    expect(node2ToastId).not.toBe(node1ToastId);
+    expect(toastDismissMock).not.toHaveBeenCalled();
+
+    view.unmount();
+    expect(toastDismissMock).toHaveBeenCalledTimes(2);
+    expect(toastDismissMock).toHaveBeenCalledWith(node1ToastId);
+    expect(toastDismissMock).toHaveBeenCalledWith(node2ToastId);
+  });
+
+  it("保存后自动测试被新测试取代时忽略迟到失败，卸载后也不再弹出迟到错误提示", async () => {
+    const user = userEvent.setup();
+    const postSaveProbe = createDeferred<NodeConnectionProbeOutcome>();
+    const lateAfterUnmount = createDeferred<NodeConnectionProbeOutcome>();
+    const updateNode = vi.fn()
+      .mockResolvedValueOnce({ id: 1, revision: REVISION_B })
+      .mockResolvedValueOnce({ id: 1, revision: REVISION_C });
+    const testNodeConnection = vi.fn()
+      .mockReturnValueOnce(postSaveProbe.promise)
+      .mockResolvedValueOnce({ ok: true, message: "连接成功" })
+      .mockReturnValueOnce(lateAfterUnmount.promise);
+    createContext({ nodes: [revisedNode(REVISION_A)], updateNode, testNodeConnection });
+
+    const view = renderNodesPage();
+    await clickNodeMenuItem(user, screen.getByLabelText("节点卡片 node-prod-1"), "node-prod-1", /编辑节点/);
+    await user.click(screen.getByRole("button", { name: "保存并测试" }));
+    await waitFor(() => {
+      expect(testNodeConnection).toHaveBeenCalledWith(1, { expectedRevision: REVISION_B });
+    });
+
+    // A subsequent save starts a newer probe that supersedes the in-flight post-save probe.
+    await clickNodeMenuItem(user, screen.getByLabelText("节点卡片 node-prod-1"), "node-prod-1", /编辑节点/);
+    await user.click(screen.getByRole("button", { name: "保存并测试" }));
+    await waitFor(() => {
+      expect(testNodeConnection).toHaveBeenCalledWith(1, { expectedRevision: REVISION_C });
+    });
+    await waitFor(() => {
+      expect(toastSuccessMock).toHaveBeenCalledWith("连接成功");
+    });
+    const probeCallIndex = toastSuccessMock.mock.calls.findIndex((args) => args[0] === "连接成功");
+    const successToastId = toastSuccessMock.mock.results[probeCallIndex]?.value as string;
+    expect(successToastId).toBe("toast-3");
+    await act(async () => {
+      postSaveProbe.reject(new ApiError(500, "stale post-save failure"));
+    });
+    expect(toastErrorMock).not.toHaveBeenCalled();
+    expect(screen.queryByText(/未取得本次测试结果/)).not.toBeInTheDocument();
+
+    // Starting a new test dismisses the previous probe's distinct ID; unmounting while in flight suppresses its late failure toast.
+    await user.click(screen.getAllByRole("button", { name: "测试连接：node-prod-1" })[0]);
+    await waitFor(() => expect(testNodeConnection).toHaveBeenCalledTimes(3));
+    expect(toastDismissMock).toHaveBeenCalledTimes(1);
+    expect(toastDismissMock).toHaveBeenCalledWith(successToastId);
+    toastDismissMock.mockClear();
+    view.unmount();
+    await act(async () => {
+      lateAfterUnmount.reject(new ApiError(500, "after unmount failure"));
+    });
+    expect(toastErrorMock).not.toHaveBeenCalled();
+    expect(toastDismissMock).not.toHaveBeenCalled();
+  });
+
   it("删除确认期间身份往返、换 token 或卸载后不再删除", async () => {
     const user = userEvent.setup();
     const deleteCases = [
@@ -2551,7 +2773,7 @@ describe("NodesPage", () => {
       createContext();
       const view = renderNodesPage();
       await user.click(screen.getAllByRole("checkbox", { name: "选择节点 node-prod-1" })[0]);
-      await user.click(screen.getByRole("button", { name: /批量/ }));
+      await user.click(screen.getByRole("button", { name: "批量 (1)" }));
       await user.click(screen.getByRole("menuitem", { name: "删除 (1)" }));
       await waitFor(() => {
         expect(confirmMock).toHaveBeenCalled();
@@ -2659,7 +2881,7 @@ describe("NodesPage", () => {
     });
     const view = renderNodesPage();
     await user.click(screen.getAllByRole("checkbox", { name: "选择节点 node-prod-1" })[0]);
-    await user.click(screen.getByRole("button", { name: /批量/ }));
+    await user.click(screen.getByRole("button", { name: "批量 (1)" }));
     await user.click(screen.getByRole("menuitem", { name: "批量执行命令 (1)" }));
     await user.click(await screen.findByRole("button", { name: "提交批量命令" }));
 
@@ -2671,16 +2893,16 @@ describe("NodesPage", () => {
     expect(screen.getByRole("dialog", { name: /批量执行结果/ })).toBeInTheDocument();
     expect(screen.getByText(/batch-77/)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "提交批量命令" })).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "导出", hidden: true })).toBeInTheDocument();
-    expect(screen.getAllByRole("link", { name: /查看节点 node-prod-1 日志/, hidden: true }).length).toBeGreaterThan(0);
+    expect(screen.getByRole("button", { name: "更多", hidden: true })).toBeInTheDocument();
+    expect(screen.getAllByRole("link", { name: /查看日志：node-prod-1/, hidden: true }).length).toBeGreaterThan(0);
 
     rerenderAuth(view, { role: "viewer", token: "next-token" });
     expect(screen.queryByRole("dialog", { name: /批量执行结果/ })).not.toBeInTheDocument();
     expect(getBatchStatusMock).not.toHaveBeenCalledWith("next-token", "batch-77");
   });
 
-  describe("Fleet Doctor 当前结果所有权", () => {
-    const doctorDialogName = /SSH Fleet Doctor/;
+  describe("诊断服务器当前结果所有权", () => {
+    const doctorDialogName = /诊断服务器 —/;
     const doctorResult = (nodeId: number, evidence: string) => ({
       nodeId,
       nodeName: `node-${nodeId}`,
@@ -2698,7 +2920,7 @@ describe("NodesPage", () => {
 
     async function openDoctorFromDesktopCard(user: ReturnType<typeof userEvent.setup>, nodeName: string) {
       const card = screen.getByLabelText(`节点卡片 ${nodeName}`);
-      await clickNodeMenuItem(user, card, nodeName, /Fleet Doctor/);
+      await clickNodeMenuItem(user, card, nodeName, /诊断服务器/);
       return screen.findByRole("dialog", { name: doctorDialogName });
     }
 
@@ -2836,7 +3058,7 @@ describe("NodesPage", () => {
         });
         await waitFor(() => expect(screen.queryByRole("dialog", { name: doctorDialogName })).not.toBeInTheDocument());
         const card = screen.getByLabelText("节点卡片 node-prod-1");
-        await clickNodeMenuItem(user, card, "node-prod-1", /Fleet Doctor/);
+        await clickNodeMenuItem(user, card, "node-prod-1", /诊断服务器/);
         expect(runNodeDoctorMock).toHaveBeenCalledTimes(1);
       } finally {
         act(() => {
@@ -2881,8 +3103,8 @@ describe("NodesPage", () => {
     });
   });
 
-  describe("Fleet Doctor 前往连接测试", () => {
-    const doctorDialogName = /SSH Fleet Doctor/;
+  describe("诊断服务器前往连接测试", () => {
+    const doctorDialogName = /诊断服务器 —/;
     let restoreRects: (() => void) | null = null;
     let scrollIntoViewMock: ReturnType<typeof vi.fn>;
 
@@ -2916,12 +3138,12 @@ describe("NodesPage", () => {
       renderNodesPage();
 
       const card = screen.getByLabelText("节点卡片 node-prod-1");
-      await clickNodeMenuItem(user, card, "node-prod-1", /Fleet Doctor/);
+      await clickNodeMenuItem(user, card, "node-prod-1", /诊断服务器/);
       const dialog = await screen.findByRole("dialog", { name: doctorDialogName });
       await user.click(within(dialog).getByRole("button", { name: "前往连接测试" }));
 
       await waitFor(() => expect(screen.queryByRole("dialog", { name: doctorDialogName })).not.toBeInTheDocument());
-      const target = within(card).getByRole("button", { name: "测试节点 node-prod-1 连接" });
+      const target = within(card).getByRole("button", { name: "测试连接：node-prod-1" });
       await waitFor(() => expect(target).toHaveFocus());
       expect(scrollIntoViewMock).toHaveBeenCalledWith({ block: "nearest" });
       expect(testNodeConnectionMock()).not.toHaveBeenCalled();
@@ -2938,7 +3160,7 @@ describe("NodesPage", () => {
 
       const mobileCard = screen.getByRole("article", { name: "node-prod-1" });
       expect(mobileCard.closest(".md\\:hidden")).not.toBeNull();
-      await clickNodeMenuItem(user, mobileCard, "node-prod-1", /Fleet Doctor/);
+      await clickNodeMenuItem(user, mobileCard, "node-prod-1", /诊断服务器/);
       const dialog = await screen.findByRole("dialog", { name: doctorDialogName });
       await user.click(within(dialog).getByRole("button", { name: "前往连接测试" }));
 
@@ -2959,11 +3181,11 @@ describe("NodesPage", () => {
       const table = screen.getByRole("table");
       const prodRow = within(table).getByRole("link", { name: "node-prod-1" }).closest("tr") as HTMLElement;
       await user.click(within(prodRow).getByRole("button", { name: /节点 node-prod-1 更多操作/ }));
-      await user.click(screen.getByRole("menuitem", { name: /Fleet Doctor/ }));
+      await user.click(screen.getByRole("menuitem", { name: /诊断服务器/ }));
       const dialog = await screen.findByRole("dialog", { name: doctorDialogName });
       await user.click(within(dialog).getByRole("button", { name: "前往连接测试" }));
 
-      const target = within(prodRow).getByRole("button", { name: "测试节点 node-prod-1 连接" });
+      const target = within(prodRow).getByRole("button", { name: "测试连接：node-prod-1" });
       await waitFor(() => expect(target).toHaveFocus());
       expect(testNodeConnectionMock()).not.toHaveBeenCalled();
     });
@@ -2974,7 +3196,7 @@ describe("NodesPage", () => {
       renderNodesPage();
 
       const card = screen.getByLabelText("节点卡片 node-prod-1");
-      await clickNodeMenuItem(user, card, "node-prod-1", /Fleet Doctor/);
+      await clickNodeMenuItem(user, card, "node-prod-1", /诊断服务器/);
       const dialog = await screen.findByRole("dialog", { name: doctorDialogName });
       expect(within(dialog).queryByText("当前视图中无法定位连接测试，请关闭此对话框后在节点列表中查找。")).not.toBeInTheDocument();
       await user.click(within(dialog).getByRole("button", { name: "前往连接测试" }));
@@ -2991,7 +3213,7 @@ describe("NodesPage", () => {
       const allNodes = nodesRef.current.nodes as Array<{ id: number }>;
 
       const card = screen.getByLabelText("节点卡片 node-prod-1");
-      await clickNodeMenuItem(user, card, "node-prod-1", /Fleet Doctor/);
+      await clickNodeMenuItem(user, card, "node-prod-1", /诊断服务器/);
       const dialog = await screen.findByRole("dialog", { name: doctorDialogName });
 
       createContext({ nodes: allNodes.filter((node) => node.id !== 1) });
@@ -3008,7 +3230,7 @@ describe("NodesPage", () => {
       renderNodesPage();
 
       const card = screen.getByLabelText("节点卡片 node-prod-1");
-      await clickNodeMenuItem(user, card, "node-prod-1", /Fleet Doctor/);
+      await clickNodeMenuItem(user, card, "node-prod-1", /诊断服务器/);
       const dialog = await screen.findByRole("dialog", { name: doctorDialogName });
       await user.click(within(dialog).getByRole("button", { name: "前往连接测试" }));
 
@@ -3029,13 +3251,154 @@ describe("NodesPage", () => {
       renderNodesPage();
 
       const card = screen.getByLabelText("节点卡片 node-prod-1");
-      await user.click(within(card).getByRole("button", { name: "测试节点 node-prod-1 连接" }));
-      await clickNodeMenuItem(user, card, "node-prod-1", /Fleet Doctor/);
+      await user.click(within(card).getByRole("button", { name: "测试连接：node-prod-1" }));
+      await clickNodeMenuItem(user, card, "node-prod-1", /诊断服务器/);
       const dialog = await screen.findByRole("dialog", { name: doctorDialogName });
       expect(within(dialog).getByRole("button", { name: "前往连接测试" })).toBeDisabled();
       await act(async () => {
         pendingTest.resolve({ ok: true, message: "连接成功" });
       });
     });
+  });
+
+  it("节点加载失败时统计显示 — 而非 0，且不再重复标题数字或当前筛选卡", () => {
+    createContext({ nodes: [], nodesError: "网络不可用", nodesLoaded: false });
+    renderNodesPage();
+
+    for (const label of ["节点总数", "最近测试通过", "最近测试未通过"]) {
+      const card = screen.getByText(label).closest("[data-tone]") as HTMLElement;
+      expect(within(card).getByText("—")).toBeInTheDocument();
+      expect(within(card).queryByText("0")).not.toBeInTheDocument();
+    }
+    expect(screen.queryByText("当前筛选 / 选择")).not.toBeInTheDocument();
+    expect(screen.queryByText(/当前筛选\s+\d+\s*\/\s*\d+\s*个节点/)).not.toBeInTheDocument();
+    expect(screen.queryByText("覆盖全部资产主机")).not.toBeInTheDocument();
+  });
+
+  it("节点筛选计数在初始加载时隐藏，真实空列表保留 0 / 0，后台刷新保留原数字", () => {
+    createContext({ nodes: [], nodesLoading: true, nodesLoaded: false, nodesError: null });
+    const view = renderNodesPage();
+    expect(screen.queryByText(/当前筛选\s+\d+\s*\/\s*\d+\s*个节点/)).not.toBeInTheDocument();
+
+    createContext({ nodes: [], nodesLoading: false, nodesLoaded: true, nodesError: null });
+    view.rerender(
+      <MemoryRouter>
+        <NodesPage />
+      </MemoryRouter>,
+    );
+    expect(screen.getByText("当前筛选 0 / 0 个节点")).toBeInTheDocument();
+
+    createContext({ nodesLoading: true, nodesLoaded: true, nodesError: null });
+    view.rerender(
+      <MemoryRouter>
+        <NodesPage />
+      </MemoryRouter>,
+    );
+    expect(screen.getByText("当前筛选 2 / 2 个节点")).toBeInTheDocument();
+
+    createContext({ nodesLoading: false, nodesLoaded: true, nodesError: "网络抖动" });
+    view.rerender(
+      <MemoryRouter>
+        <NodesPage />
+      </MemoryRouter>,
+    );
+    expect(screen.getByText("当前筛选 2 / 2 个节点")).toBeInTheDocument();
+  });
+
+  it("节点卡创建备份位于紧急备份前且允许换行，移动端批量删除仅在选中后出现并带 destructive 确认", async () => {
+    const user = userEvent.setup();
+    createContext();
+    renderNodesPage();
+
+    const card = screen.getByLabelText("节点卡片 node-prod-1");
+    const manualBtn = within(card).getByRole("button", { name: "创建备份任务：node-prod-1" });
+    const emergencyBtn = within(card).getByRole("button", { name: "紧急备份（批量触发）" });
+    expect(manualBtn.compareDocumentPosition(emergencyBtn) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(manualBtn.parentElement).toHaveClass("flex-wrap");
+
+    expect(screen.queryByRole("button", { name: /删除 \(/ })).not.toBeInTheDocument();
+    await user.click(within(card).getByRole("checkbox", { name: "选择节点 node-prod-1" }));
+
+    const mobileBulkDelete = screen.getByRole("button", { name: "删除 (1)" });
+    await user.click(mobileBulkDelete);
+    expect(confirmMock).toHaveBeenCalledWith(expect.objectContaining({ tone: "destructive" }));
+  });
+
+  it("创建备份只带上所点节点打开任务表单，每次点击签发一次性意图", async () => {
+    const user = userEvent.setup();
+    createContext();
+    renderNodesPage();
+
+    const secondCard = within(screen.getByLabelText("节点卡片 node-dr-2"));
+    await user.click(secondCard.getByRole("button", { name: "创建备份任务：node-dr-2" }));
+
+    expect(navigateMock).toHaveBeenCalledExactlyOnceWith("/app/tasks", {
+      state: { openCreateTask: true, nodeBackupIntent: expect.any(String) },
+    });
+    const { nodeBackupIntent } = navigateMock.mock.calls[0][1].state;
+    expect(consumeNodeBackupIntent(nodeBackupIntent)).toEqual({ nodeId: 2 });
+    expect(consumeNodeBackupIntent(nodeBackupIntent)).toBeNull();
+  });
+
+  it("列表加载失败时不显示空表格或“还没有节点”", () => {
+    window.localStorage.setItem("xirang.nodes.view", JSON.stringify("list"));
+    createContext({ nodes: [], nodesError: "网络不可用", nodesLoaded: false });
+    renderNodesPage();
+    expect(within(screen.getByRole("alert")).getByRole("button", { name: "重试" })).toBeInTheDocument();
+    expect(screen.queryByRole("table")).not.toBeInTheDocument();
+    expect(screen.queryByText(/还没有节点/)).not.toBeInTheDocument();
+  });
+
+  it("管理员直出编辑按钮可直接打开编辑弹窗，关闭后回焦到直出编辑按钮", async () => {
+    const user = userEvent.setup();
+    createContext();
+    renderNodesPage();
+
+    const card = screen.getByLabelText("节点卡片 node-prod-1");
+    const editButton = within(card).getByRole("button", { name: "编辑节点：node-prod-1" });
+    await user.click(editButton);
+    expect(await screen.findByRole("dialog", { name: "编辑节点 - node-prod-1" })).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Close editor" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "编辑节点 - node-prod-1" })).not.toBeInTheDocument());
+    await waitFor(() => expect(editButton).toHaveFocus());
+  });
+
+  it("按 volumeNodeId 精确绕过残留关键词/状态/标签筛选与重名节点，不自动打开 Docker 扫描且可退出", async () => {
+    const user = userEvent.setup();
+    const originalSearchParams = searchParamsRef.current;
+    try {
+      searchParamsRef.current = new URLSearchParams("volumeNodeId=2");
+      window.localStorage.setItem("xirang.nodes.keyword", JSON.stringify("no-match"));
+      window.localStorage.setItem("xirang.nodes.status", JSON.stringify("offline"));
+      window.localStorage.setItem("xirang.nodes.tag", JSON.stringify("missing-tag"));
+      createContext({
+        nodes: [
+          revisedNode("rev-1", { id: 1, name: "dup-host", status: "online", tags: ["prod"] }),
+          revisedNode("rev-2", { id: 2, name: "dup-host", status: "online", tags: ["dr"] }),
+        ],
+      });
+      const view = renderNodesPage();
+
+      expect(screen.getByRole("status")).toHaveTextContent("已定位节点 #2");
+      const card = screen.getByLabelText("节点卡片 dup-host");
+      expect(within(card).getByRole("button", { name: "编辑节点：dup-host" })).toHaveAttribute("data-node-edit-trigger", "2");
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+      await user.click(screen.getByRole("button", { name: "显示全部节点" }));
+      expect(setSearchParamsMock).toHaveBeenCalledWith(expect.any(Function), { replace: true });
+      const updater = setSearchParamsMock.mock.calls.at(-1)?.[0] as (prev: URLSearchParams) => URLSearchParams;
+      searchParamsRef.current = updater(searchParamsRef.current);
+      expect(searchParamsRef.current.has("volumeNodeId")).toBe(false);
+      view.rerender(
+        <MemoryRouter>
+          <NodesPage />
+        </MemoryRouter>,
+      );
+      expect(screen.queryByText("已定位节点 #2")).not.toBeInTheDocument();
+      expect(screen.queryByLabelText("节点卡片 dup-host")).not.toBeInTheDocument();
+    } finally {
+      searchParamsRef.current = originalSearchParams;
+    }
   });
 });

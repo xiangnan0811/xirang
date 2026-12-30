@@ -3,9 +3,9 @@ import { useTranslation } from "react-i18next";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { useSharedContext } from "@/context/shared-context.hooks";
 import { useAlertsContext } from "@/context/alerts-context.hooks";
-import { useIntegrationsContext } from "@/context/integrations-context.hooks";
 import { DeliveryStatsCard } from "@/pages/notifications-page.delivery-stats";
 import { AlertCenter } from "@/pages/notifications/alert-center";
+import { FailedDeliveries } from "@/pages/notifications/failed-deliveries";
 import { PageHero } from "@/components/ui/page-hero";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -15,7 +15,10 @@ import { apiClient } from "@/lib/api/client";
 import { getSeverityMeta } from "@/lib/status";
 import type { TaskFailureSummary } from "@/lib/api/tasks-api";
 import { getTaskFailureSummary } from "@/lib/api/task-failure-summary-api";
+import { useChannelInventory } from "@/hooks/use-channel-inventory";
 import { useNotificationContextOwner } from "@/hooks/use-notification-context-owner";
+import { useRecentDeliveryStats } from "@/hooks/use-recent-delivery-stats";
+import { failedDeliveriesHref, parseFailedDeliveries } from "@/lib/failed-deliveries";
 import { parseNotificationAlertTarget, readNotificationConfigReturn, withoutNotificationConfigReturn } from "@/lib/notification-config-context";
 import { NotificationConfigLinks } from "@/components/notification-config-links";
 import { GuidedRecoveryNotificationsCard } from "@/components/guided-recovery-notifications";
@@ -83,12 +86,9 @@ function NotificationsContent() {
   const canRetryDelivery = role === "admin";
   const { globalSearch, setGlobalSearch, refreshVersion } = useSharedContext();
   const { fetchAlertDeliveryStats } = useAlertsContext();
-  const { integrations, refreshIntegrations } = useIntegrationsContext();
+  const channels = useChannelInventory();
+  const deliveries = useRecentDeliveryStats();
   const recoveryNotifications = useGuidedRecoveryNotifications(token, role);
-
-  useEffect(() => {
-    void refreshIntegrations();
-  }, [refreshIntegrations]);
 
   const [searchParams] = useSearchParams();
   const parsedTarget = parseNotificationAlertTarget(searchParams.getAll("alert"));
@@ -126,6 +126,13 @@ function NotificationsContent() {
       state: withoutNotificationConfigReturn(navigationState),
     });
   }, [searchParams, navigate, location.pathname, location.hash, navigationState]);
+  const failedFilter = ownsRoute && owner.active ? parseFailedDeliveries(searchParams) : null;
+  const closeFailedDeliveries = () => {
+    const next = new URLSearchParams(searchParams);
+    for (const key of ["delivery", "hours", "integration_id"]) next.delete(key);
+    returnFocusRef.current = true;
+    void navigate({ pathname: location.pathname, search: next.toString(), hash: location.hash }, { state: navigationState });
+  };
   useEffect(() => {
     if (!returnFocusRef.current || parsedTarget !== null || !owner.active) return;
     returnFocusRef.current = false;
@@ -138,8 +145,8 @@ function NotificationsContent() {
   // 未读统计绑定当前请求代次。确认、解决、刷新、换身份或卸载都会让旧响应失效。
   const [alertStatsVersion, setAlertStatsVersion] = useState(0);
   const alertStatsRequestKey = useMemo(
-    () => ({ token, refreshVersion, alertStatsVersion }),
-    [token, refreshVersion, alertStatsVersion],
+    () => ({ token, epoch: owner.epoch, refreshVersion, alertStatsVersion }),
+    [token, owner.epoch, refreshVersion, alertStatsVersion],
   );
   const [alertStats, setAlertStats] = useState<
     | { key: typeof alertStatsRequestKey; status: "success"; data: AlertUnreadStats }
@@ -176,40 +183,13 @@ function NotificationsContent() {
     };
   }, [alertStatsRequestKey]);
 
-  // 投递重试统计
-  const [deliveryFailedCount, setDeliveryFailedCount] = useState<number | null>(null);
-  const [deliveryStatsError, setDeliveryStatsError] = useState(false);
-  useEffect(() => {
-    /* eslint-disable react-hooks/set-state-in-effect */
-    setDeliveryFailedCount(null);
-    setDeliveryStatsError(false);
-    /* eslint-enable react-hooks/set-state-in-effect */
-    if (!token) {
-      return;
-    }
-    let active = true;
-    fetchAlertDeliveryStats(24)
-      .then((stats) => {
-        if (!active) {
-          return;
-        }
-        setDeliveryFailedCount(stats.totalFailed);
-      })
-      .catch(() => {
-        if (!active) {
-          return;
-        }
-        setDeliveryStatsError(true);
-      });
-    return () => {
-      active = false;
-    };
-  }, [fetchAlertDeliveryStats, token, refreshVersion]);
+  const deliveryFailedCount = deliveries.stats?.totalFailed ?? null;
+  const deliveryStatsError = deliveries.status === "error";
 
   const [retryVersion, setRetryVersion] = useState(0);
   const requestKey = useMemo(
-    () => ({ token, refreshVersion, retryVersion }),
-    [token, refreshVersion, retryVersion],
+    () => ({ token, epoch: owner.epoch, refreshVersion, retryVersion }),
+    [token, owner.epoch, refreshVersion, retryVersion],
   );
   const [failureSummary, setFailureSummary] = useState<
     | { key: typeof requestKey; status: "success"; data: TaskFailureSummary }
@@ -297,9 +277,9 @@ function NotificationsContent() {
     alertStatsValue = alertStats.data;
   }
 
-  const alertStatsDescription = (successText: string, withRetry: boolean): ReactNode => {
+  const alertStatsDescription = (withRetry: boolean): ReactNode => {
     if (alertStatsPhase === "success") {
-      return <span className="block max-w-full break-words">{successText}</span>;
+      return undefined;
     }
     if (alertStatsPhase === "error") {
       return (
@@ -327,145 +307,158 @@ function NotificationsContent() {
       <span className="block max-w-full break-words">{t("notifications.alertStatsUnavailable")}</span>
     );
   };
-  const alertStatsHeroText =
-    alertStatsPhase === "success" && alertStatsValue
-      ? t("notifications.pendingAlertsMeta", { count: alertStatsValue.total })
-      : t(
-          alertStatsPhase === "error"
-            ? "notifications.alertStatsLoadFailed"
-            : alertStatsPhase === "unavailable"
-              ? "notifications.alertStatsUnavailable"
-              : "common.loading",
-        );
 
+  const { integrations } = channels;
+  const channelsKnown = channels.status === "success";
+  const channelsError = channels.status === "error";
   const activeIntegrations = integrations.filter((item) => item.enabled).length;
+  const channelsUnavailable = !token ? t("notifications.failedView.channelsUnavailable")
+    : t(channelsError ? "notifications.failedView.channelsLoadFailed" : "common.loading");
   const deliveryUnavailable = !token ? t("notifications.deliveryStatsUnavailable")
     : t(deliveryStatsError ? "notifications.deliveryStatsLoadFailed" : "common.loading");
+  const showRecoveryCard = recoveryNotifications.enabled && owner.active;
+  const pinRecoveryCard = showRecoveryCard && recoveryNotifications.unreadCount > 0;
+  const recoveryCard = showRecoveryCard ? (
+    <GuidedRecoveryNotificationsCard key="recovery-notifications" state={recoveryNotifications} />
+  ) : null;
+  const statCards = (
+    <StatCardsSection
+      key="stat-cards"
+      className="animate-slide-up [animation-delay:150ms] xl:grid-cols-5 [&>:last-child]:col-span-2 xl:[&>:last-child]:col-span-1"
+      compact
+      items={[
+        {
+          title: t("notifications.statOpenAlerts"),
+          value: alertStatsValue ? alertStatsValue.total : "—",
+          description: alertStatsDescription(true),
+          tone:
+            alertStatsPhase === "success"
+              ? "destructive"
+              : alertStatsPhase === "error"
+                ? "warning"
+                : undefined,
+        },
+        {
+          title: t("notifications.statCriticalAlerts"),
+          value: alertStatsValue ? alertStatsValue.critical : "—",
+          description: alertStatsDescription(false),
+          tone:
+            alertStatsPhase === "success" || alertStatsPhase === "error" ? "warning" : undefined,
+        },
+        {
+          title: t("notifications.statEnabledChannels"),
+          value: channelsKnown ? `${activeIntegrations}/${integrations.length}` : "—",
+          description: channelsKnown ? t("notifications.statEnabledChannelsDesc") : channelsError ? (
+            <span className="flex min-w-0 max-w-full flex-col items-start gap-2">
+              <span className="max-w-full break-words">{channelsUnavailable}</span>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="max-w-full"
+                aria-label={t("notifications.failedView.channelsRetry")}
+                onClick={channels.retry}
+              >
+                {t("common.retry")}
+              </Button>
+            </span>
+          ) : channelsUnavailable,
+          tone: channelsError || (channelsKnown && activeIntegrations === 0) ? "warning" : channelsKnown ? "success" : undefined,
+        },
+        {
+          title: t("notifications.statFailedTasks24h"),
+          value: failureSummaryValue,
+          description: failureSummaryDescription,
+          tone: failureSummaryPhase === "error" ? "warning" : failureSummaryPhase === "success" ? "info" : undefined,
+        },
+        {
+          title: t("notifications.statDeliveryFailed24h"),
+          value: deliveryFailedCount === null ? "—" : deliveryFailedCount,
+          href: deliveryFailedCount ? failedDeliveriesHref() : undefined,
+          description: deliveryFailedCount !== null ? (
+            <>
+              {t("notifications.statDeliveryFailed24hDesc")}
+              {deliveryFailedCount > 0 ? (
+                <span className="mt-1 block underline underline-offset-4">{t("notifications.failedView.open")}</span>
+              ) : null}
+            </>
+          ) : deliveryStatsError ? (
+            <span className="flex min-w-0 max-w-full flex-col items-start gap-2">
+              <span className="max-w-full break-words">{deliveryUnavailable}</span>
+              <span className="flex max-w-full flex-wrap items-center gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  aria-label={t("notifications.failedView.deliveryStatsRetry")}
+                  onClick={deliveries.retry}
+                >
+                  {t("common.retry")}
+                </Button>
+                {/* The failed list is a separate read and may still load. */}
+                <Link className="underline underline-offset-4" to={failedDeliveriesHref()}>
+                  {t("notifications.failedView.open")}
+                </Link>
+              </span>
+            </span>
+          ) : deliveryUnavailable,
+          tone:
+            deliveryFailedCount === null
+              ? deliveryStatsError
+                ? ("warning" as const)
+                : undefined
+              : deliveryFailedCount > 0
+                ? ("warning" as const)
+                : ("success" as const),
+        },
+      ]}
+    />
+  );
+  const alertCenter = token && owner.active ? (
+    <AlertCenter
+      // Keep the delivery owner mounted across target/list navigation; per-visit keys live inside AlertCenter.
+      key="alert-center"
+      sessionKey={alertTarget === null ? null : location.key}
+      token={token}
+      canWriteAlerts={canWriteAlerts}
+      canTriggerTasks={canTriggerTasks}
+      canRetryDelivery={canRetryDelivery}
+      integrations={integrations}
+      globalSearch={globalSearch}
+      setGlobalSearch={setGlobalSearch}
+      alertTarget={alertTarget}
+      onClearAlertTarget={clearAlertTarget}
+      onAlertMutated={refreshAlertStats}
+      refreshVersion={refreshVersion}
+    />
+  ) : null;
+  const deliveryStats = token ? (
+    <DeliveryStatsCard key={`delivery-stats:${owner.epoch}`} fetchAlertDeliveryStats={fetchAlertDeliveryStats} refreshVersion={refreshVersion} />
+  ) : null;
+  const failedPanel = token && failedFilter ? (
+    <FailedDeliveries
+      key={`failed-deliveries:${JSON.stringify([owner.epoch, role])}`}
+      token={token}
+      filter={failedFilter}
+      channels={integrations}
+      refreshVersion={refreshVersion}
+      onClose={closeFailedDeliveries}
+    />
+  ) : null;
+  // Keyed siblings keep the restore-results region mounted when async unread counts pin it above stats.
+  const sections = pinRecoveryCard
+    ? [recoveryCard, statCards, alertCenter, deliveryStats]
+    : [statCards, alertCenter, recoveryCard, deliveryStats];
 
   return (
     <div ref={pageRef} className="space-y-5 animate-fade-in">
       <PageHero
         title={t("notifications.pageTitle")}
-        subtitle={t("notifications.pageDesc")}
-        meta={
-          <>
-            <Badge
-              tone={
-                alertStatsPhase === "success" && alertStatsValue && alertStatsValue.total > 0
-                  ? "destructive"
-                  : alertStatsPhase === "error"
-                    ? "warning"
-                    : alertStatsPhase === "success"
-                      ? "success"
-                      : "neutral"
-              }
-            >
-              {alertStatsHeroText}
-            </Badge>
-            <Badge tone={activeIntegrations > 0 ? "success" : "warning"}>
-              {t("notifications.channelsMeta", {
-                active: activeIntegrations,
-                total: integrations.length || 0,
-              })}
-            </Badge>
-            <Badge
-              tone={
-                deliveryFailedCount === null
-                  ? deliveryStatsError
-                    ? "warning"
-                    : "neutral"
-                  : deliveryFailedCount > 0
-                    ? "warning"
-                    : "neutral"
-              }
-            >
-              {deliveryFailedCount === null
-                ? deliveryUnavailable
-                : t("notifications.deliveryFailedMeta", {
-                    count: deliveryFailedCount,
-                  })}
-            </Badge>
-          </>
-        }
+        actions={owner.active && role === "admin" ? <NotificationConfigLinks alertId={null} /> : undefined}
       />
 
-      <NotificationConfigLinks alertId={null} />
-
-      <StatCardsSection
-        className="animate-slide-up [animation-delay:150ms]"
-        compact
-        items={[
-          {
-            title: t("notifications.statOpenAlerts"),
-            value: alertStatsValue ? alertStatsValue.total : "—",
-            description: alertStatsDescription(t("notifications.statOpenAlertsDesc"), true),
-            tone:
-              alertStatsPhase === "success"
-                ? "destructive"
-                : alertStatsPhase === "error"
-                  ? "warning"
-                  : undefined,
-          },
-          {
-            title: t("notifications.statCriticalAlerts"),
-            value: alertStatsValue ? alertStatsValue.critical : "—",
-            description: alertStatsDescription(t("notifications.statCriticalAlertsDesc"), false),
-            tone:
-              alertStatsPhase === "success" || alertStatsPhase === "error" ? "warning" : undefined,
-          },
-          {
-            title: t("notifications.statEnabledChannels"),
-            value: `${activeIntegrations}/${integrations.length || 0}`,
-            description: t("notifications.statEnabledChannelsDesc"),
-            tone: "success",
-          },
-          {
-            title: t("notifications.statFailedTasks24h"),
-            value: failureSummaryValue,
-            description: failureSummaryDescription,
-            tone: failureSummaryPhase === "error" ? "warning" : failureSummaryPhase === "success" ? "info" : undefined,
-          },
-          {
-            title: t("notifications.statDeliveryFailed24h"),
-            value: deliveryFailedCount === null ? "—" : deliveryFailedCount,
-            description:
-              deliveryFailedCount === null
-                ? deliveryUnavailable
-                : t("notifications.statDeliveryFailed24hDesc"),
-            tone:
-              deliveryFailedCount === null
-                ? deliveryStatsError
-                  ? ("warning" as const)
-                  : undefined
-                : deliveryFailedCount > 0
-                  ? ("warning" as const)
-                  : ("success" as const),
-          },
-        ]}
-      />
-
-      {recoveryNotifications.enabled && owner.active ? (
-        <GuidedRecoveryNotificationsCard state={recoveryNotifications} />
-      ) : null}
-
-      {token && <DeliveryStatsCard fetchAlertDeliveryStats={fetchAlertDeliveryStats} />}
-
-      {token && owner.active ? (
-        <AlertCenter
-          key={JSON.stringify([location.key, alertTarget, owner.epoch, token, role])}
-          token={token}
-          canWriteAlerts={canWriteAlerts}
-          canTriggerTasks={canTriggerTasks}
-          canRetryDelivery={canRetryDelivery}
-          integrations={integrations}
-          globalSearch={globalSearch}
-          setGlobalSearch={setGlobalSearch}
-          alertTarget={alertTarget}
-          onClearAlertTarget={clearAlertTarget}
-          onAlertMutated={refreshAlertStats}
-          refreshVersion={refreshVersion}
-        />
-      ) : null}
+      {failedPanel}
+      {sections}
     </div>
   );
 }

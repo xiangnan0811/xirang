@@ -17,6 +17,7 @@ import {
 import { sortRecentTasks } from "./overview-page.recent-tasks.utils";
 import { formatTaskDuration } from "@/lib/date-utils";
 import type {
+  AlertDeliveryStats,
   BackupConfidenceData,
   BackupHealthData,
   HealthIncidentCauseCode,
@@ -51,8 +52,14 @@ vi.mock("@/lib/api/backup-ga-api", async (importOriginal) => ({
   ...await importOriginal<typeof BackupGaApi>(),
   createBackupGaApi: () => ({ getReadiness }),
 }));
+const deliveryStats = (totalFailed: number): AlertDeliveryStats => ({
+  windowHours: 24, totalSent: 4, totalFailed, successRate: 80, byIntegration: [],
+});
+
 beforeEach(() => {
   overviewQuery = "";
+  // Left pending, so tests about other sections do not get a late delivery update.
+  fetchDeliveryStatsMock.mockReset().mockReturnValue(new Promise(() => undefined));
   getReadiness.mockReset().mockResolvedValue(backupGaReadiness({ issues: [] }));
 });
 
@@ -68,6 +75,11 @@ vi.mock("@/context/nodes-context.hooks", () => ({
 vi.mock("@/context/tasks-context.hooks", () => ({
   useTasksContext: () => tasksRef.current,
 }));
+const fetchDeliveryStatsMock = vi.fn();
+vi.mock("@/context/alerts-context.hooks", () => ({
+  useAlertsContext: () => ({ fetchAlertDeliveryStats: fetchDeliveryStatsMock }),
+}));
+vi.mock("@/components/setup-wizard", () => ({ SetupWizard: () => <div data-testid="setup-wizard" /> }));
 vi.mock("@/context/auth-context.hooks", () => ({
   useAuth: () => authRef.current,
 }));
@@ -837,8 +849,13 @@ describe("OverviewPage", () => {
     expect(within(timelineSection).queryByRole("button")).not.toBeInTheDocument();
     expect(fetchHealthIncidentTimelineMock).toHaveBeenCalledTimes(1);
 
-    // The flagged empty panel takes the incident column, so Recent Tasks switches to its compact desktop geometry.
-    expect(screen.getByRole("columnheader", { name: nextRunHeader })).toHaveClass("xl:hidden");
+    // Health Events renders before Traffic & Activity Trend, so Recent Tasks keeps all six columns visible.
+    const trafficHeading = screen.getByRole("heading", {
+      level: 2,
+      name: language === "zh" ? /流量与活动趋势/ : /Traffic & Activity Trend/,
+    });
+    expect(timelineSection.compareDocumentPosition(trafficHeading) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(screen.getByRole("columnheader", { name: nextRunHeader })).not.toHaveClass("xl:hidden");
   });
 
   it("keeps flagged incident groups and counts with a coverage note, then clears it and hides the panel on later polls", async () => {
@@ -1399,6 +1416,84 @@ describe("OverviewPage", () => {
     }
   });
 
+  it("keeps traffic heading, status node, and keyboard focus mounted across populated and compact empty windows", async () => {
+    const empty1h = createDeferred<OverviewTrafficSeries>();
+    const populated7d = createDeferred<OverviewTrafficSeries>();
+    fetchOverviewTrafficMock.mockImplementation((window: OverviewTrafficWindow) => {
+      if (window === "1h") return empty1h.promise;
+      if (window === "7d") return populated7d.promise;
+      return Promise.resolve({
+        window: "24h",
+        bucketMinutes: 30,
+        hasRealSamples: true,
+        generatedAt: "2026-03-08T00:00:00Z",
+        points: [
+          { timestamp: "2026-03-08T00:00:00Z", timestampMs: Date.parse("2026-03-08T00:00:00Z"), label: "00:00", throughputMbps: 120, sampleCount: 1, activeTaskCount: 1, startedCount: 1, failedCount: 0 },
+        ],
+      });
+    });
+
+    setContext(2, true);
+    const user = userEvent.setup();
+    render(<OverviewPage />);
+
+    await screen.findByRole("img", { name: /峰值平均总吞吐 120 Mbps/ });
+    const heading = screen.getByRole("heading", { level: 2, name: "流量与活动趋势（近 24 小时）" });
+    const trafficSection = heading.closest("section")!;
+    const status = trafficSection.querySelector<HTMLElement>(':scope > [role="status"]')!;
+    const button1h = screen.getByRole("button", { name: "1h" });
+
+    button1h.focus();
+    expect(button1h).toHaveFocus();
+    await user.keyboard("{Enter}");
+    await waitFor(() => {
+      expect(fetchOverviewTrafficMock).toHaveBeenLastCalledWith("1h", expect.objectContaining({ signal: expect.any(AbortSignal) }));
+    });
+
+    await act(async () => {
+      empty1h.resolve({
+        window: "1h",
+        bucketMinutes: 5,
+        hasRealSamples: false,
+        generatedAt: "2026-03-08T00:00:00Z",
+        points: [],
+      });
+    });
+
+    expect(await screen.findByRole("img", { name: "近 1 小时流量与活动趋势图，暂无真实样本" })).toBeInTheDocument();
+    expect(screen.getByText("近 1 小时暂无数据")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "1h" })).toBe(button1h);
+    expect(button1h).toHaveFocus();
+    expect(screen.getByRole("heading", { level: 2, name: "流量与活动趋势（近 1 小时）" })).toBe(heading);
+    expect(trafficSection.querySelector(':scope > [role="status"]')).toBe(status);
+
+    const button7d = screen.getByRole("button", { name: "7d" });
+    button7d.focus();
+    expect(button7d).toHaveFocus();
+    await user.keyboard("{Enter}");
+    await waitFor(() => {
+      expect(fetchOverviewTrafficMock).toHaveBeenLastCalledWith("7d", expect.objectContaining({ signal: expect.any(AbortSignal) }));
+    });
+
+    await act(async () => {
+      populated7d.resolve({
+        window: "7d",
+        bucketMinutes: 180,
+        hasRealSamples: true,
+        generatedAt: "2026-03-08T00:00:00Z",
+        points: [
+          { timestamp: "2026-03-08T00:00:00Z", timestampMs: Date.parse("2026-03-08T00:00:00Z"), label: "00:00", throughputMbps: 180, sampleCount: 1, activeTaskCount: 1, startedCount: 1, failedCount: 0 },
+        ],
+      });
+    });
+
+    expect(await screen.findByRole("img", { name: /近 7 天流量与活动趋势图，峰值平均总吞吐 180 Mbps/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "7d" })).toBe(button7d);
+    expect(button7d).toHaveFocus();
+    expect(screen.getByRole("heading", { level: 2, name: "流量与活动趋势（近 7 天）" })).toBe(heading);
+    expect(trafficSection.querySelector(':scope > [role="status"]')).toBe(status);
+  });
+
   it("renders Recent Sync Tasks with all 8 statuses, real duration/completion/nextRun, navigable links, and no fake speedMbps", async () => {
     setContext(2, true);
     const allStatusTasks: TaskRecord[] = [
@@ -1435,13 +1530,40 @@ describe("OverviewPage", () => {
     expect(within(tasksSection).getByText("失败")).toBeInTheDocument();
     expect(within(tasksSection).getByText("同步中")).toBeInTheDocument();
     expect(within(tasksSection).getByText("重试中")).toBeInTheDocument();
-    expect(within(tasksSection).getByText("队列中")).toBeInTheDocument();
+    expect(within(tasksSection).getByText("待执行")).toBeInTheDocument();
+    expect(within(tasksSection).queryByText("队列中")).not.toBeInTheDocument();
 
     tasksRef.current = { ...tasksRef.current, tasks: allStatusTasks.slice(3, 8) };
     rerender(<OverviewPage />);
     expect(within(tasksSection).getByText("已取消")).toBeInTheDocument();
     expect(within(tasksSection).getByText("校验异常")).toBeInTheDocument();
     expect(within(tasksSection).getByText("已跳过")).toBeInTheDocument();
+  });
+
+  it.each([
+    ["zh", "待执行", "队列中"],
+    ["en", "Pending", "Queued"],
+  ] as const)("distinguishes unrun pending from an active queued run in %s", async (language, pendingLabel, queuedLabel) => {
+    try {
+      await setLanguage(language);
+      setContext(2, true);
+      tasksRef.current = {
+        ...tasksRef.current,
+        tasks: [
+          { id: 1, name: "idle-pending", policyName: "p1", nodeName: "Node-1", nodeId: 1, status: "pending", hasActiveRun: false, progress: 0, startedAt: "-", speedMbps: 0, enabled: true },
+          { id: 2, name: "active-queued", policyName: "p2", nodeName: "Node-2", nodeId: 2, status: "pending", hasActiveRun: true, activeRunStatus: "pending", progress: 0, startedAt: "-", speedMbps: 0, enabled: true },
+        ],
+      };
+      render(<OverviewPage />);
+      const tasksSection = (await screen.findByRole("heading", { level: 2, name: i18n.t("overview.recentTasks") })).closest("section")!;
+      const idleRow = within(tasksSection).getByRole("link", { name: "idle-pending" }).closest("tr")!;
+      const queuedRow = within(tasksSection).getByRole("link", { name: "active-queued" }).closest("tr")!;
+      expect(within(idleRow).getByText(pendingLabel)).toBeInTheDocument();
+      expect(within(idleRow).queryByText(queuedLabel)).not.toBeInTheDocument();
+      expect(within(queuedRow).getByText(queuedLabel)).toBeInTheDocument();
+    } finally {
+      await setLanguage("zh");
+    }
   });
 
   it("sorts Recent Sync Tasks by latest run/finish time rather than createdAt and places never-run tasks last", async () => {
@@ -1488,6 +1610,263 @@ describe("OverviewPage", () => {
     const user = userEvent.setup();
     await user.click(within(tasksSection).getByRole("button", { name: "重试" }));
     expect(refreshTasksMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("shows compact current failure summary under hero with sanitized error and multi-failure links", async () => {
+    setContext(2, true);
+    tasksRef.current = {
+      ...tasksRef.current,
+      tasks: [
+        {
+          id: 11,
+          name: "旧失败",
+          policyName: "old-policy",
+          nodeName: "Node-1",
+          nodeId: 1,
+          status: "failed",
+          lastError: "任务执行失败，退出码=1 SECRET_DETAIL",
+          lastFinishedAt: "2026-03-01 09:00:00",
+          progress: 0,
+          startedAt: "2026-03-01 08:55:00",
+          speedMbps: 0,
+          enabled: true,
+        },
+        {
+          id: 22,
+          name: "新失败",
+          policyName: "new-policy",
+          nodeName: "Node-2",
+          nodeId: 2,
+          status: "failed",
+          lastError: "SSH 认证失败: /secret/key",
+          lastFinishedAt: "2026-03-01 10:00:00",
+          progress: 0,
+          startedAt: "2026-03-01 09:55:00",
+          speedMbps: 0,
+          enabled: true,
+        },
+      ],
+    };
+
+    render(<OverviewPage />);
+
+    const summary = await screen.findByRole("region", { name: "当前失败任务摘要" });
+    expect(within(summary).getByText("当前 2 个任务失败")).toBeInTheDocument();
+    expect(within(summary).getByText(/新失败 \(#22\)/)).toBeInTheDocument();
+    expect(within(summary).getByText(/SSH 认证失败，请检查节点使用的密钥/)).toBeInTheDocument();
+    expect(within(summary).queryByText(/\/secret\/key/)).not.toBeInTheDocument();
+    expect(within(summary).queryByText(/SECRET_DETAIL/)).not.toBeInTheDocument();
+    expect(within(summary).getAllByRole("link").map((link) => [link.textContent, link.getAttribute("href")])).toEqual([
+      ["检查节点连接", "/app/nodes?nodeId=2&returnTask=22"],
+      ["查看日志", "/app/logs?task=22"],
+      ["查看全部 2 条", "/app/tasks?taskIds=22,11"],
+    ]);
+    expect(within(summary).getByRole("link", { name: "查看全部 2 条" })).toHaveAttribute("href", "/app/tasks?taskIds=22,11");
+
+    const h1 = screen.getByRole("heading", { level: 1 });
+    expect(h1.compareDocumentPosition(summary) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    const tasksSection = screen.getByRole("heading", { level: 2, name: /最近同步任务/ }).closest("section")!;
+    expect(within(tasksSection).getByRole("link", { name: "失败：查看 新失败 (#22) 日志" }))
+      .toHaveAttribute("href", "/app/logs?task=22");
+  });
+
+  it.each([
+    ["a known cause, for an operator", "operator", "目标目录可用空间不足: 1G", ["去处理", "查看日志"]],
+    ["an unknown cause, for an operator", "operator", "unexpected EOF", ["查看日志", "去处理"]],
+    ["a node connection cause, for a viewer", "viewer", "SSH 连接失败: refused", ["查看日志", "查看任务"]],
+  ])("puts the useful next step first for %s", async (_label, role, lastError, labels) => {
+    setContext(2, true);
+    authRef.current = { token: "test-token", username: "user", role };
+    tasksRef.current = {
+      ...tasksRef.current,
+      tasks: [{ id: 22, name: "照片", policyName: "p", nodeName: "Node-2", nodeId: 2, status: "failed", lastError, progress: 0, startedAt: "-", speedMbps: 0, enabled: true }],
+    };
+    await act(async () => { render(<OverviewPage />); });
+    const summary = await screen.findByRole("region", { name: "当前失败任务摘要" });
+    expect(within(summary).getAllByRole("link").map((link) => link.textContent)).toEqual(labels);
+  });
+
+  it.each([
+    ["the failed run", { lastFinishedStatus: "failed", lastFinishedRunId: 90 }, "/app/logs?task=22&run=90"],
+    ["the task when its last finished run did not fail", { lastFinishedStatus: "success", lastFinishedRunId: 89 }, "/app/logs?task=22"],
+    ["the task when no run is recorded", { lastFinishedStatus: "failed" }, "/app/logs?task=22"],
+  ])("opens the logs of %s", async (_label, run, href) => {
+    setContext(2, true);
+    tasksRef.current = {
+      ...tasksRef.current,
+      tasks: [{ id: 22, name: "照片", policyName: "p", nodeName: "Node-2", nodeId: 2, status: "failed", progress: 0, startedAt: "-", speedMbps: 0, enabled: true, ...run }],
+    };
+    await act(async () => { render(<OverviewPage />); });
+    const summary = await screen.findByRole("region", { name: "当前失败任务摘要" });
+    expect(within(summary).getByRole("link", { name: "查看日志" })).toHaveAttribute("href", href);
+    expect(screen.getByRole("link", { name: "失败：查看 照片 (#22) 日志" })).toHaveAttribute("href", href);
+  });
+
+  it("reports failed notification deliveries apart from task failures, with the exact list behind them", async () => {
+    fetchDeliveryStatsMock.mockResolvedValue(deliveryStats(1));
+    setContext(2, true);
+    render(<OverviewPage />);
+    const delivery = await screen.findByRole("region", { name: "通知投递情况" });
+    expect(fetchDeliveryStatsMock).toHaveBeenCalledWith(24);
+    expect(within(delivery).getByRole("status")).toHaveTextContent("近 24 小时有 1 条通知投递失败");
+    expect(within(delivery).getByRole("link", { name: "查看投递情况" })).toHaveAttribute("href", "/app/notifications?delivery=failed&hours=24");
+    expect(within(screen.getByRole("region", { name: "当前失败任务摘要" })).queryByText(/通知/)).not.toBeInTheDocument();
+    expect(await screen.findByTestId("setup-wizard")).toBeInTheDocument();
+  });
+
+  it("stays silent at zero, and offers a retry when deliveries cannot be confirmed", async () => {
+    fetchDeliveryStatsMock.mockResolvedValue(deliveryStats(0));
+    setContext(2, true);
+    const { rerender } = render(<OverviewPage />);
+    await act(async () => undefined);
+    expect(fetchDeliveryStatsMock).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("region", { name: "通知投递情况" })).not.toBeInTheDocument();
+
+    fetchDeliveryStatsMock.mockRejectedValueOnce(new Error("stats down"));
+    setContext(2, true, 1);
+    rerender(<OverviewPage />);
+    const delivery = await screen.findByRole("region", { name: "通知投递情况" });
+    expect(delivery).toHaveTextContent("暂时无法确认通知投递情况");
+    expect(delivery).not.toHaveTextContent("stats down");
+
+    fetchDeliveryStatsMock.mockResolvedValueOnce(deliveryStats(2));
+    await userEvent.setup().click(within(delivery).getByRole("button", { name: "重试" }));
+    expect(await screen.findByText("近 24 小时有 2 条通知投递失败")).toBeInTheDocument();
+  });
+
+  it("drops an earlier session's delivery count and its late answer", async () => {
+    fetchDeliveryStatsMock.mockResolvedValueOnce(deliveryStats(3));
+    setContext(2, true);
+    const { rerender } = render(<OverviewPage />);
+    await screen.findByText("近 24 小时有 3 条通知投递失败");
+
+    const late = createDeferred<AlertDeliveryStats>();
+    fetchDeliveryStatsMock.mockReturnValueOnce(late.promise);
+    setContext(2, true, 1);
+    rerender(<OverviewPage />);
+    authRef.current = { token: "other-token", username: "ops", role: "operator" };
+    rerender(<OverviewPage />);
+    expect(screen.queryByText("近 24 小时有 3 条通知投递失败")).not.toBeInTheDocument();
+    await act(async () => { late.resolve(deliveryStats(9)); });
+    expect(screen.queryByText(/9 条通知投递失败/)).not.toBeInTheDocument();
+  });
+
+  it("shows recent results before totals and does not call an unverified fleet healthy", async () => {
+    getBackupConfidenceMock.mockResolvedValue({ ...defaultConfidence, summary: { healthy: 0, warning: 0, atRisk: 0, insufficient: 1, total: 1 } });
+    getBackupHealthMock.mockResolvedValue({ ...defaultHealth, staleNodes: [], summary: { ...defaultHealth.summary, neverBackedUp: 0 } });
+    setContext(2, true);
+    render(<OverviewPage />);
+    const posture = (await screen.findByRole("heading", { level: 2, name: /备份保护态势/ })).closest("section")!;
+    expect(await within(posture).findByText("没有超期节点")).toBeInTheDocument();
+    expect(within(posture).getByText("未验证")).toBeInTheDocument();
+    expect(within(posture).queryByText(/全部正常/)).not.toBeInTheDocument();
+    const recent = screen.getByRole("heading", { level: 2, name: /最近同步任务/ });
+    expect(recent.compareDocumentPosition(posture) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it("excludes archived, active, repaired, historical and linked write-refusal tasks from current failure summary", async () => {
+    setContext(2, true);
+    tasksRef.current = {
+      ...tasksRef.current,
+      tasks: [
+        { id: 1, name: "已归档失败", policyName: "p1", nodeName: "Node-1", nodeId: 1, status: "failed", archived: true, progress: 0, startedAt: "-", speedMbps: 0, enabled: true },
+        { id: 2, name: "重试运行中", policyName: "p2", nodeName: "Node-2", nodeId: 2, status: "failed", hasActiveRun: true, activeRunStatus: "running", progress: 40, startedAt: "-", speedMbps: 0, enabled: true },
+        { id: 3, name: "修复前失败", policyName: "p3", nodeName: "Node-3", nodeId: 3, status: "failed", databaseRepair: { state: "ready", lastFinishedRelation: "before_repair" }, progress: 0, startedAt: "-", speedMbps: 0, enabled: true },
+        {
+          id: 4,
+          name: "已关联写保护",
+          policyName: "p4",
+          nodeName: "Node-4",
+          nodeId: 4,
+          status: "failed",
+          executorType: "rsync",
+          lastError: "legacy_fallback_blocked",
+          rsyncPublication: {
+            mode: "legacy_mutable",
+            state: "legacy",
+            reasonCode: "legacy",
+            capabilityRevision: 1,
+            taskRevision: "1",
+            seedFullCopyRequired: false,
+            previewRecoveryPointId: "rp-1",
+          },
+          progress: 0,
+          startedAt: "-",
+          speedMbps: 0,
+          enabled: true,
+        },
+        { id: 5, name: "历史失败已恢复", policyName: "p5", nodeName: "Node-5", nodeId: 5, status: "success", lastFinishedStatus: "failed", progress: 100, startedAt: "-", speedMbps: 0, enabled: true },
+      ],
+    };
+
+    const { rerender } = render(<OverviewPage />);
+    await act(async () => undefined);
+    expect(screen.queryByRole("region", { name: "当前失败任务摘要" })).not.toBeInTheDocument();
+    const tasksSection = screen.getByRole("heading", { level: 2, name: /最近同步任务/ }).closest("section")!;
+    expect(within(tasksSection).queryByRole("link", { name: /失败：查看/ })).not.toBeInTheDocument();
+
+    tasksRef.current = {
+      ...tasksRef.current,
+      tasks: [
+        ...(tasksRef.current.tasks as TaskRecord[]),
+        { id: 6, name: "修复后再失败", policyName: "p6", nodeName: "Node-6", nodeId: 6, status: "failed", databaseRepair: { state: "ready", lastFinishedRelation: "after_repair" }, progress: 0, startedAt: "-", speedMbps: 0, enabled: true },
+      ],
+    };
+    rerender(<OverviewPage />);
+    const summary = screen.getByRole("region", { name: "当前失败任务摘要" });
+    expect(within(summary).getByText("当前 1 个任务失败")).toBeInTheDocument();
+    expect(within(summary).getByText(/修复后再失败 \(#6\)/)).toBeInTheDocument();
+    expect(within(summary).queryByRole("link", { name: /查看全部/ })).not.toBeInTheDocument();
+  });
+
+  it("reports task status unavailable in the failure slot on load/refresh error instead of appearing healthy", async () => {
+    setContext(2, true);
+    tasksRef.current = { ...tasksRef.current, tasks: [], tasksLoading: false, tasksError: "tasks down" };
+    const { rerender } = render(<OverviewPage />);
+    await act(async () => undefined);
+
+    expect(screen.getByText("无法核实当前失败任务")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "查看任务列表" })).toHaveAttribute("href", "/app/tasks");
+
+    tasksRef.current = {
+      ...tasksRef.current,
+      tasks: [
+        { id: 9, name: "上次失败", policyName: "p9", nodeName: "Node-9", nodeId: 9, status: "failed", progress: 0, startedAt: "-", speedMbps: 0, enabled: true },
+      ],
+      tasksError: "refresh failed",
+    };
+    rerender(<OverviewPage />);
+
+    const summary = screen.getByRole("region", { name: "当前失败任务摘要" });
+    expect(within(summary).getByRole("alert")).toHaveTextContent("任务状态刷新失败，以下仅反映上次加载结果。");
+    expect(within(summary).getByRole("link", { name: "查看日志" })).toHaveAttribute("href", "/app/logs?task=9");
+  });
+
+  it("shows read-only View task instead of Handle for viewer in zh and en", async () => {
+    setContext(2, true);
+    authRef.current = { token: "viewer-token", username: "reader", role: "viewer" };
+    tasksRef.current = {
+      ...tasksRef.current,
+      tasks: [
+        { id: 22, name: "新失败", policyName: "new-policy", nodeName: "Node-2", nodeId: 2, status: "failed", progress: 0, startedAt: "-", speedMbps: 0, enabled: true },
+      ],
+    };
+
+    const { rerender } = render(<OverviewPage />);
+    await act(async () => undefined);
+
+    const summary = await screen.findByRole("region", { name: "当前失败任务摘要" });
+    expect(within(summary).getByRole("link", { name: "查看任务" })).toHaveAttribute("href", "/app/tasks?taskIds=22");
+    expect(within(summary).queryByRole("link", { name: "去处理" })).not.toBeInTheDocument();
+
+    await act(async () => setLanguage("en"));
+    expect(within(summary).getByRole("link", { name: "View task" })).toHaveAttribute("href", "/app/tasks?taskIds=22");
+    expect(within(summary).queryByRole("link", { name: "Handle" })).not.toBeInTheDocument();
+
+    authRef.current = { token: "operator-token", username: "ops", role: "operator" };
+    await act(async () => { rerender(<OverviewPage />); });
+    expect(within(summary).getByRole("link", { name: "Handle" })).toHaveAttribute("href", "/app/tasks?taskIds=22");
   });
 });
 

@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { HorizontalScrollRegion } from "@/components/ui/horizontal-scroll-region";
 import { InlineAlert } from "@/components/ui/inline-alert";
 import { Input } from "@/components/ui/input";
 import { LoadingState } from "@/components/ui/loading-state";
@@ -283,7 +284,10 @@ function ProcessingCoverageSession({
             {t(`backupAssets.adminProcessing.backlog.${coverage.backlogAgeBucket}`)}
           </span>
         </div>
-        <div className="overflow-x-auto border-y border-border">
+        <HorizontalScrollRegion
+          aria-label={t("backupAssets.adminProcessing.coverageTitle")}
+          frameClassName="border-y border-border"
+        >
           <table className="w-full min-w-[34rem] text-left text-xs">
             <thead className="bg-muted/40 text-muted-foreground">
               <tr>
@@ -306,7 +310,7 @@ function ProcessingCoverageSession({
               ))}
             </tbody>
           </table>
-        </div>
+        </HorizontalScrollRegion>
       </div>
 
       {updater.bundledDefinitions ? <BundledDefinitionsStatus definitions={updater.bundledDefinitions} /> : null}

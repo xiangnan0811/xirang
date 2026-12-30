@@ -52,7 +52,7 @@ describe("AssetSearch", () => {
       />
     );
 
-    expect(screen.getByRole("option", { name: /Current recovery point|当前恢复点/ })).toBeInTheDocument();
+    expect(screen.getByRole("option", { name: /Current version|当前恢复点/ })).toBeInTheDocument();
     expect(screen.getByRole("option", { name: /All retained|所有保留/ })).toBeInTheDocument();
     expect(screen.queryByText(/latest/i)).not.toBeInTheDocument();
   });
@@ -93,19 +93,41 @@ describe("AssetSearch", () => {
     );
 
     const form = screen.getByRole("search");
-    expect(form).toHaveClass("flex-wrap");
+    expect(form).toHaveClass("flex-wrap", "@container");
     expect(form).not.toHaveClass("h-11", "h-28");
-    expect(screen.getByRole("searchbox").parentElement).toHaveClass("basis-full", "sm:basis-0");
+    expect(screen.getByRole("searchbox").parentElement).toHaveClass("min-w-0", "w-full", "flex-1", "basis-full", "@3xl:basis-0");
     expect(screen.getByRole("combobox", { name: /Search scope|搜索范围/ }).parentElement).toHaveClass(
-      "sm:w-72",
-      "lg:w-80",
+      "min-w-0",
+      "flex-1",
+      "@3xl:w-64",
+      "@3xl:flex-none",
     );
-    expect(screen.getByRole("option", { name: /Current recovery point|当前恢复点/ })).toHaveTextContent(
-      /Current recovery point|当前恢复点/,
+    expect(screen.getByRole("option", { name: /Current version|当前恢复点/ })).toHaveTextContent(
+      /Current version|当前恢复点/,
     );
-    expect(screen.getByRole("option", { name: /All retained recovery points|所有保留恢复点/ })).toHaveTextContent(
-      /All retained recovery points|所有保留恢复点/,
+    expect(screen.getByRole("option", { name: /All retained|所有保留恢复点/ })).toHaveTextContent(
+      /All retained|所有保留恢复点/,
     );
+  });
+
+  it("folds the current-version scope away on a phone but always shows an all-retained one", async () => {
+    const user = userEvent.setup();
+    const onToolsToggle = vi.fn();
+    const search = (props: { scope: "current" | "all_retained"; toolsOpen: boolean }) => (
+      <AssetSearch draft="term" disabled={false} onDraftChange={vi.fn()} onSearch={vi.fn()} onToolsToggle={onToolsToggle} {...props} />
+    );
+    const { rerender } = render(search({ scope: "current", toolsOpen: false }));
+    const scope = screen.getByRole("combobox", { name: /Search scope|搜索范围/ }).parentElement;
+    const toggle = screen.getByRole("button", { name: /More tools|更多工具/ });
+    expect(scope).toHaveClass("max-sm:hidden");
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    await user.click(toggle);
+    expect(onToolsToggle).toHaveBeenCalledOnce();
+
+    rerender(search({ scope: "current", toolsOpen: true }));
+    expect(scope).not.toHaveClass("max-sm:hidden");
+    rerender(search({ scope: "all_retained", toolsOpen: false }));
+    expect(scope).not.toHaveClass("max-sm:hidden");
   });
 
   it("keeps scope as a local draft until Search is submitted", async () => {
@@ -161,13 +183,81 @@ describe("AssetSearch", () => {
     );
 
     expect(screen.getByRole("searchbox", { name: /Search files|搜索文件/ })).toBeDisabled();
-    expect(screen.getByRole("combobox", { name: /Search scope|搜索范围/ })).toBeDisabled();
+    expect(screen.queryByRole("combobox", { name: /Search scope|搜索范围/ })).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Search$|搜索$/ })).toBeDisabled();
     const clear = screen.getByRole("button", { name: /Clear query|清空条件/ });
     expect(clear).toBeEnabled();
     await user.click(clear);
     expect(onDraftChange).toHaveBeenCalledWith("");
     expect(onSearch).toHaveBeenCalledWith("", "current");
+  });
+
+  it("hides temporary scope in saved mode without a selected version and restores all-retained after unlock", async () => {
+    const user = userEvent.setup();
+    const onSearch = vi.fn();
+    const onDraftChange = vi.fn();
+    const { rerender } = render(
+      <AssetSearch
+        draft=""
+        submittedQuery={null}
+        scope="current"
+        allowCurrentScope={false}
+        disabled={false}
+        locked
+        searchActive
+        onDraftChange={onDraftChange}
+        onSearch={onSearch}
+      />,
+    );
+
+    expect(screen.queryByRole("combobox", { name: /Search scope|搜索范围/ })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Clear query|清空条件/ }));
+    expect(onDraftChange).toHaveBeenCalledWith("");
+    expect(onSearch).toHaveBeenCalledWith("", "current");
+
+    rerender(
+      <AssetSearch
+        draft="invoice.pdf"
+        submittedQuery={null}
+        scope="current"
+        allowCurrentScope={false}
+        disabled={false}
+        locked={false}
+        searchActive={false}
+        onDraftChange={onDraftChange}
+        onSearch={onSearch}
+      />,
+    );
+
+    const scopeSelect = screen.getByRole("combobox", { name: /Search scope|搜索范围/ });
+    expect(scopeSelect).toBeEnabled();
+    expect(scopeSelect).toHaveValue("all_retained");
+    expect(screen.getByRole("option", { name: /Current version|当前恢复点/ })).toBeDisabled();
+    await user.click(screen.getByRole("button", { name: /Search$|搜索$/ }));
+    expect(onSearch).toHaveBeenLastCalledWith("invoice.pdf", "all_retained");
+  });
+
+  it("defaults to all-retained and disables current scope when no recovery point is available", async () => {
+    const user = userEvent.setup();
+    const onSearch = vi.fn();
+    render(
+      <AssetSearch
+        draft="invoice.pdf"
+        scope="current"
+        allowCurrentScope={false}
+        disabled={false}
+        onDraftChange={vi.fn()}
+        onSearch={onSearch}
+      />,
+    );
+
+    const scopeSelect = screen.getByRole("combobox", { name: /Search scope|搜索范围/ });
+    expect(scopeSelect).toHaveValue("all_retained");
+    expect(screen.getByRole("option", { name: /Current version|当前恢复点/ })).toBeDisabled();
+    expect(screen.getByRole("option", { name: /All retained|所有保留/ })).toBeEnabled();
+
+    await user.click(screen.getByRole("button", { name: /Search$|搜索$/ }));
+    expect(onSearch).toHaveBeenCalledWith("invoice.pdf", "all_retained");
   });
 
 });

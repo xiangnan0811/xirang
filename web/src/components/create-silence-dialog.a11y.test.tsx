@@ -1,4 +1,5 @@
 import "@testing-library/jest-dom/vitest";
+import { useState } from "react";
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -92,8 +93,8 @@ describe("CreateSilenceDialog a11y", () => {
       );
     });
     expect(await screen.findByText("backup-a")).toBeInTheDocument();
-    expect(dialog).toHaveAccessibleDescription(/此节点的这一类告警都会静音|not only the current alert/);
-    expect(screen.getByRole("link", { name: /查看静音规则|View silence rules/ })).toHaveAttribute(
+    expect(dialog).toHaveAccessibleDescription(/此节点的这一类告警都会静默|not only the current alert/);
+    expect(screen.getByRole("link", { name: /查看静默规则|View silence rules/ })).toHaveAttribute(
       "href",
       "/app/settings?tab=silences",
     );
@@ -104,7 +105,7 @@ describe("CreateSilenceDialog a11y", () => {
     expect(await runAxe(document.body)).toHaveNoViolations();
 
     await waitFor(() => expect(dialog.contains(document.activeElement)).toBe(true));
-    const rules = screen.getByRole("link", { name: /查看静音规则|View silence rules/ });
+    const rules = screen.getByRole("link", { name: /查看静默规则|View silence rules/ });
     rules.focus();
     await user.tab();
     expect(name).toHaveFocus();
@@ -126,7 +127,7 @@ describe("CreateSilenceDialog a11y", () => {
     expect(screen.queryByRole("textbox", { name: /^名称$|^Name$/ })).not.toBeInTheDocument();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: /核对完成后才能创建|Available after the node check/ })).toBeDisabled();
-    expect(dialog).toHaveAccessibleDescription(/此节点的这一类告警都会静音|not only the current alert/);
+    expect(dialog).toHaveAccessibleDescription(/此节点的这一类告警都会静默|not only the current alert/);
     expect(await runAxe(document.body)).toHaveNoViolations();
   });
 
@@ -148,7 +149,7 @@ describe("CreateSilenceDialog a11y", () => {
     expect(await runAxe(document.body)).toHaveNoViolations();
 
     await waitFor(() => expect(dialog.contains(document.activeElement)).toBe(true));
-    const rules = screen.getByRole("link", { name: /查看静音规则|View silence rules/ });
+    const rules = screen.getByRole("link", { name: /查看静默规则|View silence rules/ });
     rules.focus();
     await user.tab();
     expect(retry).toHaveFocus();
@@ -178,8 +179,128 @@ describe("CreateSilenceDialog a11y", () => {
     expect(screen.getByPlaceholderText(/输入标签后按 Enter 或点击添加|Type a tag then press Enter or click Add/)).toBeEnabled();
     expect(screen.getByRole("button", { name: /1 小时|1 hour/ })).toBeEnabled();
     expect(screen.getByRole("button", { name: /^创建$|^Create$/ })).toBeEnabled();
-    expect(screen.queryByRole("link", { name: /查看静音规则|View silence rules/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /查看静默规则|View silence rules/ })).not.toBeInTheDocument();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     expect(await runAxe(document.body)).toHaveNoViolations();
+  });
+
+  it.each(["escape", "cancel"] as const)("restores focus to the keyboard opener on %s", async (dismiss) => {
+    const user = userEvent.setup();
+
+    function ControlledSilence() {
+      const [open, setOpen] = useState(false);
+      return (
+        <MemoryRouter>
+          <AuthProvider>
+            <section>
+              <button type="button" onClick={() => setOpen(true)}>Open silence</button>
+              {open ? (
+                <CreateSilenceDialog
+                  open={open}
+                  onOpenChange={setOpen}
+                  onCreated={vi.fn()}
+                  token={ADMIN_TOKEN}
+                />
+              ) : null}
+            </section>
+          </AuthProvider>
+        </MemoryRouter>
+      );
+    }
+
+    render(<ControlledSilence />);
+    const trigger = screen.getByRole("button", { name: "Open silence" });
+    trigger.focus();
+    await user.keyboard("{Enter}");
+    expect(await screen.findByRole("dialog", { name: /新建静默规则|New Silence Rule/ })).toBeInTheDocument();
+
+    if (dismiss === "escape") {
+      await user.keyboard("{Escape}");
+    } else {
+      await user.click(screen.getByRole("button", { name: /^取消$|^Cancel$/ }));
+    }
+
+    await waitFor(() => expect(trigger).toHaveFocus());
+  });
+
+  it("falls back to a nearby control when the opener is removed and honors explicit handlers", async () => {
+    const user = userEvent.setup();
+    const explicitOpen = vi.fn();
+    const explicitClose = vi.fn((event: Event) => {
+      event.preventDefault();
+      screen.getByRole("button", { name: "Explicit target" }).focus();
+    });
+
+    function FallbackSilence() {
+      const [open, setOpen] = useState(false);
+      const [showTrigger, setShowTrigger] = useState(true);
+      return (
+        <MemoryRouter>
+          <AuthProvider>
+            <section>
+              <button type="button">Section fallback</button>
+              {showTrigger ? (
+                <button type="button" onClick={() => setOpen(true)}>Open silence</button>
+              ) : null}
+              {open ? (
+                <CreateSilenceDialog
+                  open={open}
+                  onOpenChange={(next) => {
+                    if (!next) setShowTrigger(false);
+                    setOpen(next);
+                  }}
+                  onCreated={vi.fn()}
+                  token={ADMIN_TOKEN}
+                />
+              ) : null}
+            </section>
+          </AuthProvider>
+        </MemoryRouter>
+      );
+    }
+
+    const { unmount } = render(<FallbackSilence />);
+    const trigger = screen.getByRole("button", { name: "Open silence" });
+    trigger.focus();
+    await user.keyboard("{Enter}");
+    expect(await screen.findByRole("dialog")).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.getByRole("button", { name: "Section fallback" })).toHaveFocus());
+    unmount();
+
+    function ExplicitSilence() {
+      const [open, setOpen] = useState(false);
+      return (
+        <MemoryRouter>
+          <AuthProvider>
+            <section>
+              <button type="button" onClick={() => setOpen(true)}>Open silence</button>
+              <button type="button">Explicit target</button>
+              {open ? (
+                <CreateSilenceDialog
+                  open={open}
+                  onOpenChange={setOpen}
+                  onCreated={vi.fn()}
+                  token={ADMIN_TOKEN}
+                  onOpenAutoFocus={explicitOpen}
+                  onCloseAutoFocus={explicitClose}
+                />
+              ) : null}
+            </section>
+          </AuthProvider>
+        </MemoryRouter>
+      );
+    }
+
+    render(<ExplicitSilence />);
+    const explicitTrigger = screen.getByRole("button", { name: "Open silence" });
+    explicitTrigger.focus();
+    await user.keyboard("{Enter}");
+    expect(await screen.findByRole("dialog")).toBeInTheDocument();
+    expect(explicitOpen).toHaveBeenCalledTimes(1);
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.getByRole("button", { name: "Explicit target" })).toHaveFocus());
+    expect(explicitClose).toHaveBeenCalledTimes(1);
+    expect(explicitTrigger).not.toHaveFocus();
   });
 });

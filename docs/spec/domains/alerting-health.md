@@ -256,9 +256,17 @@ NodeID=0、NodeName=localhost、Retryable=false、DeliveryDecision=pending 的 A
 
 `GET /api/v1/alerts/delivery-stats` 继续按 delivery `created_at` 和既有 hours 默认值/上限定义窗口。总量与逐通道聚合使用同一可见关系：保留所有 `sent` 成功事实（包括退役父告警与历史 `sent_at=NULL`），排除父告警 `delivery_reason=feature_retired` 的所有非 `sent` 行。仅退役封存的通道不生成零成功率警告；非退役 failed、其它 unknown、NULL/空 reason 及 admin/viewer 原本可见的孤立父记录保留原统计语义，operator 仍只见 owned node 的父告警。普通 pending-only 通道表现不变，任一聚合查询失败不返回部分结果。
 
+查询成功且窗口内没有可见投递时，`by_integration` 返回空数组 `[]`，`total_sent`、`total_failed` 和 `success_rate` 均为 0。查询失败仍返回错误。前端仅在窗口与请求一致、上述三个数值均为 0 时兼容旧响应中显式的 `by_integration: null`，缺失字段或矛盾数据仍按异常处理。
+
 已认证统计请求失败必须传播给页面，不能返回伪造的全零成功。卡片结果绑定实际请求窗口；切换、刷新或重试先清空旧数字，失败显示可重试错误，折叠摘要也不显示旧窗口数值。A→B→A 重新请求 A；只允许当前请求代次提交，窗口/身份回调变化及卸载使旧结果失效，不声称取消网络请求。返回窗口与请求不符同样视为失败。顶部 24h 统计在加载、失败或无身份时保持未知，不使用成功零值；成功后才恢复数字与对应状态。
 
 回归覆盖 SQLite/真实 PostgreSQL 的退役成功保留、非成功过滤、孤立/NULL/ownership 矩阵，以及真实 API mapper 到页面的失败、重试、刷新与乱序响应；全局总量及逐通道使用同一口径。
+
+### 失败投递明细
+
+`GET /api/v1/alerts/failed-deliveries` 使用 `alerts:deliveries` 只读权限，沿用投递统计的 `hours` 窗口、节点归属、演练可见性、私有恢复和退役排除规则。可传正整数 `integration_id` 限定渠道。每行对应一条当前状态为 `failed` 的投递，包含已解决告警的失败投递。同一告警在不同渠道或升级阶段可能有多行。仅完整范围可见的孤立记录返回 `alert_id: null`，不由已删除的父记录推断归属。
+
+响应 `data` 包含 `window_hours`、`items` 和 `next_cursor`。按创建时间和投递编号倒序，每页最多 20 条。下一页原样携带 `cursor` 和相同窗口、渠道参数。`next_cursor` 为空表示已到末页。游标固定首次读取的时间范围，一小时后失效，失效或参数不匹配返回 400，刷新从第一页开始。每页重新检查当前身份和投递状态，期间重发成功的行可从结果消失。该接口只返回投递编号、可用的告警编号、渠道编号及名称、创建时间、尝试次数和下次重试时间。查看原告警投递原因仍须按告警编号读取并校验归属。查询和翻页均不触发重发。
 
 ### 通知页未读告警统计
 
@@ -278,7 +286,9 @@ NodeID=0、NodeName=localhost、Retryable=false、DeliveryDecision=pending 的 A
 
 `POST /api/v1/nodes/:id/doctor` 要求认证、`nodes:test`、节点 ownership。只读诊断：不创建目录、改变节点状态、更新 key usage 或补救；拒绝任何非空（包括 chunked）body 及用户指定 command/check。远端命令和路径/工具参数受服务端 allowlist 控制。
 
-响应 safe DTO 含 `node_id/node_name/generated_at/checks`，check 为 `check/status/evidence/suggestion`，status `pass|warn|fail|skip`；涵盖 SSH/auth/known_hosts、sudo、备份目录、空间及工具，不依赖周期 probe。未知节点 404，DB 故障标准 500；SSH 配置/auth/network/handshake 失败返回结构化 fail/skip，不当成 500。证据简短脱敏，不含主机名、原始路径、命令/输出、凭据、proxy、SQL 或加密内部信息。
+响应 safe DTO 含 `node_id/node_name/generated_at/checks`，check 为 `check/status/evidence/suggestion`，status `pass|warn|fail|skip`。诊断按需检查 SSH/auth/known_hosts、sudo、工具和节点根分区，不依赖周期 probe。未知节点 404，DB 故障标准 500。SSH 配置/auth/network/handshake 失败返回结构化 fail/skip，不当成 500。证据简短脱敏，不含主机名、原始路径、命令/输出、凭据、proxy、SQL 或加密内部信息。
+
+`disk` 仅反映 SSH 节点根分区的空间。Rsync 本地目标位于息壤服务端，节点根分区空间充足不能证明备份目标可写或空间充足。`backup_dir` 保留并返回 `skip`。诊断既不在源节点检查同名目录，也不根据任务路径探测服务端文件系统。请在对应任务的执行记录中核对实际写入结果。
 
 前端 wrapper 私有 wire DTO → `NodeDoctorResult`，缺 checks 为 []，未知 status 为 warn，非法 ID 为有限安全值，缺文本为空。失败保留当前 dialog/node context、显示错误并清除旧结果，不补充连接信息。回归覆盖 allowlist、无 body、常见故障分类、设置派生阈值、脱敏/长度、完整权限路由及 mapper/dialog。
 
@@ -316,6 +326,24 @@ PATCH 省略此字段保留原绑定，显式 `null` 清除绑定。删除升级
 查询故障返回安全的 500。合规汇总中 `total` 只计已评估的目标，样本不足单列为
 `insufficient`；任一启用目标计算失败时汇总返回 500，单项目标仍可分别查询。
 
+任务成功率 SLO 的合规状态取目标配置的整个窗口，少于 100 条样本时不触发燃烧率告警。最近一小时单独计算燃烧率，没有运行时 `burn_rate_1h` 返回 `null`，撤下该小时指标，保留有足够样本的长期评估。该小时有运行且全部成功时燃烧率为 `0`。有样本且燃烧率超过 2 时，即使长期仍达标，也可以触发告警。消息分别列出小时燃烧率、长期实际值和目标。无运行本身不表示备份失败。
+
+备份健康趋势、SLA 报告和任务成功率 SLO 的统计范围不同。各时间窗口均包含起点、排除终点。
+
+| 指标 | 纳入窗口的依据 | 成功判定 |
+| --- | --- | --- |
+| 备份健康七天趋势 | 按备份运行的 `created_at` 归入服务端本地日历日 | 该运行有 `verified` 备份完成事实 |
+| SLA 报告的备份成功率 | 按执行时节点快照和 `started_at` 选取报告期内的备份尝试 | 该运行有 `verified` 备份完成事实 |
+| 任务成功率 SLO | 按任务当前所属节点和运行的 `created_at` 选取窗口内的任务运行 | 运行状态为 `success` |
+
+例如，午夜前创建、次日才开始的备份在健康趋势中归入前一天，在 SLA 报告中归入次日。
+运行成功但缺少已验证完成事实时，SLO 可以计为成功，健康趋势和 SLA 均不计为备份成功。
+
+SLA 报告的失败排行只统计报告期内开始且状态为 `failed` 的备份尝试，按执行时节点 ID
+快照和任务 ID 分组。按失败次数降序排列，次数相同时依次按节点 ID、任务 ID 升序排列。
+每组按 `started_at` 降序、运行 ID 降序选取第一条失败记录，展示该记录的 `last_error`。
+最近一次错误为空时保留空值，不沿用更早的错误。
+
 operator 读取报告配置、历史或单份报告时，节点归属查询失败返回安全的 500，不返回报告内容。
 确认没有所属节点时列表为空，访问无权读取的单项返回 403。手动生成可能发送通知，
 需确认配置后执行；回执未知时，重读历史仅提供核对依据，不能据此认定生成成功或自动补发。
@@ -335,6 +363,8 @@ operator 读取报告配置、历史或单份报告时，节点归属查询失�
 `GET /api/v1/overview` 只返回当前身份可见的 `activePolicies`（只统计启用且非模板的策略 `enabled=true AND is_template=false`；前端无摘要回退时仅在策略列表已加载后按非模板策略统计，未加载时保持未知 `null` 而不伪造为 `0`）。它不再嵌入节点计数、健康事件、最近任务、任务流量或备份指标；节点的 `open_alerts`/`running_tasks` 仍由独立的 `GET /api/v1/nodes/:id/summary` 提供，`/overview/backup-health`、`/overview/backup-confidence` 和 `/overview/storage-usage` 仍是独立接口。`/overview/backup-health` 的 `summary.total_policies` 与 `degraded_policies` 返回仅针对启用非模板策略的统计，并同时暴露当前可见节点范围的 `latest_verified_backup_at` 与有效阈值 `stale_threshold_hours`。
 
 operator 的降级策略必须仍关联其当前拥有的节点，评估连续失败时只读取归属其当前可见节点快照的运行。七天趋势按服务端时区的本地日历日分桶，各日使用相邻两个午夜作为半开区间。
+
+趋势、最近执行、策略降级及其事件、可信度的备份尝试均按运行时执行类型快照识别 `rsync`、`restic`、`rclone` 和 `composed`，排除恢复与演练。多来源任务每次重试单独计入，采集失败即使没有恢复点也属于备份尝试。可信度按普通备份规则评估适用的多来源运行，不再同时计作其他任务执行。迁移仍按历史证据处理。
 
 `/overview/backup-health` 的 `trend` 固定 7 天，每天返回 `total`、`success`（有已验证完成事实的运行数）、`failed`（运行状态为 `failed`）和 `success_rate`（0–100）。当天没有运行时 `success_rate` 为 `null`。`recent_runs` 按开始时间从新到旧返回当前身份可见的最近 8 次备份运行，不含恢复和演练。未结束的运行 `finished_at` 与 `duration_ms` 为 `null`。`degraded_policies` 列出至少连续失败 3 次的策略，附带实际次数 `consecutive_failures` 和最近失败时间 `last_failed_at`。节点过期只比较最近一次已验证备份的时长与 `stale_threshold_hours`，不参考策略的执行计划。
 
@@ -364,9 +394,13 @@ operator 的降级策略必须仍关联其当前拥有的节点，评估连续�
 
 `BackupHealthPanel` 在趋势图中让 `success_rate` 为 `null` 的日期断开成功率曲线，7 天均无运行时显示空状态。次数与成功率使用独立纵轴，并向读屏器提供同内容的数据表。近期执行表展示 `recent_runs` 的实际状态，每行链接到对应运行的日志，未结束的时间和耗时显示 `—`。面板说明过期判断采用固定时长，与执行计划无关。降级策略显示服务端返回的连续失败次数和最近失败时间。
 
+概览的首次备份引导按可见未归档节点的 `last_backup_at` 统计已有已验证备份的节点，并据此决定是否自动折叠。该字段由已验证完成事实投影，不能证明某个任务或当前恢复点可用。单次运行状态单独展示，只有 `success` 而无已验证完成事实时不计入已备份节点。
+
 ## 备份可信度
 
 `GET /api/v1/overview/backup-confidence` 要求 `tasks:read`，只读按 policy 汇总安全 DTO，不持久化 confidence 历史、不返回整 Node/Task/Policy 或执行配置。响应 `generated_at/summary/items`，状态为 `healthy|warning|at_risk|insufficient`；item 带 score、reasons、evidence、next_steps 和安全 target。
+
+`evidence` 的第一条 `backup_attempt` 是策略中按 `created_at DESC, id DESC` 选出的最新备份尝试，其他任务各自最近的失败也保留。不能把唯一失败当作策略最新尝试或隐藏其他任务更新的成功。`backup` 为整个策略的覆盖证据，只有 `task_id` 与目标任务明确一致时才可把对应时间归给该任务。策略缺证时无法据此断定某个任务从未成功。
 
 缺演练证据加 `drill_missing` 并至少 insufficient，已有更强失败可 at_risk；近期失败、RPO 超限、不合格演练、verify/integrity 告警/警告均参与理由。非 healthy 至少一条可执行 next step。无可见启用非模板 policy 或 operator 无 owned node 返回空汇总；缺 backup evidence 是理由，不是 500，真实 DB 错误返回标准 internal error。operator 演练证据须同时拥有 source/sandbox，见任务合同。
 

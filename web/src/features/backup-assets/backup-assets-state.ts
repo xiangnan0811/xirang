@@ -18,6 +18,11 @@ export interface BackupAssetResultRow {
   retainedVersionCount?: number;
 }
 
+/** Whether a search hit stands for more than one retained version of the same file. */
+export function hasSeveralVersions(row: BackupAssetResultRow): boolean {
+  return row.source === "search" && (row.retainedVersionCount ?? 0) > 1;
+}
+
 export type BackupAssetsResultCoverage = "complete" | "partial" | "building" | "failed" | "unavailable";
 
 export interface BackupAssetsResultState {

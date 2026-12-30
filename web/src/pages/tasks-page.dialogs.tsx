@@ -32,7 +32,12 @@ const TaskComposedSetupDialog = React.lazy(() =>
   import("@/components/task-composed-setup-dialog").then((m) => ({ default: m.TaskComposedSetupDialog }))
 );
 import type { BackupGaReadiness } from "@/lib/api/backup-ga-api";
-import { taskFilesEntry } from "@/pages/tasks-page.actions-menu.utils";
+import type { InitialBackup } from "@/components/task-create-dialog.draft";
+import {
+  canManageTaskRcloneVersioning,
+  canManageTaskRsyncVersioning,
+  taskFilesEntry,
+} from "@/pages/tasks-page.actions-menu.utils";
 import { TaskRunDetail } from "@/components/task-run-detail";
 import { TaskRunHistory } from "@/components/task-run-history";
 import { Button } from "@/components/ui/button";
@@ -70,6 +75,12 @@ export interface TasksPageDialogsProps {
   createDialogOpen: boolean;
   setCreateDialogOpen: (open: boolean) => void;
   createOnCloseAutoFocus?: DialogCloseAutoFocus;
+  /** Prefill for the create dialog, carried over from a node. */
+  initialBackup?: InitialBackup;
+  /** Leaves the create dialog for a new policy; administrators only. */
+  onCreatePolicy?: () => void;
+  /** Leaves the editor for the version setup of an eligible task. */
+  onManageVersionsFromEditor?: (task: TaskRecord) => void;
   editDialogOpen: boolean;
   editOnCloseAutoFocus?: DialogCloseAutoFocus;
   setEditDialogOpen: (open: boolean) => void;
@@ -145,6 +156,9 @@ export function TasksPageDialogs({
   createDialogOpen,
   setCreateDialogOpen,
   createOnCloseAutoFocus,
+  initialBackup,
+  onCreatePolicy,
+  onManageVersionsFromEditor,
   editDialogOpen,
   editOnCloseAutoFocus,
   setEditDialogOpen,
@@ -270,6 +284,13 @@ export function TasksPageDialogs({
     ? tasks.find((candidate) => candidate.id === databaseRepairTask.id) ?? databaseRepairTask
     : null;
 
+  // Eligibility can change while the editor is open.
+  const liveEditingTask = editingTask ? tasks.find((candidate) => candidate.id === editingTask.id) ?? null : null;
+  const editorVersionsTask = liveEditingTask && (
+    canManageTaskRsyncVersioning(liveEditingTask, canManageRsyncVersioning)
+    || canManageTaskRcloneVersioning(liveEditingTask, canManageRcloneVersioning)
+  ) ? liveEditingTask : null;
+
   // Composed tasks already have their own entry below.
   const historyFiles = liveHistoryTask && liveHistoryTask.executorType === "rsync"
     ? taskFilesEntry(liveHistoryTask, { canConnectTaskPreview, canBrowseBackupData })
@@ -296,11 +317,14 @@ export function TasksPageDialogs({
             nodes={nodes}
             policies={policies}
             tasks={tasks}
+            initialBackup={initialBackup}
+            onCreatePolicy={onCreatePolicy}
             onCreate={handleCreateTask}
             onRefreshOptions={onRefreshOptions}
             optionsUnavailable={optionsUnavailable}
             authToken={authToken}
             canEditComposedSources={canManageComposedSetup}
+            canManageVersioning={canManageRsyncVersioning}
           />
         </Suspense>
       ) : null}
@@ -401,11 +425,15 @@ export function TasksPageDialogs({
             nodes={nodes}
             policies={policies}
             tasks={tasks}
+            onManageVersions={editorVersionsTask && onManageVersionsFromEditor
+              ? () => onManageVersionsFromEditor(editorVersionsTask)
+              : undefined}
             onUpdate={handleUpdateTask}
             onReloadTask={onReloadTask}
             editingTask={editingTask}
             authToken={authToken}
             canEditComposedSources={canManageComposedSetup}
+            canManageVersioning={canManageRsyncVersioning}
           />
         </Suspense>
       ) : null}

@@ -26,6 +26,61 @@ beforeAll(() => {
 });
 
 describe("AssetBrowser", () => {
+  it("keeps cross-retained search available before a version is selected while hiding version-dependent controls", async () => {
+    const user = userEvent.setup();
+    const onSearch = vi.fn();
+    const baseProps = {
+      onRoutePatch: vi.fn(),
+      onSearch,
+      onSearchDraftChange: vi.fn(),
+      onToggleSelection: vi.fn(),
+      onClearSelection: vi.fn(),
+      onOpen: vi.fn(),
+      onLoadMore: vi.fn(),
+    };
+    const unselected = createInitialBackupAssetsState(defaultBackupAssetsRouteState("data"));
+    unselected.searchDraft = "nginx.conf";
+    const { rerender } = render(<AssetBrowser state={unselected} {...baseProps} />);
+
+    expect(screen.getByRole("searchbox")).toBeInTheDocument();
+    const scopeSelect = screen.getByRole("combobox", { name: /Search scope|搜索范围/ });
+    expect(scopeSelect).toHaveValue("all_retained");
+    expect(screen.getByRole("option", { name: /Current version|当前恢复点/ })).toBeDisabled();
+    expect(screen.queryByRole("combobox", { name: /Sort|排序/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("radiogroup", { name: /Layout|布局/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("navigation", { name: /Directory breadcrumb|目录位置/ })).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /^(Search|搜索)$/ }));
+    expect(onSearch).toHaveBeenCalledWith("nginx.conf", "all_retained");
+
+    const searchingAllRetained = createInitialBackupAssetsState({
+      ...defaultBackupAssetsRouteState("data"),
+      view: "search",
+      scope: "all_retained",
+      sort: "relevance",
+      direction: "desc",
+    });
+    rerender(<AssetBrowser state={searchingAllRetained} {...baseProps} />);
+
+    expect(screen.getByRole("searchbox")).toBeInTheDocument();
+    expect(screen.getByRole("combobox", { name: /Sort|排序/ })).toBeInTheDocument();
+    expect(screen.getByRole("radiogroup", { name: /Layout|布局/ })).toBeInTheDocument();
+    expect(screen.queryByRole("navigation", { name: /Directory breadcrumb|目录位置/ })).not.toBeInTheDocument();
+
+    const selected = createInitialBackupAssetsState({
+      ...defaultBackupAssetsRouteState("data"),
+      recoveryPointId: "b".repeat(32),
+    });
+    rerender(<AssetBrowser state={selected} {...baseProps} />);
+
+    expect(screen.getByRole("searchbox")).toBeInTheDocument();
+    expect(screen.getByRole("combobox", { name: /Search scope|搜索范围/ })).toHaveValue("current");
+    expect(screen.getByRole("option", { name: /Current version|当前恢复点/ })).toBeEnabled();
+    expect(screen.getByRole("combobox", { name: /Sort|排序/ })).toBeInTheDocument();
+    expect(screen.getByRole("radiogroup", { name: /Layout|布局/ })).toBeInTheDocument();
+    expect(screen.getByRole("navigation", { name: /Directory breadcrumb|目录位置/ })).toBeInTheDocument();
+  });
+
   it("renders a navigable directory breadcrumb without exposing a raw path", async () => {
     const rows = buildAssetRows(1);
     const directoryId = "c".repeat(64);
@@ -177,9 +232,124 @@ describe("AssetBrowser", () => {
     const search = screen.getByRole("search");
     expect(search.parentElement).toHaveClass("grid");
     expect(search.parentElement).not.toHaveClass("h-28", "lg:h-24");
-    expect(search).toHaveClass("col-span-full", "flex-wrap");
-    expect(screen.getByRole("searchbox").parentElement).toHaveClass("min-w-0", "basis-full");
-    expect(screen.getByRole("combobox", { name: /Search scope|搜索范围/ }).parentElement).toHaveClass("sm:w-72");
+    expect(search).toHaveClass("col-span-full", "flex-wrap", "@container");
+    expect(screen.getByRole("searchbox").parentElement).toHaveClass("min-w-0", "w-full", "flex-1", "basis-full", "@3xl:basis-0");
+    expect(screen.getByRole("combobox", { name: /Search scope|搜索范围/ }).parentElement).toHaveClass(
+      "min-w-0",
+      "flex-1",
+      "@3xl:w-64",
+      "@3xl:flex-none",
+    );
+  });
+
+  it("places bulk selection actions in the toolbar row above the list while keeping sort and layout controls", () => {
+    const rows = buildAssetRows(2);
+    const state = createInitialBackupAssetsState({
+      ...defaultBackupAssetsRouteState("data"),
+      repositoryId: "a".repeat(32),
+      recoveryPointId: "b".repeat(32),
+    });
+    state.result = {
+      status: "ready",
+      requestKey: "toolbar-bulk",
+      generation: 1,
+      rows,
+      nextCursor: "next-page",
+      coverage: "complete",
+      authoritativeEmpty: false,
+      directory: null,
+    };
+    state.selection = new Map([[assetRefKey(rows[0].ref), rows[0].ref]]);
+
+    render(
+      <AssetBrowser
+        state={state}
+        onRoutePatch={vi.fn()}
+        onSearch={vi.fn()}
+        onSearchDraftChange={vi.fn()}
+        onToggleSelection={vi.fn()}
+        onClearSelection={vi.fn()}
+        onOpen={vi.fn()}
+        onLoadMore={vi.fn()}
+      />,
+    );
+
+    const bulkBar = screen.getByTestId("asset-bulk-bar");
+    const list = screen.getByRole("list");
+    const listOuter = list.parentElement;
+    const browserRoot = listOuter?.parentElement;
+    const loadMore = screen.getByRole("button", { name: /Load more|加载更多/ });
+    expect(bulkBar).toHaveClass("backup-bulk-bar");
+    expect(bulkBar.parentElement).toHaveClass("backup-bulk-bar-slot");
+    expect(screen.getByRole("combobox", { name: /Sort|排序/ }).parentElement?.parentElement).toHaveClass("backup-bulk-bar-controls");
+    expect(bulkBar.compareDocumentPosition(list) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(listOuter).toHaveClass("min-h-[14rem]", "flex-1", "overflow-hidden");
+    expect(list).toHaveClass("min-h-0", "flex-1", "overflow-y-auto");
+    expect(browserRoot).toHaveClass("overflow-y-auto", "backup-browser-has-selection");
+    expect(browserRoot).not.toHaveClass("sm:overflow-hidden");
+    expect(listOuter!.compareDocumentPosition(loadMore) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(screen.getByRole("combobox", { name: /Sort|排序/ })).toBeInTheDocument();
+    expect(screen.getByRole("radiogroup", { name: /Layout|布局/ })).toBeInTheDocument();
+    expect(loadMore).toBeInTheDocument();
+  });
+
+  it("keeps grid results bounded with a real minimum height above Load more", () => {
+    const rows = buildAssetRows(2);
+    const state = createInitialBackupAssetsState({
+      ...defaultBackupAssetsRouteState("data"),
+      repositoryId: "a".repeat(32),
+      recoveryPointId: "b".repeat(32),
+      layout: "grid",
+    });
+    state.result = {
+      status: "ready",
+      requestKey: "grid-min-height",
+      generation: 1,
+      rows,
+      nextCursor: "next-page",
+      coverage: "complete",
+      authoritativeEmpty: false,
+      directory: null,
+    };
+
+    render(
+      <AssetBrowser
+        state={state}
+        onRoutePatch={vi.fn()}
+        onSearch={vi.fn()}
+        onSearchDraftChange={vi.fn()}
+        onToggleSelection={vi.fn()}
+        onClearSelection={vi.fn()}
+        onOpen={vi.fn()}
+        onLoadMore={vi.fn()}
+      />,
+    );
+
+    const grid = screen.getByRole("grid");
+    const loadMore = screen.getByRole("button", { name: /Load more|加载更多/ });
+    expect(grid).toHaveClass("min-h-[12rem]", "flex-1", "overflow-auto");
+    expect(grid.parentElement).toHaveClass("overflow-y-auto");
+    expect(grid.parentElement).not.toHaveClass("sm:overflow-hidden");
+    expect(grid.compareDocumentPosition(loadMore) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it("asks to select a version in the empty state before a version is chosen", () => {
+    const state = createInitialBackupAssetsState(defaultBackupAssetsRouteState("data"));
+    render(
+      <AssetBrowser
+        state={state}
+        onRoutePatch={vi.fn()}
+        onSearch={vi.fn()}
+        onSearchDraftChange={vi.fn()}
+        onToggleSelection={vi.fn()}
+        onClearSelection={vi.fn()}
+        onOpen={vi.fn()}
+        onLoadMore={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText(/No version selected|尚未选择版本/)).toBeInTheDocument();
+    expect(screen.queryByText(/No recovery point selected|尚未选择恢复点/)).not.toBeInTheDocument();
   });
 
   it("keeps every primary browser control at least 44px tall on touch layouts", async () => {

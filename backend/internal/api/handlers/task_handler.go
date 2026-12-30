@@ -386,6 +386,7 @@ type taskResponse struct {
 	model.Task
 	// Authoritative on list and detail reads; omitted from partial write responses.
 	HasActiveRun              *bool                                 `json:"has_active_run,omitempty"`
+	HasQueuedExecution        *bool                                 `json:"has_queued_execution,omitempty"`
 	ActiveRunStatus           *string                               `json:"active_run_status,omitempty"`
 	ActiveStartedAt           *time.Time                            `json:"active_started_at,omitempty"`
 	Policy                    *taskPolicyResponse                   `json:"policy,omitempty"`
@@ -513,6 +514,7 @@ type taskReadRow struct {
 	LatestRunID           *uint                      `gorm:"column:latest_run_id"`
 	LatestAnyRunID        *uint                      `gorm:"column:latest_any_run_id"`
 	HasActiveRun          bool                       `gorm:"-"`
+	HasQueuedExecution    bool                       `gorm:"-"`
 	ActiveRunStatus       *string                    `gorm:"-"`
 	ActiveStartedAt       *time.Time                 `gorm:"-"`
 	DatabaseRepair        *taskDatabaseRepairSummary `gorm:"-"`
@@ -550,6 +552,7 @@ func (h *TaskHandler) taskResponsesTx(ctx context.Context, tx *gorm.DB, tasks []
 		row.projectVerification()
 		response := h.taskResponseWithMetaTx(ctx, tx, row.Task, row.latestTerminalMeta())
 		response.HasActiveRun = &row.HasActiveRun
+		response.HasQueuedExecution = &row.HasQueuedExecution
 		response.ActiveRunStatus = row.ActiveRunStatus
 		response.ActiveStartedAt = row.ActiveStartedAt
 		response.DatabaseRepair = row.DatabaseRepair
@@ -625,10 +628,33 @@ func projectTaskActivity(ctx context.Context, tx *gorm.DB, tasks []taskReadRow, 
 		ids[i] = tasks[i].ID
 		tasks[i].Progress = nil
 		tasks[i].HasActiveRun = false
+		tasks[i].HasQueuedExecution = false
 		tasks[i].ActiveRunStatus = nil
 		tasks[i].ActiveStartedAt = nil
 	}
-	if !hasRuns || len(ids) == 0 {
+	if len(ids) == 0 {
+		return nil
+	}
+	byID := make(map[uint]*taskReadRow, len(tasks))
+	for i := range tasks {
+		byID[tasks[i].ID] = &tasks[i]
+	}
+	hasQueue, err := hasTaskTable(ctx, tx, "task_cron_occurrences")
+	if err != nil {
+		return err
+	}
+	if hasQueue {
+		var queued []uint
+		if err := tx.WithContext(ctx).Model(&model.TaskCronOccurrence{}).Distinct("task_id").
+			Where("task_id IN ? AND state = ? AND task_run_id IS NULL", ids, model.TaskCronOccurrenceStateQueued).
+			Pluck("task_id", &queued).Error; err != nil {
+			return err
+		}
+		for _, id := range queued {
+			byID[id].HasQueuedExecution = true
+		}
+	}
+	if !hasRuns {
 		return nil
 	}
 	var runs []struct {
@@ -655,10 +681,6 @@ func projectTaskActivity(ctx context.Context, tx *gorm.DB, tasks []taskReadRow, 
 		model.TaskRunStatusRunning, model.TaskRunStatusRunning, candidates, ids, model.TaskRunNodeIDLegacyUnknown, model.TaskRunActiveStatuses()).Scan(&runs).Error; err != nil {
 		return err
 	}
-	byID := make(map[uint]*taskReadRow, len(tasks))
-	for i := range tasks {
-		byID[tasks[i].ID] = &tasks[i]
-	}
 	for _, run := range runs {
 		row := byID[run.TaskID]
 		row.HasActiveRun = true
@@ -673,31 +695,28 @@ func projectTaskActivity(ctx context.Context, tx *gorm.DB, tasks []taskReadRow, 
 }
 
 func hasTaskRunTable(ctx context.Context, db *gorm.DB) (bool, error) {
+	return hasTaskTable(ctx, db, "task_runs")
+}
+
+func hasTaskTable(ctx context.Context, db *gorm.DB, table string) (bool, error) {
 	if db == nil {
 		return false, nil
 	}
 	switch db.Name() {
 	case "postgres":
-		// Resolve task_runs through PostgreSQL's search_path (same as actual queries).
+		// Resolve through PostgreSQL's search_path, just like the read query.
 		var count int64
-		if err := db.WithContext(ctx).Raw(`SELECT COUNT(*) FROM pg_catalog.pg_class WHERE oid = pg_catalog.to_regclass('task_runs')`).Scan(&count).Error; err != nil {
+		if err := db.WithContext(ctx).Raw(`SELECT COUNT(*) FROM pg_catalog.pg_class WHERE oid = pg_catalog.to_regclass(?)`, table).Scan(&count).Error; err != nil {
 			return false, err
 		}
 		return count > 0, nil
 	default:
 		var count int64
-		if err := db.WithContext(ctx).Raw(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'task_runs'`).Scan(&count).Error; err != nil {
+		if err := db.WithContext(ctx).Raw(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?`, table).Scan(&count).Error; err != nil {
 			return false, err
 		}
 		return count > 0, nil
 	}
-}
-
-// sqliteTaskTimeOrder normalizes legacy bare UTC and GORM UTC timestamps
-// without discarding fractional precision. PostgreSQL timestamps are typed.
-func sqliteTaskTimeOrder(column string) string {
-	fraction := fmt.Sprintf("REPLACE(REPLACE(REPLACE(SUBSTR(%s, 21), '+', '.'), '-', '.'), 'Z', '.')", column)
-	return fmt.Sprintf("(REPLACE(SUBSTR(%[1]s, 1, 19), 'T', ' ') || CASE WHEN SUBSTR(%[1]s, 20, 1) = '.' THEN SUBSTR(SUBSTR(%[2]s || '.', 1, INSTR(%[2]s || '.', '.') - 1) || '000000000', 1, 9) ELSE '000000000' END)", column, fraction)
 }
 
 func taskReadQuery(db *gorm.DB, hasRuns bool) *gorm.DB {
@@ -707,7 +726,7 @@ func taskReadQuery(db *gorm.DB, hasRuns bool) *gorm.DB {
 	}
 	finishedOrder := "candidate.finished_at"
 	if db.Name() == "sqlite" {
-		finishedOrder = sqliteTaskTimeOrder(finishedOrder)
+		finishedOrder = model.SQLiteTaskTimeOrder(finishedOrder)
 	}
 	return query.Select("tasks.*, latest_finished_runs.id AS last_finished_run_id, latest_finished_runs.status AS last_finished_status, latest_finished_runs.created_at AS last_finished_created_at, latest_finished_runs.finished_at AS last_finished_at, latest_finished_runs.duration_ms AS last_duration_ms, latest_backup_run.id AS latest_run_id, latest_any_run.id AS latest_any_run_id, latest_backup_run.verify_status AS latest_verify_status, latest_backup_run.status AS latest_run_status").Joins(
 		`LEFT JOIN task_runs AS latest_finished_runs ON latest_finished_runs.id = (
@@ -738,7 +757,7 @@ func taskReadQuery(db *gorm.DB, hasRuns bool) *gorm.DB {
 
 // List godoc
 // @Summary      列出任务
-// @Description  返回任务列表（分页），has_active_run 包含当前节点的 pending、running 和 retrying 执行；progress 仅在 running 时提供（包括 0）。
+// @Description  返回任务列表（分页）。has_queued_execution 表示尚未生成运行的排队定时执行。has_active_run 包含当前节点的 pending、running 和 retrying 执行，progress 仅在 running 时提供（包括 0）。
 // @Tags         tasks
 // @Security     Bearer
 // @Produce      json
@@ -848,7 +867,7 @@ func (h *TaskHandler) List(c *gin.Context) {
 
 // Get godoc
 // @Summary      获取任务详情
-// @Description  返回单个任务的详细信息；has_active_run 包含当前节点的 pending、running 和 retrying 执行，progress 仅在 running 时提供（包括 0）。
+// @Description  返回单个任务的详细信息。has_queued_execution 表示尚未生成运行的排队定时执行。has_active_run 包含当前节点的 pending、running 和 retrying 执行，progress 仅在 running 时提供（包括 0）。
 // @Tags         tasks
 // @Security     Bearer
 // @Produce      json
@@ -914,6 +933,7 @@ func (h *TaskHandler) Get(c *gin.Context) {
 		row.Node = row.Node.Sanitized()
 		response = h.taskResponseWithMetaTx(ctx, tx, row.Task, row.latestTerminalMeta())
 		response.HasActiveRun = &row.HasActiveRun
+		response.HasQueuedExecution = &row.HasQueuedExecution
 		response.ActiveRunStatus = row.ActiveRunStatus
 		response.ActiveStartedAt = row.ActiveStartedAt
 		response.DatabaseRepair = row.DatabaseRepair
@@ -1312,7 +1332,7 @@ func (h *TaskHandler) Trigger(c *gin.Context) {
 
 // Cancel godoc
 // @Summary      取消任务
-// @Description  取消正在运行的任务
+// @Description  按任务 ID 取消当前活动执行和已排队的定时执行，保留后续定时计划。
 // @Tags         tasks
 // @Security     Bearer
 // @Produce      json
@@ -2024,8 +2044,8 @@ func buildTaskSortSQL(field, direction string, hasTaskRunTable, sqlite bool) str
 		finished := "latest_finished_runs.finished_at"
 		lastRun := "tasks.last_run_at"
 		if sqlite {
-			finished = sqliteTaskTimeOrder(finished)
-			lastRun = sqliteTaskTimeOrder(lastRun)
+			finished = model.SQLiteTaskTimeOrder(finished)
+			lastRun = model.SQLiteTaskTimeOrder(lastRun)
 		}
 		if !hasTaskRunTable {
 			return fmt.Sprintf(

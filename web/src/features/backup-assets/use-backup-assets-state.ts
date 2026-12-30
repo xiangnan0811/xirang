@@ -420,6 +420,7 @@ export function useBackupAssetsState({
   const contentOwnerKeyRef = useRef<string | null>(null);
   const contentSelectionKeyRef = useRef(contentSelectionKey);
   const previewAttemptRef = useRef(0);
+  const downloadRequestRef = useRef(0);
   const startedPreviewKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
@@ -1339,11 +1340,12 @@ export function useBackupAssetsState({
       requestKey,
       (signal) => apiClient.getBackupAsset(token, ref, signal),
       (projection) => {
-        selectedEntryOwnerKeyRef.current = projection.status === "available" ? stateSelectedEntryOwnerKey : null;
+        selectedEntryOwnerKeyRef.current = stateSelectedEntryOwnerKey;
         setProjectionValue(projection, setSelectedEntry);
       },
       (error) => {
-        selectedEntryOwnerKeyRef.current = null;
+        // Owned like a loaded entry, so the exact file that failed says why instead of staying blank.
+        selectedEntryOwnerKeyRef.current = stateSelectedEntryOwnerKey;
         const mapped = mapBackupAssetsError(error, "entry");
         setSelectedEntry({
           status: mapped.code === "permission_denied" || mapped.code === "not_found" ? "blocked" : "error",
@@ -1700,13 +1702,8 @@ export function useBackupAssetsState({
 
   const prepareDownload = useCallback(
     (selectedAsset: BackupAsset) => {
-      contentOwnerKeyRef.current = contentSelectionKey;
-      if (!ensureStepUpProof) {
-        setContent({ status: "blocked", value: null, error: closedUnsupportedError() });
-        return;
-      }
-      if (backupSensitiveBlock(securityRef.current) !== null) return;
-      activePreviewRef.current = null;
+      if (!ensureStepUpProof || backupSensitiveBlock(securityRef.current) !== null) return;
+      const request = ++downloadRequestRef.current;
       const capturedGeneration = selectionGenerationRef.current;
       const capturedOwnerKey = contentSelectionKeyRef.current;
       const authGeneration = backupAuthGeneration();
@@ -1716,8 +1713,10 @@ export function useBackupAssetsState({
       })
         .then((stepUpProof) => {
           if (!backupSensitiveCurrent(authGeneration) || backupSensitiveBlock(securityRef.current) !== null) return;
-          if (selectionGenerationRef.current !== capturedGeneration ||
+          if (downloadRequestRef.current !== request ||
+              selectionGenerationRef.current !== capturedGeneration ||
               contentSelectionKeyRef.current !== capturedOwnerKey) return;
+          activePreviewRef.current = null;
           const input: BackupContentTicketInput = {
             action: "download",
             schemaVersion: 1,
@@ -1731,12 +1730,10 @@ export function useBackupAssetsState({
           });
         })
         .catch(() => {
-          if (selectionGenerationRef.current !== capturedGeneration ||
-              contentSelectionKeyRef.current !== capturedOwnerKey) return;
-          setContent({ status: "blocked", value: null, error: closedUnsupportedError() });
+          // A cancelled verification requested nothing: the open preview and its actions stay as they were.
         });
     },
-    [contentSelectionKey, ensureStepUpProof, issueContentTicket]
+    [ensureStepUpProof, issueContentTicket]
   );
 
   const detachContent = useCallback(() => {

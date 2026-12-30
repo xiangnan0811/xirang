@@ -1,14 +1,14 @@
-import { useCallback, useRef, useState, type Dispatch, type SetStateAction } from "react";
+import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import i18n from "@/i18n";
 import { getErrorMessage } from "@/lib/utils";
 import { idleInventoryRequestState, isAbortError, type InventoryRequestState } from "@/hooks/inventory-request-state";
 import { apiClient } from "@/lib/api/client";
-import { getAuthSessionGeneration } from "@/lib/api/core";
+import { getAuthSessionGeneration, isAuthTransitionActive } from "@/lib/api/core";
 import { useNodeOperations } from "@/hooks/use-console-node-operations";
+import { useReadScope } from "@/hooks/use-read-scope";
 import type {
   AlertRecord,
   NodeRecord,
-  PolicyRecord,
   SSHKeyRecord,
   TaskRecord,
 } from "@/types/domain";
@@ -18,8 +18,6 @@ export type UseNodesDomainParams = {
   demoModeEnabled: boolean;
   nodes: NodeRecord[];
   setNodes: Dispatch<SetStateAction<NodeRecord[]>>;
-  policies: PolicyRecord[];
-  tasks: TaskRecord[];
   setTasks: Dispatch<SetStateAction<TaskRecord[]>>;
   setAlerts: Dispatch<SetStateAction<AlertRecord[]>>;
   setSSHKeys: Dispatch<SetStateAction<SSHKeyRecord[]>>;
@@ -38,8 +36,6 @@ export function useNodesDomain({
   demoModeEnabled,
   nodes,
   setNodes,
-  policies,
-  tasks,
   setTasks,
   setAlerts,
   setSSHKeys,
@@ -52,6 +48,15 @@ export function useNodesDomain({
 }: UseNodesDomainParams) {
   const refreshNodesAbortRef = useRef<AbortController | null>(null);
   const refreshSSHKeysAbortRef = useRef<AbortController | null>(null);
+  const { key: readScope, generation, transitioning } = useReadScope(token);
+  const [sshKeysRequest, setSSHKeysRequest] = useState<InventoryRequestState>(idleInventoryRequestState);
+  // Keys belong to the identity that read them. Demo keys are published by the shared demo load instead.
+  const [sshKeysScope, setSSHKeysScope] = useState(readScope);
+  if (sshKeysScope !== readScope) {
+    setSSHKeysScope(readScope);
+    setSSHKeysRequest(idleInventoryRequestState);
+    setSSHKeys([]);
+  }
   const [nodesRequest, setNodesRequest] = useState<InventoryRequestState>(idleInventoryRequestState);
   const nodesRequestGenRef = useRef(0);
   // Generation of the newest list request once it has settled; differs from nodesRequestGenRef
@@ -124,20 +129,42 @@ export function useNodesDomain({
   );
 
   const refreshSSHKeys = useCallback(async () => {
-    if (!token) return;
+    if (transitioning) return;
     refreshSSHKeysAbortRef.current?.abort();
+    if (!token) {
+      setSSHKeysRequest({ loading: false, error: null, loaded: true });
+      return;
+    }
     const controller = new AbortController();
     refreshSSHKeysAbortRef.current = controller;
-    const inventoryVersionAtStart = inventoryVersionRef.current;
+    // Only the newest read of the identity that started it may publish or settle.
+    const owns = () => refreshSSHKeysAbortRef.current === controller
+      && !controller.signal.aborted
+      && getAuthSessionGeneration() === generation
+      && !isAuthTransitionActive();
+    setSSHKeysRequest((prev) => ({ ...prev, loading: true }));
     try {
-      const result = await apiClient.getSSHKeys(token);
-      if (inventoryVersionAtStart === inventoryVersionRef.current) {
-        setSSHKeys(result);
-      }
-    } catch {
-      // 按需刷新失败时静默处理
+      let result: SSHKeyRecord[];
+      let inventoryVersionAtStart: number;
+      do {
+        // A local write during the read makes the list older than the store: read again.
+        inventoryVersionAtStart = inventoryVersionRef.current;
+        result = await apiClient.getSSHKeys(token, { signal: controller.signal });
+        if (!owns()) return;
+      } while (inventoryVersionAtStart !== inventoryVersionRef.current);
+      setSSHKeys(result);
+      setSSHKeysRequest({ loading: false, error: null, loaded: true });
+    } catch (error) {
+      if (!owns()) return;
+      setSSHKeysRequest((prev) => ({
+        loading: false,
+        error: getErrorMessage(error, i18n.t("sshKeys.loadFailed")),
+        loaded: prev.loaded,
+      }));
     }
-  }, [token, inventoryVersionRef, setSSHKeys]);
+  }, [token, generation, transitioning, inventoryVersionRef, setSSHKeys]);
+
+  useEffect(() => () => refreshSSHKeysAbortRef.current?.abort(), [readScope]);
 
   const {
     createSSHKey,
@@ -148,13 +175,10 @@ export function useNodesDomain({
     deleteNode,
     deleteNodes,
     testNodeConnection,
-    triggerNodeBackup,
   } = useNodeOperations({
     token,
     demoModeEnabled,
     nodes,
-    policies,
-    tasks,
     setNodes,
     setTasks,
     setAlerts,
@@ -174,13 +198,15 @@ export function useNodesDomain({
     nodesError: nodesRequest.error,
     nodesLoaded: nodesRequest.loaded,
     refreshNodes,
+    sshKeysLoading: sshKeysRequest.loading,
+    sshKeysError: sshKeysRequest.error,
+    sshKeysLoaded: sshKeysRequest.loaded,
     refreshSSHKeys,
     createNode,
     updateNode,
     deleteNode,
     deleteNodes,
     testNodeConnection,
-    triggerNodeBackup,
     createSSHKey,
     updateSSHKey,
     deleteSSHKey,

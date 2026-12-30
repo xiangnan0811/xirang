@@ -1398,6 +1398,65 @@ describe("task mapping and batch trigger contract", () => {
     expect((await api.updateTask("token", 8, { expectedRevision: "19", name: "legacy" })).hasActiveRun).toBeUndefined();
   });
 
+  it("maps has_queued_execution strictly from boolean values without faking active run fields", async () => {
+    const rows = [
+      { id: 10, name: "queued-failed", status: "failed", has_active_run: false, has_queued_execution: true, progress: 50, active_run_status: "running", active_started_at: "2026-12-26T00:00:00Z" },
+      { id: 11, name: "queued-omitted-active", status: "success", has_queued_execution: true },
+      { id: 12, name: "old-pending", status: "pending", has_active_run: false },
+      { id: 13, name: "explicit-false", status: "pending", has_active_run: false, has_queued_execution: false },
+      { id: 14, name: "string-true", status: "pending", has_queued_execution: "true" },
+      { id: 15, name: "number-one", status: "pending", has_queued_execution: 1 },
+      { id: 16, name: "null-value", status: "pending", has_queued_execution: null },
+      { id: 17, name: "mixed-active", status: "failed", has_active_run: true, active_run_status: "running", has_queued_execution: true, progress: 42 },
+    ];
+    fetchMock.mockResolvedValueOnce(createMockResponse(200, JSON.stringify({
+      code: 0,
+      message: "ok",
+      data: rows,
+      total: rows.length,
+      page: 1,
+      page_size: 100,
+    })));
+    const list = await api.getTasks("token");
+    const byId = new Map(list.map((item) => [item.id, item]));
+
+    expect(byId.get(10)).toMatchObject({ status: "failed", hasActiveRun: false, hasQueuedExecution: true });
+    expect(byId.get(10)?.activeRunStatus).toBeUndefined();
+    expect(byId.get(10)?.activeStartedAt).toBeUndefined();
+    expect(byId.get(10)?.activeProgress).toBeUndefined();
+
+    expect(byId.get(11)).toMatchObject({ status: "success", hasQueuedExecution: true });
+    expect(byId.get(11)?.hasActiveRun).toBeUndefined();
+    expect(byId.get(11)?.activeRunStatus).toBeUndefined();
+    expect(byId.get(11)?.activeStartedAt).toBeUndefined();
+    expect(byId.get(11)?.activeProgress).toBeUndefined();
+
+    expect(byId.get(12)?.hasQueuedExecution).toBeUndefined();
+    expect(byId.get(13)?.hasQueuedExecution).toBe(false);
+    expect(byId.get(14)?.hasQueuedExecution).toBeUndefined();
+    expect(byId.get(15)?.hasQueuedExecution).toBeUndefined();
+    expect(byId.get(16)?.hasQueuedExecution).toBeUndefined();
+    expect(byId.get(17)).toMatchObject({ hasActiveRun: true, activeRunStatus: "running", hasQueuedExecution: true, activeProgress: 42 });
+
+    fetchMock.mockResolvedValueOnce(createMockResponse(200, JSON.stringify({
+      code: 0,
+      message: "ok",
+      data: { id: 18, name: "detail-queued", status: "pending", has_active_run: false, has_queued_execution: true },
+    })));
+    const detail = await api.getTask("token", 18);
+    expect(detail).toMatchObject({ hasActiveRun: false, hasQueuedExecution: true });
+    expect(detail.activeRunStatus).toBeUndefined();
+    expect(detail.activeStartedAt).toBeUndefined();
+    expect(detail.activeProgress).toBeUndefined();
+
+    fetchMock.mockResolvedValueOnce(createMockResponse(200, JSON.stringify({ code: 0, message: "ok", data: null })));
+    await api.cancelTask("token", 18);
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      expect.stringContaining("/tasks/18/cancel"),
+      expect.objectContaining({ method: "POST" }),
+    );
+  });
+
   it("returns strict succeededTaskIds and keeps total when results omit items or coerce types", async () => {
     fetchMock.mockResolvedValueOnce(createMockResponse(200, JSON.stringify({
       code: 200,

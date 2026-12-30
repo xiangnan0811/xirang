@@ -3,6 +3,8 @@ import { beforeAll, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
+import { formatTime, formatUtcOffset } from "@/lib/date-utils";
+
 import { buildAssetRows } from "./__tests__/test-utils";
 import { AssetList } from "./asset-list";
 import { assetRefKey } from "./backup-assets-state";
@@ -25,13 +27,20 @@ describe("AssetList", () => {
 
     const list = screen.getByRole("list");
     expect(list.previousElementSibling).toHaveClass(
-      "grid-cols-[44px_minmax(0,1fr)_72px_96px]"
+      "grid-cols-[44px_minmax(0,1fr)]",
+      "sm:grid-cols-[44px_minmax(0,1fr)_72px_124px]"
     );
     const item = (await screen.findAllByRole("listitem"))[0];
-    expect(item).toHaveClass("grid-cols-[44px_minmax(0,1fr)_72px_96px]");
+    expect(item).toHaveClass(
+      "grid-cols-[44px_minmax(0,1fr)]",
+      "sm:grid-cols-[44px_minmax(0,1fr)_72px_124px]"
+    );
+    expect(item.querySelector("button.backup-asset-row-action")).toHaveClass(
+      "sm:grid-cols-[minmax(0,1fr)_72px_124px]"
+    );
   });
 
-  it("shows a compact modified time while retaining the full value", async () => {
+  it("shows a compact local modified time while its title names the full time and zone", async () => {
     render(
       <AssetList
         rows={buildAssetRows(1)}
@@ -45,9 +54,32 @@ describe("AssetList", () => {
 
     const item = (await screen.findAllByRole("listitem"))[0];
     const modified = item.querySelector("time");
-    expect(modified).toHaveTextContent("07-19 00:00");
+    const local = formatTime("2026-07-19T00:00:00Z");
+    expect(modified?.textContent).toBe(local.slice(0, 16));
     expect(modified).toHaveAttribute("dateTime", "2026-07-19T00:00:00Z");
-    expect(modified).toHaveAttribute("title", "2026-07-19 00:00");
+    expect(modified).toHaveAttribute("title", `${local} ${formatUtcOffset(new Date("2026-07-19T00:00:00Z"))}`);
+  });
+
+  it("keeps the ending of a long name visible and its full name in the title", async () => {
+    const [row] = buildAssetRows(1);
+    const name = "synthetic-service-config-with-a-deliberately-long-name.prod.yaml";
+    render(
+      <AssetList
+        rows={[{ ...row, asset: { ...row.asset, name } }]}
+        selectedKeys={new Set()}
+        activeKey={null}
+        onActiveChange={vi.fn()}
+        onSelectionToggle={vi.fn()}
+        onOpen={vi.fn()}
+      />
+    );
+
+    const title = await screen.findByTitle(name);
+    expect(title).toHaveTextContent(name);
+    const [head, tail] = Array.from(title.children);
+    expect(head).toHaveClass("truncate");
+    expect(tail).toHaveClass("shrink-0");
+    expect(tail?.textContent).toMatch(/\.prod\.yaml$/);
   });
 
   it("virtualizes a large result set to a bounded number of rows", async () => {
@@ -152,7 +184,10 @@ describe("AssetList", () => {
     expect(await runAxe(container)).toHaveNoViolations();
   });
 
-  it("shows a retained version count only on multi-version search rows", async () => {
+  it("opens the matched versions of a multi-version search row without activating the row", async () => {
+    const user = userEvent.setup();
+    const onOpen = vi.fn();
+    const onOpenVersions = vi.fn();
     const [browse, singleBase] = buildAssetRows(2);
     const single = { ...singleBase, source: "search" as const, hitFields: ["name" as const], retainedVersionCount: 1 };
     const multi = {
@@ -170,14 +205,18 @@ describe("AssetList", () => {
         activeKey={null}
         onActiveChange={vi.fn()}
         onSelectionToggle={vi.fn()}
-        onOpen={vi.fn()}
+        onOpen={onOpen}
+        onOpenVersions={onOpenVersions}
       />
     );
 
-    const items = await screen.findAllByRole("listitem");
-    expect(items[0]).not.toHaveTextContent("个保留版本");
-    expect(items[1]).not.toHaveTextContent("个保留版本");
-    expect(items[2]).toHaveTextContent("2 个保留版本");
+    await screen.findAllByRole("listitem");
+    const versions = screen.getByRole("button", { name: /(命中 2 个版本|In 2 versions).*multi-version\.yaml/ });
+    expect(screen.getAllByRole("button", { name: /个版本|versions/ })).toHaveLength(1);
+    expect(versions).toHaveClass("h-11", "touch-target", "sm:right-[212px]");
+    await user.click(versions);
+    expect(onOpenVersions).toHaveBeenCalledWith(multi, { index: 2, offset: 0 });
+    expect(onOpen).not.toHaveBeenCalled();
   });
 });
 

@@ -1,4 +1,4 @@
-import { act, cleanup, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, screen, waitFor, within } from "@testing-library/react";
 import userEvent, { type UserEvent } from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -151,7 +151,7 @@ function serveWire(log: string[], options: WireOptions = {}) {
   return calls;
 }
 
-type DispatchProps = Pick<GuidedRecoveryFormProps, "sourceOnlyNodeId" | "onBeforeDispatch" | "onDispatchRejected" | "onCancel">;
+type DispatchProps = Pick<GuidedRecoveryFormProps, "entryNames" | "sourceOnlyNodeId" | "onBeforeDispatch" | "onDispatchRejected" | "onCancel">;
 
 function renderForm(log: string[], entryIds?: string[], dispatch: DispatchProps = {}) {
   const onRouteChange = vi.fn();
@@ -229,6 +229,19 @@ describe("GuidedRecoveryForm", () => {
     expect(await screen.findByText(i18n.t("backupAssets.recovery.receipt.gone"))).toBeVisible();
     expect(requests).toEqual([]);
     expect(sessionStorage.getItem(RECOVERY_PLAN_REQUESTS_KEY)).toBeNull();
+  });
+
+  it("offers no way on for a draft plan where the restore form cannot open", async () => {
+    const item = rememberPlan(1, "guided", "original-key-for-guided-plan", {
+      repositoryId, recoveryPointId, catalogGenerationId: generationId,
+    });
+    serveWire([]);
+    server.use(http.get(`${API}/recovery-plan-receipts/guided/${recoveryPointId}`, () =>
+      ok({ schema_version: 1, kind: "guided", recovery_point_id: recoveryPointId, plan_id: planId })));
+    render(<PlanReceipt item={item} />);
+
+    expect(await screen.findByRole("button", { name: i18n.t("backupAssets.recovery.replan.retire") })).toBeEnabled();
+    expect(screen.queryByRole("button", { name: i18n.t("backupAssets.recovery.receipt.continue") })).not.toBeInTheDocument();
   });
 
   it("requires both a retired guided plan and a confirmed empty job read before releasing it", async () => {
@@ -467,6 +480,29 @@ describe("GuidedRecoveryForm", () => {
     expect(calls.find((call) => call.name === "launch-options")!.body).toMatchObject({ entry_ids: [entryId] });
     expect(calls.find((call) => call.name === "create")!.body).toMatchObject({ entry_ids: [entryId] });
     expect(calls.find((call) => call.name === "start")!.body).toMatchObject({ start_after_restore: false });
+  });
+
+  it("names the selected entries before and in the review, and says that nothing is overwritten", async () => {
+    const user = userEvent.setup();
+    const log: string[] = [];
+    const known = "7".repeat(64);
+    const calls = serveWire(log);
+    renderForm(log, [known, "8".repeat(64)], {
+      entryNames: new Map([[known, "kuma.db"], ["9".repeat(64), "not-selected.txt"]]),
+    });
+
+    const names = await screen.findByRole("list", { name: i18n.t("guidedPreflight.review.selectedNames") });
+    expect(names).toHaveTextContent("kuma.db");
+    expect(names).toHaveTextContent(i18n.t("guidedPreflight.review.moreNames", { count: 1 }));
+    expect(screen.queryByText("not-selected.txt")).not.toBeInTheDocument();
+
+    await user.click(await readyToCheck());
+    const review = await reviewRegion();
+    expect(within(review).getByText("kuma.db")).toBeInTheDocument();
+    expect(screen.getAllByText("kuma.db")).toHaveLength(1);
+    expect(within(review).getByText(i18n.t("guidedPreflight.review.newFolderOnly"))).toBeInTheDocument();
+    expect(JSON.stringify(calls)).not.toContain("kuma.db");
+    expect(JSON.stringify({ ...sessionStorage })).not.toContain("kuma.db");
   });
 
   it("stops at a preflight denial before any intent, proof or Start", async () => {

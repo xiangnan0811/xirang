@@ -34,7 +34,6 @@ import {
 import { useAuth } from "@/context/auth-context.hooks";
 import type { BackupGaIssue, BackupGaIssueCode } from "@/lib/api/backup-ga-api";
 import { canAccessBackupData, normalizeAppPathname } from "@/lib/backup-navigation";
-import { StepUpPrerequisiteNotice } from "@/components/step-up-prerequisite-notice";
 import { Button } from "@/components/ui/button";
 import { EmptyState } from "@/components/ui/empty-state";
 
@@ -161,7 +160,6 @@ function BackupsDataWorkspace({
       <h2 id="backup-assets-data-title" className="sr-only">
         {t("backups.dataTitle")}
       </h2>
-      {role === "admin" || role === "operator" ? <StepUpPrerequisiteNotice className="m-3" /> : null}
       <BackupAssetsStatusNotice status={assetsStatus} className="m-3" />
       {repositoryIssues.length > 0 ? (
         <div className="border-b border-border px-3 py-3">

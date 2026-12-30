@@ -1,7 +1,7 @@
 import "@testing-library/jest-dom/vitest";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { StrictMode } from "react";
-import { render as rtlRender, screen, waitFor, within, act, type RenderOptions } from "@testing-library/react";
+import { render as rtlRender, screen, waitFor, within, act, fireEvent, type RenderOptions } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import type { ReactElement } from "react";
 import userEvent from "@testing-library/user-event";
@@ -19,6 +19,7 @@ import {
 import { STEP_UP_ACTIONS } from "@/lib/api/totp-api";
 import type { AlertDeliveryStats, NodeRecord, Silence, TaskRecord } from "@/types/domain";
 import type { TaskFailureSummary } from "@/lib/api/tasks-api";
+import { apiClient } from "@/lib/api/client";
 import { NotificationsPage } from "./notifications-page";
 import { AlertCenter } from "./notifications/alert-center";
 
@@ -483,7 +484,7 @@ function deliveryStatParts() {
 }
 
 function alertSurfaces() {
-  const heading = screen.getByRole("heading", { name: "告警中心" });
+  const heading = screen.getByRole("heading", { level: 2, name: "告警列表" });
   const surface = heading.closest("section");
   const mobile = surface?.querySelector(".md\\:hidden");
   const desktop = surface?.querySelector(".hidden.md\\:block");
@@ -494,23 +495,11 @@ function alertSurfaces() {
 }
 
 function deliveryHero() {
-  const hero = screen.getByRole("heading", { name: "通知与告警" }).closest("header");
+  const hero = screen.getByRole("heading", { level: 1, name: "告警中心" }).closest("header");
   if (!(hero instanceof HTMLElement)) {
     throw new Error("missing notifications hero");
   }
   return hero;
-}
-
-function heroCountBadge(label: string) {
-  const badge = Array.from(deliveryHero().querySelectorAll("span")).find((element) =>
-    Array.from(element.childNodes).some(
-      (node) => node.nodeType === Node.TEXT_NODE && (node.textContent ?? "").includes(label),
-    ),
-  );
-  if (!(badge instanceof HTMLElement)) {
-    throw new Error(`missing hero badge ${label}`);
-  }
-  return badge;
 }
 
 /* ---------- tests ---------- */
@@ -593,7 +582,7 @@ function rowMore(surface: HTMLElement, message: string) {
 
 async function chooseSilence(user: { click: (target: Element) => Promise<void> }, more: HTMLElement) {
   await user.click(more);
-  await user.click(await screen.findByRole("menuitem", { name: "静音此类告警" }));
+  await user.click(await screen.findByRole("menuitem", { name: "静默此类告警" }));
 }
 
 // The provider updates Context identity and the core snapshot together; owner guards compare both.
@@ -656,6 +645,171 @@ describe("NotificationsPage", () => {
     expect((await screen.findAllByRole("checkbox", { name: "选择节点 node-1 的告警 E_CONN" }))[0]).toBeChecked();
   });
 
+  it("withdraws rows, total and paging when the list fails, then recovers the same selection in place", async () => {
+    const user = userEvent.setup();
+    const setGlobalSearch = vi.fn();
+    const center = (refreshVersion: number) => <MemoryRouter><AlertCenter token="test-token" canWriteAlerts canTriggerTasks canRetryDelivery integrations={[]} globalSearch="" setGlobalSearch={setGlobalSearch} refreshVersion={refreshVersion} /></MemoryRouter>;
+    const name = { name: "选择节点 node-1 的告警 E_CONN" };
+    const view = rtlRender(center(0));
+    await user.click((await screen.findAllByRole("checkbox", name))[0]);
+    expect(screen.getByRole("navigation", { name: "分页导航" })).toBeInTheDocument();
+
+    mockGetAlertsPaginated.mockRejectedValueOnce(new Error("503")).mockRejectedValueOnce(new Error("503"));
+    view.rerender(center(1));
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("未能读取告警列表");
+    expect(screen.queryAllByRole("checkbox")).toHaveLength(0);
+    expect(screen.getAllByText("总数未知").length).toBeGreaterThan(0);
+    expect(screen.queryByText("共 2 条")).not.toBeInTheDocument();
+    expect(screen.queryByRole("navigation", { name: "分页导航" })).not.toBeInTheDocument();
+    expect(screen.queryByText("当前筛选条件下没有待处理通知")).not.toBeInTheDocument();
+    // Hidden rows must not stay actionable through the bulk bar.
+    expect(screen.queryByRole("button", { name: "标记所选告警为已解决" })).not.toBeInTheDocument();
+    expect(toastErrorMock).not.toHaveBeenCalled();
+
+    const retry = within(alert).getByRole("button", { name: "重试" });
+    await user.click(retry);
+    await waitFor(() => expect(mockGetAlertsPaginated).toHaveBeenCalledTimes(3));
+    expect(await screen.findByRole("button", { name: "重试" })).toHaveFocus();
+    await user.click(screen.getByRole("button", { name: "重试" }));
+    expect((await screen.findAllByRole("checkbox", name))[0]).toBeChecked();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.getByRole("group", { name: "告警列表" })).toHaveFocus();
+    expect(screen.getByText("共 2 条")).toBeInTheDocument();
+  });
+
+  it("returns to the last page that still has alerts instead of showing an empty list", async () => {
+    const user = userEvent.setup();
+    mockGetAlertsPaginated.mockImplementation(async (_token: string, query: { page: number }) => (
+      query.page === 1 ? { items: defaultAlerts, total: mockGetAlertsPaginated.mock.calls.length === 1 ? 45 : 2, page: 1, pageSize: 20 }
+        : { items: [], total: 2, page: query.page, pageSize: 20 }));
+    render(<NotificationsPage />);
+    await screen.findByText("共 45 条");
+    await user.click(screen.getByRole("button", { name: "下一页" }));
+    expect(await screen.findByText("共 2 条")).toBeInTheDocument();
+    expect(mockGetAlertsPaginated.mock.calls.map((call) => call[1].page)).toEqual([1, 2, 1]);
+    expect((await screen.findAllByText("连接失败")).length).toBeGreaterThan(0);
+    expect(screen.queryByText("当前筛选条件下没有待处理通知")).not.toBeInTheDocument();
+  });
+
+  it("withdraws delivery records when a reread fails and ignores a slower earlier read", async () => {
+    const user = userEvent.setup();
+    render(<NotificationsPage />);
+    await screen.findByText("共 2 条");
+    const slow = createDeferred<unknown[]>();
+    mockGetAlertDeliveries.mockReset().mockReturnValueOnce(slow.promise).mockRejectedValueOnce(new Error("503"))
+      .mockResolvedValue([{ id: "delivery-9", alertId: "alert-open", integrationId: "int-1", status: "failed", lastError: "line one\nhttps://host.example/very/long/path", createdAt: "x" }]);
+    // The record entry is a direct action on the row.
+    const open = screen.getAllByRole("button", { name: "投递记录" })[0];
+    await user.click(open);
+    expect(open).toHaveAttribute("aria-expanded", "true");
+    await user.click(open);
+    await user.click(open);
+    const alerts = await screen.findAllByRole("alert");
+    expect(alerts[0]).toHaveTextContent("未能读取投递记录");
+    await act(async () => slow.resolve([]));
+    expect(screen.queryByText("暂无投递记录")).not.toBeInTheDocument();
+    expect(toastErrorMock).not.toHaveBeenCalled();
+    await user.click(within(alerts[0]).getByRole("button", { name: "重试" }));
+    expect((await screen.findAllByText("投递 #9")).length).toBeGreaterThan(0);
+    // The whole reason stays readable, not a clipped preview.
+    expect(screen.getAllByText(/line one\s+https:\/\/host\.example\/very\/long\/path/)[0]).not.toHaveClass("truncate");
+  });
+
+  it("does not offer to resend deliveries that policy decided against", async () => {
+    const user = userEvent.setup();
+    mockGetAlertDeliveries.mockResolvedValue([
+      { id: "delivery-1", alertId: "alert-open", integrationId: "int-1", status: "failed", decision: "suppressed", createdAt: "x" },
+      { id: "delivery-2", alertId: "alert-open", integrationId: "int-1", status: "failed", decision: "deliver", createdAt: "x" },
+    ]);
+    render(<NotificationsPage />);
+    await screen.findByText("共 2 条");
+    await user.click(screen.getAllByRole("button", { name: "投递记录" })[0]);
+    const panel = (await screen.findAllByRole("region", { name: "告警 E_CONN 的投递记录" }))[0];
+    expect(await within(panel).findByText(/已由策略决定（suppressed）/)).toBeInTheDocument();
+    expect(within(panel).getAllByRole("button", { name: "重发通知" })).toHaveLength(1);
+    await user.click(within(panel).getByRole("button", { name: "重发全部失败投递" }));
+    await waitFor(() => expect(mockRetryDelivery).toHaveBeenCalledTimes(1));
+    expect(mockRetryDelivery).toHaveBeenCalledWith("test-token", "delivery-2");
+  });
+
+  it.each(["viewer", "operator"] as const)("shows a %s the failure reason without suggesting a resend", async (role) => {
+    const user = userEvent.setup();
+    syncAuth({ token: "test-token", role });
+    mockGetAlertDeliveries.mockResolvedValue([
+      { id: "delivery-1", alertId: "alert-open", integrationId: "int-1", status: "failed", decision: "deliver", lastError: "SMTP timeout", createdAt: "x" },
+    ]);
+    render(<NotificationsPage />);
+    await screen.findByText("共 2 条");
+    await user.click(screen.getAllByRole("button", { name: "投递记录" })[0]);
+    const panel = (await screen.findAllByRole("region", { name: "告警 E_CONN 的投递记录" }))[0];
+    expect(await within(panel).findByText("SMTP timeout")).toBeInTheDocument();
+    expect(within(panel).getByText("当前为只读权限，可在此查看投递失败原因。")).toBeInTheDocument();
+    expect(within(panel).queryByText(/重发/)).not.toBeInTheDocument();
+  });
+
+  it("explains in the existing confirmation what a re-run covers", async () => {
+    const user = userEvent.setup();
+    render(<NotificationsPage />);
+    await screen.findByText("共 2 条");
+    await user.click(screen.getAllByRole("button", { name: "重新执行" })[0]);
+    const dialog = await screen.findByRole("alertdialog");
+    for (const text of ["当前已保存的任务配置重新执行整个任务", "不是只补失败的文件", "不会扩展到同策略的其他节点", "成功或带警告完成，依赖它的下游任务链仍可能按既有规则触发"]) {
+      expect(dialog).toHaveTextContent(text);
+    }
+  });
+
+  it("does not count channels it could not read, and retries only that read", async () => {
+    const user = userEvent.setup();
+    const refreshIntegrations = vi.fn().mockRejectedValueOnce(new Error("503")).mockResolvedValue(undefined);
+    createContext({ refreshIntegrations });
+    render(<NotificationsPage />);
+    await waitFor(() => expect(alertStatCard("已启用渠道").card).toHaveTextContent("通知渠道加载失败"));
+    expect(alertStatCard("已启用渠道").value).toHaveTextContent("—");
+    expect(alertStatCard("已启用渠道").card).not.toHaveTextContent("0/0");
+    const listReads = mockGetAlertsPaginated.mock.calls.length;
+    await user.click(screen.getByRole("button", { name: "重试加载通知渠道" }));
+    await waitFor(() => expect(alertStatCard("已启用渠道").value).toHaveTextContent("1/1"));
+    expect(alertStatCard("已启用渠道").card).toHaveTextContent("启用不代表每条都发送，还受阈值、冷却和静默规则限制");
+    expect(mockGetAlertsPaginated).toHaveBeenCalledTimes(listReads);
+  });
+
+  it("opens the failed list above everything else, keeps ordinary paging, and returns focus on close", async () => {
+    const user = userEvent.setup();
+    const reads: string[] = [];
+    server.use(http.get("/api/v1/alerts/failed-deliveries", ({ request }) => {
+      reads.push(new URL(request.url).search);
+      return HttpResponse.json({ code: 0, message: "ok", data: { window_hours: 24, next_cursor: null, items: [{
+        id: 31, alert_id: 7, integration_id: 1, integration_name: "运维邮箱", created_at: "2026-12-30T01:00:00Z", attempt_count: 4, next_retry_at: null,
+      }] } });
+    }));
+    mockGetAlertsPaginated.mockImplementation(async (_token: string, query: { page: number }) => ({ items: defaultAlerts, total: 45, page: query.page, pageSize: 20 }));
+    render(<NotificationsPage />);
+    await screen.findByText("共 45 条");
+    await user.click(screen.getByRole("button", { name: "下一页" }));
+    await waitFor(() => expect(mockGetAlertsPaginated).toHaveBeenCalledTimes(2));
+    // MemoryRouter starts at "/", so enter through the 24h failure stat card link.
+    await waitFor(() => expect(deliveryStatParts().value).toHaveTextContent("1"));
+    await user.click(deliveryStatParts().card);
+    expect(await screen.findByText("投递 #31")).toBeInTheDocument();
+    expect(reads).toEqual(["?hours=24"]);
+    const panel = screen.getByRole("region", { name: "失败投递" });
+    expect(panel.compareDocumentPosition(screen.getByText("24h 投递失败")) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0);
+    expect(within(panel).getByRole("link")).toHaveAttribute("href", "/app/notifications?alert=alert-7");
+    expect(mockGetAlertsPaginated).toHaveBeenCalledTimes(2);
+    expect(screen.getByText("第 2 页 · 共 45 条")).toBeInTheDocument();
+    await user.click(within(panel).getByRole("button", { name: "返回正常视图" }));
+    expect(screen.queryByRole("region", { name: "失败投递" })).not.toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole("textbox", { name: "告警关键词筛选" })).toHaveFocus());
+  });
+
+  it("links the 24-hour failure statistic to the failed list without repeating a hero badge", async () => {
+    render(<NotificationsPage />);
+    await waitFor(() => expect(deliveryStatParts().value).toHaveTextContent("1"));
+    expect(deliveryStatParts().card).toHaveAttribute("href", "/app/notifications?delivery=failed&hours=24");
+    expect(within(deliveryHero()).queryByRole("link", { name: /投递失败/ })).not.toBeInTheDocument();
+  });
+
   it("discards alert responses from the previous token session", async () => {
     let resolveOld: (value: { items: typeof defaultAlerts; total: number }) => void = () => {};
     mockGetAlertsPaginated.mockImplementationOnce(() => new Promise((resolve) => { resolveOld = resolve; }));
@@ -675,11 +829,15 @@ describe("NotificationsPage", () => {
     render(<NotificationsPage />);
 
     expect(
-      await screen.findByRole("heading", { name: "通知与告警" })
+      await screen.findByRole("heading", { level: 1, name: "告警中心" })
     ).toBeInTheDocument();
-    expect(await screen.findByText("1 条待处理")).toBeInTheDocument();
-    expect(screen.getByText("1/1 通道启用")).toBeInTheDocument();
-    expect(screen.getByText("告警中心")).toBeInTheDocument();
+    await waitFor(() => expect(alertStatCard("待处理告警").value).toHaveTextContent("1"));
+    await waitFor(() => expect(alertStatCard("已启用渠道").value).toHaveTextContent("1/1"));
+    const statGrid = alertStatCard("待处理告警").card.parentElement;
+    expect(statGrid).toHaveClass("xl:grid-cols-5", "[&>:last-child]:col-span-2", "xl:[&>:last-child]:col-span-1");
+    expect(within(deliveryHero()).queryByText("1 条待处理")).not.toBeInTheDocument();
+    expect(within(deliveryHero()).queryByText("1/1 渠道启用")).not.toBeInTheDocument();
+    expect(screen.getByRole("heading", { level: 2, name: "告警列表" })).toBeInTheDocument();
   });
 
   it("\u652F\u6301\u591A\u7EF4\u7B5B\u9009\u4E0E\u91CD\u7F6E", async () => {
@@ -772,7 +930,7 @@ describe("NotificationsPage", () => {
     render(<NotificationsPage />);
     expect(await screen.findByText("\u5171 2 \u6761")).toBeInTheDocument();
 
-    await user.click(screen.getAllByRole("button", { name: "发起新的任务执行" })[0]);
+    await user.click(screen.getAllByRole("button", { name: "重新执行" })[0]);
     const confirmation = await screen.findByRole("alertdialog");
     expect(confirmation).toHaveTextContent("task-101");
     expect(confirmation).toHaveTextContent("node-1");
@@ -799,7 +957,7 @@ describe("NotificationsPage", () => {
     const user = userEvent.setup();
     render(<NotificationsPage />);
     await screen.findByText("共 2 条");
-    await user.click(screen.getAllByRole("button", { name: "发起新的任务执行" })[0]);
+    await user.click(screen.getAllByRole("button", { name: "重新执行" })[0]);
     await user.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "取消" }));
     expect(mockRequestTaskManualTriggerCredentialGrant).not.toHaveBeenCalled();
     expect(mockTriggerTask).not.toHaveBeenCalled();
@@ -820,7 +978,7 @@ describe("NotificationsPage", () => {
       const user = userEvent.setup();
       render(<NotificationsPage />);
       await screen.findByText("共 2 条");
-      await user.click(screen.getAllByRole("button", { name: "发起新的任务执行" })[0]);
+      await user.click(screen.getAllByRole("button", { name: "重新执行" })[0]);
       await user.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "发起执行" }));
       expect(await screen.findByText(/当前任务状态无法安全确认或已改变/)).toBeInTheDocument();
       expect(mockRequestTaskManualTriggerCredentialGrant).toHaveBeenCalledTimes(1);
@@ -837,7 +995,7 @@ describe("NotificationsPage", () => {
     const user = userEvent.setup();
     render(<NotificationsPage />);
     await screen.findByText("共 2 条");
-    await user.click(screen.getAllByRole("button", { name: "发起新的任务执行" })[0]);
+    await user.click(screen.getAllByRole("button", { name: "重新执行" })[0]);
     await user.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "发起执行" }));
     await waitFor(() => expect(readStorage).toHaveBeenCalledTimes(2));
     expect(mockTriggerTask).not.toHaveBeenCalled();
@@ -852,7 +1010,7 @@ describe("NotificationsPage", () => {
     const user = userEvent.setup();
     render(<NotificationsPage />);
     await screen.findByText("共 2 条");
-    await user.click(screen.getAllByRole("button", { name: "发起新的任务执行" })[0]);
+    await user.click(screen.getAllByRole("button", { name: "重新执行" })[0]);
     expect(await screen.findByText(/当前任务状态无法安全确认或已改变/)).toBeInTheDocument();
     expect(mockRequestTaskManualTriggerCredentialGrant).not.toHaveBeenCalled();
     expect(mockTriggerTask).not.toHaveBeenCalled();
@@ -864,13 +1022,13 @@ describe("NotificationsPage", () => {
     const user = userEvent.setup();
     render(<NotificationsPage />);
     await screen.findByText("共 2 条");
-    await user.click(screen.getAllByRole("button", { name: "发起新的任务执行" })[0]);
+    await user.click(screen.getAllByRole("button", { name: "重新执行" })[0]);
     await user.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "发起执行" }));
     expect(await screen.findByText(/执行请求结果未确认/)).toBeInTheDocument();
     await waitFor(() => expect(mockGetTask).toHaveBeenCalledTimes(3));
     expect(mockTriggerTask).toHaveBeenCalledTimes(1);
     expect(screen.queryByRole("link", { name: "查看本次执行日志" })).not.toBeInTheDocument();
-    const buttons = screen.getAllByRole("button", { name: "发起新的任务执行" });
+    const buttons = screen.getAllByRole("button", { name: "重新执行" });
     expect(buttons[0]).toBeDisabled();
     expect(screen.getAllByRole("link", { name: "查看任务当前状态" })[0]).toHaveAttribute("href", "/app/tasks?taskIds=101");
   });
@@ -885,7 +1043,7 @@ describe("NotificationsPage", () => {
       const user = userEvent.setup();
       render(<NotificationsPage />);
       await screen.findByText("共 2 条");
-      await user.click(screen.getAllByRole("button", { name: "发起新的任务执行" })[0]);
+      await user.click(screen.getAllByRole("button", { name: "重新执行" })[0]);
       await user.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "发起执行" }));
       expect(await screen.findByRole("link", { name: "查看本次执行日志" })).toHaveAttribute("href", "/app/logs?task=101&run=1");
       expect(mockRequestTaskManualTriggerCredentialGrant).toHaveBeenCalledTimes(2);
@@ -906,7 +1064,7 @@ describe("NotificationsPage", () => {
       const user = userEvent.setup();
       render(<NotificationsPage />);
       await screen.findByText("共 2 条");
-      await user.click(screen.getAllByRole("button", { name: "发起新的任务执行" })[0]);
+      await user.click(screen.getAllByRole("button", { name: "重新执行" })[0]);
       await user.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "发起执行" }));
       await screen.findByText(/执行请求结果未确认/);
       await waitFor(() => expect(mockGetTask).toHaveBeenCalledTimes(3));
@@ -926,7 +1084,7 @@ describe("NotificationsPage", () => {
     const user = userEvent.setup();
     render(<NotificationsPage />);
     await screen.findByText("共 2 条");
-    await user.click(screen.getAllByRole("button", { name: "发起新的任务执行" })[0]);
+    await user.click(screen.getAllByRole("button", { name: "重新执行" })[0]);
     await screen.findByText(/当前任务状态无法安全确认或已改变/);
     expect(mockRequestTaskManualTriggerCredentialGrant).not.toHaveBeenCalled();
     expect(mockTriggerTask).not.toHaveBeenCalled();
@@ -937,7 +1095,7 @@ describe("NotificationsPage", () => {
     const user = userEvent.setup();
     render(<NotificationsPage />);
     await screen.findByText("共 2 条");
-    await user.click(screen.getAllByRole("button", { name: "发起新的任务执行" })[0]);
+    await user.click(screen.getAllByRole("button", { name: "重新执行" })[0]);
     await user.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "发起执行" }));
     await screen.findByText(/当前任务状态无法安全确认或已改变/);
     expect(mockRequestTaskManualTriggerCredentialGrant).toHaveBeenCalledTimes(1);
@@ -950,7 +1108,7 @@ describe("NotificationsPage", () => {
     const user = userEvent.setup();
     const view = render(<NotificationsPage />);
     await screen.findByText("共 2 条");
-    await user.click(screen.getAllByRole("button", { name: "发起新的任务执行" })[0]);
+    await user.click(screen.getAllByRole("button", { name: "重新执行" })[0]);
     syncAuth({ token: "test-token", role: "viewer" });
     view.rerender(<MemoryRouter><NotificationsPage /></MemoryRouter>);
     await act(async () => pending.resolve(retryTask()));
@@ -1214,6 +1372,73 @@ describe("NotificationsPage", () => {
     expect((await screen.findAllByText(/重发结果未确认/)).length).toBeGreaterThan(0);
   });
 
+  it("blocks synchronous cross-entry single and batch resend clicks with one shared in-flight lock", async () => {
+    const user = userEvent.setup();
+    const pending = createDeferred<void>();
+    mockGetAlertDeliveries.mockResolvedValue([
+      { id: "delivery-a", alertId: "alert-open", integrationId: "int-1", status: "failed", attemptCount: 1, createdAt: "2026-02-24 10:01:00" },
+      { id: "delivery-b", alertId: "alert-open", integrationId: "int-1", status: "failed", attemptCount: 1, createdAt: "2026-02-24 10:01:30" },
+    ]);
+    mockRetryDelivery.mockReturnValueOnce(pending.promise);
+    render(<NotificationsPage />);
+    await screen.findByText("共 2 条");
+    await user.click(screen.getAllByRole("button", { name: "更多操作" })[0]);
+    await user.click(await screen.findByRole("menuitem", { name: "投递记录" }));
+    const panel = (await screen.findAllByRole("region", { name: "告警 E_CONN 的投递记录" }))[0];
+    const single = within(panel).getAllByRole("button", { name: "重发通知" })[0];
+    const batch = within(panel).getByRole("button", { name: "重发全部失败投递" });
+
+    act(() => {
+      fireEvent.click(single);
+      fireEvent.click(batch);
+    });
+    expect(mockRetryDelivery).toHaveBeenCalledTimes(1);
+    expect(mockRetryDelivery).toHaveBeenCalledWith("test-token", "delivery-a");
+    await act(async () => pending.resolve(undefined));
+    await waitFor(() => expect(mockGetAlertDeliveries).toHaveBeenCalledTimes(2));
+  });
+
+  it("keeps an unknown delivery locked on missing, in-progress, mismatched, or insufficient attempt evidence", async () => {
+    const user = userEvent.setup();
+    const original = { id: "delivery-1", alertId: "alert-open", integrationId: "int-1", status: "failed", attemptCount: 2, createdAt: "2026-02-24 10:01:00" };
+    const error = new ApiError(400, "receipt commit failed");
+    error.httpStatus = 400;
+    mockGetAlertDeliveries
+      .mockResolvedValueOnce([original])
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([{ ...original, status: "retrying", attemptCount: 3 }])
+      .mockResolvedValueOnce([{ ...original, alertId: "alert-other", status: "sent", attemptCount: 4 }])
+      .mockResolvedValueOnce([{ ...original, attemptCount: 2 }])
+      .mockResolvedValueOnce([{ ...original, attemptCount: 1 }])
+      .mockResolvedValueOnce([{ id: "delivery-1", alertId: "alert-open", integrationId: "int-1", status: "failed", createdAt: "2026-02-24 10:01:00" }])
+      .mockResolvedValueOnce([{ ...original, attemptCount: 3 }]);
+    mockRetryDelivery.mockRejectedValueOnce(error);
+    render(<NotificationsPage />);
+    await screen.findByText("共 2 条");
+    await user.click(screen.getAllByRole("button", { name: "更多操作" })[0]);
+    await user.click(await screen.findByRole("menuitem", { name: "投递记录" }));
+    const panel = (await screen.findAllByRole("region", { name: "告警 E_CONN 的投递记录" }))[0];
+    await user.click(within(panel).getByRole("button", { name: "重发通知" }));
+    await waitFor(() => expect(mockGetAlertDeliveries).toHaveBeenCalledTimes(2));
+
+    for (let read = 3; read <= 7; read += 1) {
+      expect(within(panel).getByText(/重发结果未确认/)).toBeInTheDocument();
+      const recheck = within(panel).getByRole("button", { name: "复查投递记录" });
+      await waitFor(() => expect(recheck).toBeEnabled());
+      await user.click(recheck);
+      await waitFor(() => expect(mockGetAlertDeliveries).toHaveBeenCalledTimes(read));
+    }
+    expect(within(panel).getByText(/重发结果未确认/)).toBeInTheDocument();
+    expect(within(panel).getByRole("button", { name: "重发通知" })).toBeDisabled();
+
+    const finalRecheck = within(panel).getByRole("button", { name: "复查投递记录" });
+    await waitFor(() => expect(finalRecheck).toBeEnabled());
+    await user.click(finalRecheck);
+    await waitFor(() => expect(within(panel).queryByText(/重发结果未确认/)).not.toBeInTheDocument());
+    expect(within(panel).getByRole("button", { name: "重发通知" })).toBeEnabled();
+    expect(mockRetryDelivery).toHaveBeenCalledTimes(1);
+  });
+
   it("bulk retry fans out across all failed deliveries", async () => {
     const user = userEvent.setup();
     // Seed 2 failed deliveries
@@ -1267,7 +1492,7 @@ describe("NotificationsPage", () => {
     const { card } = deliveryStatParts();
     expect(card).toHaveAttribute("data-tone", "warning");
     expect(card).toHaveTextContent("近 24 小时内失败的通知投递数");
-    expect(deliveryHero()).toHaveTextContent("1 条投递失败");
+    expect(within(deliveryHero()).queryByText("1 条投递失败")).not.toBeInTheDocument();
   });
 
   it("顶部投递失败在首次和刷新失败时保持未知，恢复后显示数字", async () => {
@@ -1290,8 +1515,6 @@ describe("NotificationsPage", () => {
     expect(deliveryStatParts().value.textContent).toBe("—");
     expect(deliveryStatParts().card).toHaveTextContent("获取告警投递统计失败");
     expect(deliveryStatParts().card).not.toHaveAttribute("data-tone", "success");
-    expect(deliveryHero()).toHaveTextContent("获取告警投递统计失败");
-    expect(deliveryHero()).not.toHaveTextContent("条投递失败");
 
     mode = "defer";
     createContext({ fetchAlertDeliveryStats, refreshVersion: 1 });
@@ -1302,8 +1525,6 @@ describe("NotificationsPage", () => {
     });
     expect(deliveryStatParts().value.textContent).toBe("—");
     expect(deliveryStatParts().card).not.toHaveAttribute("data-tone", "success");
-    expect(deliveryHero()).toHaveTextContent("加载中...");
-    expect(deliveryHero()).not.toHaveTextContent("获取告警投递统计失败");
 
     await act(async () => {
       requests.at(-1)?.reject(new Error("refresh down"));
@@ -1313,7 +1534,6 @@ describe("NotificationsPage", () => {
     });
     expect(deliveryStatParts().value.textContent).toBe("—");
     expect(deliveryStatParts().card).toHaveTextContent("获取告警投递统计失败");
-    expect(deliveryHero()).not.toHaveTextContent("条投递失败");
 
     createContext({ fetchAlertDeliveryStats, refreshVersion: 2 });
     view.rerender(<MemoryRouter><NotificationsPage /></MemoryRouter>);
@@ -1328,7 +1548,6 @@ describe("NotificationsPage", () => {
     });
     expect(deliveryStatParts().card).toHaveAttribute("data-tone", "warning");
     expect(deliveryStatParts().card).toHaveTextContent("近 24 小时内失败的通知投递数");
-    expect(deliveryHero()).toHaveTextContent("2 条投递失败");
   });
 
   it("迟到的旧身份投递统计不能写回当前顶部数字", async () => {
@@ -1361,7 +1580,6 @@ describe("NotificationsPage", () => {
     });
     expect(deliveryStatParts().value.textContent).toBe("—");
     expect(deliveryStatParts().card).toHaveTextContent("加载中...");
-    expect(deliveryHero()).not.toHaveTextContent("7 条投递失败");
 
     syncAuth({ token: "user-c", role: "admin" });
     view.rerender(<MemoryRouter><NotificationsPage /></MemoryRouter>);
@@ -1378,7 +1596,6 @@ describe("NotificationsPage", () => {
     expect(deliveryStatParts().card).toHaveTextContent("加载中...");
     expect(deliveryStatParts().card).not.toHaveTextContent("获取告警投递统计失败");
     expect(deliveryStatParts().card).not.toHaveAttribute("data-tone", "success");
-    expect(deliveryHero()).not.toHaveTextContent("获取告警投递统计失败");
 
     await act(async () => {
       calls.at(-1)?.resolve(deliveryStatsResult({ totalSent: 8, totalFailed: 2, successRate: 80 }));
@@ -1386,8 +1603,6 @@ describe("NotificationsPage", () => {
     await waitFor(() => {
       expect(deliveryStatParts().value.textContent).toBe("2");
     });
-    expect(deliveryHero()).toHaveTextContent("2 条投递失败");
-    expect(deliveryHero()).not.toHaveTextContent("7 条投递失败");
   });
 
   it("退出登录后不保留上一身份的投递失败数字", async () => {
@@ -1417,9 +1632,8 @@ describe("NotificationsPage", () => {
     });
     expect(deliveryStatParts().value.textContent).toBe("—");
     expect(deliveryStatParts().card).not.toHaveAttribute("data-tone", "success");
-    expect(deliveryHero()).not.toHaveTextContent("4 条投递失败");
-    expect(deliveryHero()).toHaveTextContent("暂无可用的投递统计");
-    expect(deliveryHero()).not.toHaveTextContent("加载中...");
+    expect(deliveryStatParts().card).toHaveTextContent("暂无可用的投递统计");
+    expect(deliveryStatParts().card).not.toHaveTextContent("加载中...");
     expect(fetchAlertDeliveryStats).toHaveBeenCalledTimes(beforeLogout);
   });
 
@@ -1433,7 +1647,7 @@ describe("NotificationsPage", () => {
     });
     const { card } = failureStatParts();
     expect(card).toHaveAttribute("data-tone", "info");
-    expect(card).toHaveTextContent("现存执行历史中，过去 24 小时内失败过的去重任务数；清理或删除历史后可能减少。");
+    expect(card).toHaveTextContent("按任务去重，清理历史后可能减少");
     expect(failureStatParts().value.textContent).not.toBe("1");
     expect(screen.queryByRole("button", { name: "重试失败任务统计" })).not.toBeInTheDocument();
     expect(tasksRef.current.refreshTasks).not.toHaveBeenCalled();
@@ -1527,7 +1741,7 @@ describe("NotificationsPage", () => {
     view.rerender(<MemoryRouter><NotificationsPage /></MemoryRouter>);
     expect(failureStatParts().value.textContent).toBe("—");
     expect(failureStatParts().card).toHaveTextContent("加载中...");
-    expect(failureStatParts().card).not.toHaveTextContent("现存执行历史中，过去 24 小时内失败过的去重任务数；清理或删除历史后可能减少。");
+    expect(failureStatParts().card).not.toHaveTextContent("按任务去重，清理历史后可能减少");
     expect(calls.length).toBe(2);
 
     await act(async () => {
@@ -1720,8 +1934,6 @@ describe("NotificationsPage", () => {
     expect(alertStatCard("待处理告警").card).toHaveTextContent("加载中...");
     expect(alertStatCard("待处理告警").card).not.toHaveAttribute("data-tone", "destructive");
     expect(alertStatCard("严重告警").card).not.toHaveAttribute("data-tone", "warning");
-    expect(deliveryHero()).toHaveTextContent("加载中...");
-    expect(deliveryHero()).not.toHaveTextContent("0 条待处理");
     await waitFor(() => {
       expect(calls.length).toBe(1);
     });
@@ -1746,8 +1958,9 @@ describe("NotificationsPage", () => {
     expect(alertStatCard("严重告警").value).toHaveTextContent("1");
     expect(alertStatCard("待处理告警").card).toHaveAttribute("data-tone", "destructive");
     expect(alertStatCard("严重告警").card).toHaveAttribute("data-tone", "warning");
-    expect(alertStatCard("待处理告警").card).toHaveTextContent("当前待处理的告警数量");
-    expect(deliveryHero()).toHaveTextContent("4 条待处理");
+    expect(alertStatCard("待处理告警").card).not.toHaveTextContent("当前待处理的告警数量");
+    expect(alertStatCard("严重告警").card).not.toHaveTextContent("当前严重级别的告警数量");
+    expect(within(deliveryHero()).queryByText("4 条待处理")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "重试告警统计" })).not.toBeInTheDocument();
   });
 
@@ -1771,8 +1984,6 @@ describe("NotificationsPage", () => {
     expect(alertStatCard("严重告警").value).toHaveTextContent("—");
     expect(alertStatCard("待处理告警").value).not.toHaveTextContent("9");
     expect(alertStatCard("待处理告警").card).toHaveTextContent("告警统计加载失败");
-    expect(deliveryHero()).toHaveTextContent("告警统计加载失败");
-    expect(deliveryHero()).not.toHaveTextContent("0 条待处理");
 
     const retry = screen.getByRole("button", { name: "重试告警统计" });
     expect(retry).toHaveTextContent("重试");
@@ -1792,7 +2003,6 @@ describe("NotificationsPage", () => {
       expect(alertStatCard("待处理告警").value).toHaveTextContent("9");
     });
     expect(alertStatCard("严重告警").value).toHaveTextContent("3");
-    expect(deliveryHero()).toHaveTextContent("9 条待处理");
     expect(alertStatCard("待处理告警").card).not.toHaveTextContent("告警统计加载失败");
   });
 
@@ -1846,17 +2056,14 @@ describe("NotificationsPage", () => {
       expect(alertStatCard("待处理告警").value).toHaveTextContent("7");
     });
     expect(alertStatCard("严重告警").value).toHaveTextContent("2");
-    expect(deliveryHero()).toHaveTextContent("7 条待处理");
 
     await act(async () => {
       failureCalls[0]?.reject(new Error("old failure"));
     });
     expect(alertStatCard("待处理告警").value).toHaveTextContent("7");
     expect(alertStatCard("严重告警").value).toHaveTextContent("2");
-    expect(deliveryHero()).toHaveTextContent("7 条待处理");
     expect(alertStatCard("待处理告警").card).not.toHaveTextContent("告警统计加载失败");
     expect(alertStatCard("严重告警").card).not.toHaveTextContent("告警统计加载失败");
-    expect(deliveryHero()).not.toHaveTextContent("告警统计加载失败");
     expect(screen.queryByRole("button", { name: "重试告警统计" })).not.toBeInTheDocument();
   });
 
@@ -1954,7 +2161,6 @@ describe("NotificationsPage", () => {
     expect(alertStatCard("严重告警").value).toHaveTextContent("—");
     expect(alertStatCard("待处理告警").card).toHaveTextContent("暂无可用的告警统计");
     expect(alertStatCard("待处理告警").card).not.toHaveTextContent("加载中...");
-    expect(deliveryHero()).toHaveTextContent("暂无可用的告警统计");
     expect(screen.queryByRole("button", { name: "重试告警统计" })).not.toBeInTheDocument();
   });
 
@@ -2101,8 +2307,6 @@ describe("NotificationsPage", () => {
       expect(alertStatCard("待处理告警").value).toHaveTextContent("0");
     });
     expect(alertStatCard("严重告警").value).toHaveTextContent("0");
-    expect(deliveryHero()).toHaveTextContent("0 条待处理");
-    expect(heroCountBadge("0 条待处理")).toHaveAttribute("data-tone", "success");
     expect(alertStatCard("待处理告警").card).not.toHaveTextContent("告警统计加载失败");
   });
 
@@ -2164,7 +2368,6 @@ describe("NotificationsPage", () => {
       expect(alertStatCard("待处理告警").value).toHaveTextContent("9");
     });
     expect(alertStatCard("严重告警").value).toHaveTextContent("3");
-    expect(deliveryHero()).toHaveTextContent("9 条待处理");
 
     createContext({ refreshVersion: 1 });
     view.rerender(<MemoryRouter><NotificationsPage /></MemoryRouter>);
@@ -2173,7 +2376,6 @@ describe("NotificationsPage", () => {
     expect(alertStatCard("待处理告警").card).toHaveTextContent("加载中...");
     expect(alertStatCard("待处理告警").value).not.toHaveTextContent("9");
     expect(alertStatCard("严重告警").value).not.toHaveTextContent("3");
-    expect(deliveryHero()).not.toHaveTextContent("9 条待处理");
     await waitFor(() => {
       expect(calls.length).toBe(2);
     });
@@ -2188,8 +2390,6 @@ describe("NotificationsPage", () => {
     expect(alertStatCard("严重告警").value).toHaveTextContent("—");
     expect(alertStatCard("待处理告警").value).not.toHaveTextContent("9");
     expect(alertStatCard("严重告警").value).not.toHaveTextContent("3");
-    expect(deliveryHero()).toHaveTextContent("告警统计加载失败");
-    expect(deliveryHero()).not.toHaveTextContent("9 条待处理");
 
     await user.click(screen.getByRole("button", { name: "重试告警统计" }));
     expect(alertStatCard("待处理告警").value).toHaveTextContent("—");
@@ -2207,10 +2407,8 @@ describe("NotificationsPage", () => {
       expect(alertStatCard("待处理告警").value).toHaveTextContent("2");
     });
     expect(alertStatCard("严重告警").value).toHaveTextContent("1");
-    expect(deliveryHero()).toHaveTextContent("2 条待处理");
     expect(alertStatCard("待处理告警").value).not.toHaveTextContent("9");
     expect(alertStatCard("严重告警").value).not.toHaveTextContent("3");
-    expect(deliveryHero()).not.toHaveTextContent("9 条待处理");
     expect(alertStatCard("待处理告警").card).not.toHaveTextContent("告警统计加载失败");
     expect(screen.queryByRole("button", { name: "重试告警统计" })).not.toBeInTheDocument();
   });
@@ -2222,10 +2420,10 @@ describe("NotificationsPage", () => {
     expect(await screen.findByText("共 2 条")).toBeInTheDocument();
     const { mobile, desktop } = alertSurfaces();
 
-    expect(within(mobile).getAllByRole("button", { name: "发起新的任务执行" })).toHaveLength(2);
+    expect(within(mobile).getAllByRole("button", { name: "重新执行" })).toHaveLength(2);
     expect(within(mobile).getByRole("checkbox", { name: "选择节点 node-1 的告警 E_CONN" })).toBeInTheDocument();
     expect(within(mobile).queryByRole("checkbox", { name: "选择当前页所有未解决告警" })).not.toBeInTheDocument();
-    expect(within(desktop).getAllByRole("button", { name: "发起新的任务执行" })).toHaveLength(2);
+    expect(within(desktop).getAllByRole("button", { name: "重新执行" })).toHaveLength(2);
     expect(within(desktop).getByRole("checkbox", { name: "选择当前页所有未解决告警" })).toBeInTheDocument();
     expect(within(desktop).getByRole("checkbox", { name: "选择节点 node-1 的告警 E_CONN" })).toBeInTheDocument();
 
@@ -2250,7 +2448,7 @@ describe("NotificationsPage", () => {
     expect(screen.getByRole("menuitem", { name: "解决此节点未处理告警" })).toBeInTheDocument();
     await user.click(screen.getByRole("menuitem", { name: "投递记录" }));
 
-    await user.click(within(liveDesktop).getAllByRole("button", { name: "发起新的任务执行" })[0]);
+    await user.click(within(liveDesktop).getAllByRole("button", { name: "重新执行" })[0]);
     await user.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "发起执行" }));
     await waitFor(() => {
       expect(mockRequestTaskManualTriggerCredentialGrant).toHaveBeenCalledWith("test-token", {
@@ -2295,8 +2493,8 @@ describe("NotificationsPage", () => {
 
     expect(within(mobile).queryByRole("checkbox")).not.toBeInTheDocument();
     expect(within(desktop).queryByRole("checkbox")).not.toBeInTheDocument();
-    expect(within(mobile).queryByRole("button", { name: "发起新的任务执行" })).not.toBeInTheDocument();
-    expect(within(desktop).queryByRole("button", { name: "发起新的任务执行" })).not.toBeInTheDocument();
+    expect(within(mobile).queryByRole("button", { name: "重新执行" })).not.toBeInTheDocument();
+    expect(within(desktop).queryByRole("button", { name: "重新执行" })).not.toBeInTheDocument();
 
     await user.click(within(mobile).getAllByRole("button", { name: "更多操作" })[0]);
     expect(screen.getByRole("menuitem", { name: "投递记录" })).toBeInTheDocument();
@@ -2336,8 +2534,8 @@ describe("NotificationsPage", () => {
     const { mobile, desktop } = alertSurfaces();
     expect(within(mobile).queryByRole("checkbox")).not.toBeInTheDocument();
     expect(within(desktop).queryByRole("checkbox")).not.toBeInTheDocument();
-    expect(within(mobile).queryByRole("button", { name: "发起新的任务执行" })).not.toBeInTheDocument();
-    expect(within(desktop).queryByRole("button", { name: "发起新的任务执行" })).not.toBeInTheDocument();
+    expect(within(mobile).queryByRole("button", { name: "重新执行" })).not.toBeInTheDocument();
+    expect(within(desktop).queryByRole("button", { name: "重新执行" })).not.toBeInTheDocument();
     expect(mockAckAlert).not.toHaveBeenCalled();
     expect(mockResolveAlert).not.toHaveBeenCalled();
     expect(mockResolveAlertsBulk).not.toHaveBeenCalled();
@@ -2435,7 +2633,7 @@ describe("NotificationsPage", () => {
     mockRequestTaskManualTriggerCredentialGrant.mockReturnValueOnce(grant.promise);
     const view = render(<NotificationsPage />);
     expect(await screen.findByText("共 2 条")).toBeInTheDocument();
-    await user.click(screen.getAllByRole("button", { name: "发起新的任务执行" })[0]);
+    await user.click(screen.getAllByRole("button", { name: "重新执行" })[0]);
     await user.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "发起执行" }));
     await waitFor(() => {
       expect(mockRequestTaskManualTriggerCredentialGrant).toHaveBeenCalledTimes(1);
@@ -2539,7 +2737,7 @@ describe("NotificationsPage", () => {
     render(<NotificationsPage />);
     expect(await screen.findByText("共 2 条")).toBeInTheDocument();
 
-    await user.click(screen.getAllByRole("button", { name: "发起新的任务执行" })[0]);
+    await user.click(screen.getAllByRole("button", { name: "重新执行" })[0]);
 
     expect(mockRequestTaskManualTriggerCredentialGrant).not.toHaveBeenCalled();
     expect(mockTriggerTask).not.toHaveBeenCalled();
@@ -2552,11 +2750,12 @@ describe("NotificationsPage", () => {
   it("links admins to channel, silence, and escalation settings", async () => {
     render(<NotificationsPage />);
     expect(await screen.findByText("共 2 条")).toBeInTheDocument();
-    const hero = screen.getByRole("heading", { name: "通知与告警" });
+    const hero = screen.getByRole("heading", { level: 1, name: "告警中心" });
     const nav = screen.getByRole("navigation", { name: "告警配置" });
     expect(hero.compareDocumentPosition(nav) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0);
+    expect(hero.closest("header")).toContainElement(nav);
     expect(within(nav).getByRole("link", { name: "通知渠道" })).toHaveAttribute("href", "/app/settings?tab=channels");
-    expect(within(nav).getByRole("link", { name: "静音规则" })).toHaveAttribute("href", "/app/settings?tab=silences");
+    expect(within(nav).getByRole("link", { name: "静默规则" })).toHaveAttribute("href", "/app/settings?tab=silences");
     expect(within(nav).getByRole("link", { name: "升级策略" })).toHaveAttribute("href", "/app/settings?tab=escalation");
   });
 
@@ -2568,10 +2767,10 @@ describe("NotificationsPage", () => {
     expect(screen.queryByRole("navigation", { name: "告警配置" })).not.toBeInTheDocument();
     const { mobile, desktop } = alertSurfaces();
     await user.click(within(mobile).getAllByRole("button", { name: "更多操作" })[0]);
-    expect(screen.queryByRole("menuitem", { name: "静音此类告警" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "静默此类告警" })).not.toBeInTheDocument();
     await user.keyboard("{Escape}");
     await user.click(within(desktop).getAllByRole("button", { name: "更多操作" })[0]);
-    expect(screen.queryByRole("menuitem", { name: "静音此类告警" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "静默此类告警" })).not.toBeInTheDocument();
     expect(mockGetNode).not.toHaveBeenCalled();
     expect(mockCreateSilence).not.toHaveBeenCalled();
     expect(mockAckAlert).not.toHaveBeenCalled();
@@ -2584,7 +2783,7 @@ describe("NotificationsPage", () => {
     expect(await screen.findByText("共 2 条")).toBeInTheDocument();
     rememberAuthIdentity("test-token", "viewer");
     await user.click(screen.getAllByRole("button", { name: "更多操作" })[0]);
-    await user.click(await screen.findByRole("menuitem", { name: "静音此类告警" }));
+    await user.click(await screen.findByRole("menuitem", { name: "静默此类告警" }));
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     expect(mockGetNode).not.toHaveBeenCalled();
     expect(mockCreateSilence).not.toHaveBeenCalled();
@@ -2597,7 +2796,7 @@ describe("NotificationsPage", () => {
     act(() => {
       barrier = beginAuthTransitionBarrier();
     });
-    expect(screen.queryByRole("heading", { name: "告警中心" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("heading", { level: 2, name: "告警列表" })).not.toBeInTheDocument();
     expect(screen.queryAllByRole("button", { name: "更多操作" })).toHaveLength(0);
     act(() => {
       releaseAuthTransitionBarrier(barrier);
@@ -2627,7 +2826,7 @@ describe("NotificationsPage", () => {
     expect(within(first).getByText("#42")).toBeInTheDocument();
     expect(within(first).getByText("XR-EXEC")).toBeInTheDocument();
     expect(await within(first).findByText("node-42")).toBeInTheDocument();
-    expect(within(first).getByText("此节点的这一类告警都会静音，不是仅当前这一条。")).toBeInTheDocument();
+    expect(within(first).getByText("此节点的这一类告警都会静默，不是仅当前这一条。")).toBeInTheDocument();
     expect(within(first).queryByRole("combobox")).not.toBeInTheDocument();
     expect(mockGetNode).toHaveBeenCalledWith("test-token", 42, expect.objectContaining({ signal: expect.any(AbortSignal) }));
     await user.click(within(first).getByRole("button", { name: "创建" }));
@@ -2670,8 +2869,8 @@ describe("NotificationsPage", () => {
     expect(mockGetAlertsPaginated).toHaveBeenCalledTimes(listCalls);
     expect(toastSuccessMock.mock.calls.some((call) => String(call[0]).includes("静默规则已创建"))).toBe(true);
     const notice = await screen.findByRole("status");
-    expect(notice).toHaveTextContent("已创建静音规则。它只影响之后匹配的通知，不会确认或解决当前告警。");
-    expect(within(notice).getByRole("link", { name: "查看静音规则" })).toHaveAttribute("href", "/app/settings?tab=silences");
+    expect(notice).toHaveTextContent("已创建静默规则。它只影响之后匹配的通知，不会确认或解决当前告警。");
+    expect(within(notice).getByRole("link", { name: "查看静默规则" })).toHaveAttribute("href", "/app/settings?tab=silences");
     await waitFor(() => expect(desktopMore).toHaveFocus());
   });
 
@@ -2691,14 +2890,14 @@ describe("NotificationsPage", () => {
     const platformMore = rowMore(desktop, "平台定时");
     act(() => { platformMore.focus(); });
     await user.keyboard("{Enter}");
-    const platformItem = await screen.findByRole("menuitem", { name: "静音此类告警" });
+    const platformItem = await screen.findByRole("menuitem", { name: "静默此类告警" });
     act(() => { platformItem.focus(); });
     await user.keyboard("{Enter}");
     const platform = await screen.findByRole("dialog");
-    expect(platform).toHaveAccessibleName("无法快捷静音");
-    expect(platform).toHaveAccessibleDescription("现有快捷规则不能精确限定该平台来源，不会自动创建跨节点静音");
+    expect(platform).toHaveAccessibleName("无法快捷静默");
+    expect(platform).toHaveAccessibleDescription("现有快捷规则不能精确限定该平台来源，不会自动创建跨节点静默");
     expect(within(platform).queryByRole("button", { name: "创建" })).not.toBeInTheDocument();
-    expect(within(platform).getByRole("link", { name: "查看静音规则" })).toHaveAttribute("href", "/app/settings?tab=silences");
+    expect(within(platform).getByRole("link", { name: "查看静默规则" })).toHaveAttribute("href", "/app/settings?tab=silences");
     await user.keyboard("{Escape}");
     await waitFor(() => expect(platformMore).toHaveFocus());
 
@@ -2714,7 +2913,7 @@ describe("NotificationsPage", () => {
       const dialog = await screen.findByRole("dialog");
       expect(within(dialog).getByText(reason, { exact: false })).toBeInTheDocument();
       expect(within(dialog).queryByRole("button", { name: "创建" })).not.toBeInTheDocument();
-      await user.click(within(dialog).getByRole("button", { name: "关闭" }));
+      await user.click(within(dialog).getAllByRole("button", { name: "关闭" }).at(-1)!);
       await waitFor(() => expect(more).toHaveFocus());
     }
     expect(mockGetNode).not.toHaveBeenCalled();
@@ -2750,7 +2949,7 @@ describe("NotificationsPage", () => {
     });
 
     expect(toastSuccessMock).not.toHaveBeenCalled();
-    expect(screen.queryByText(/已创建静音规则/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/已创建静默规则/)).not.toBeInTheDocument();
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     expect(mockCreateSilence).toHaveBeenCalledTimes(1);
     expect(mockAckAlert).not.toHaveBeenCalled();
@@ -2782,7 +2981,7 @@ describe("NotificationsPage", () => {
       releaseAuthTransitionBarrier(barrier);
     });
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-    expect(screen.queryByText(/已创建静音规则/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/已创建静默规则/)).not.toBeInTheDocument();
 
     setAuth({ token: "other-token", role: "admin" });
     view.rerender(<MemoryRouter><NotificationsPage /></MemoryRouter>);
@@ -2795,7 +2994,7 @@ describe("NotificationsPage", () => {
     });
 
     expect(toastSuccessMock).not.toHaveBeenCalled();
-    expect(screen.queryByText(/已创建静音规则/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/已创建静默规则/)).not.toBeInTheDocument();
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     expect(mockAckAlert).not.toHaveBeenCalled();
     expect(mockResolveAlert).not.toHaveBeenCalled();
@@ -2817,7 +3016,6 @@ describe("NotificationsPage", () => {
     const view = render(<NotificationsPage />);
     expect(await screen.findByText("共 1 条")).toBeInTheDocument();
     await waitFor(() => expect(mockGetAlertUnreadCount.mock.calls.length).toBeGreaterThan(0));
-    const unreadCalls = mockGetAlertUnreadCount.mock.calls.length;
     await chooseSilence(user, rowMore(alertSurfaces().mobile, "执行失败"));
     const dialog = await screen.findByRole("dialog");
     await user.type(await within(dialog).findByLabelText("名称"), "downgraded");
@@ -2827,16 +3025,18 @@ describe("NotificationsPage", () => {
     setAuth({ token: "test-token", role: "operator" });
     view.rerender(<MemoryRouter><NotificationsPage /></MemoryRouter>);
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-    expect(screen.queryByRole("menuitem", { name: "静音此类告警" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "静默此类告警" })).not.toBeInTheDocument();
 
     setAuth({ token: "test-token", role: "admin" });
     view.rerender(<MemoryRouter><NotificationsPage /></MemoryRouter>);
+    // Each identity reads its own counts; the late silence must not add another read.
+    const unreadCalls = mockGetAlertUnreadCount.mock.calls.length;
     await act(async () => {
       pending.resolve(createdSilence);
     });
 
     expect(toastSuccessMock).not.toHaveBeenCalled();
-    expect(screen.queryByText(/已创建静音规则/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/已创建静默规则/)).not.toBeInTheDocument();
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     expect(mockGetAlertUnreadCount).toHaveBeenCalledTimes(unreadCalls);
     expect(mockAckAlert).not.toHaveBeenCalled();
@@ -2872,13 +3072,13 @@ describe("NotificationsPage", () => {
 
     const explanation = rowMore(alertSurfaces().desktop, "平台定时");
     await chooseSilence(user, explanation);
-    expect(await screen.findByRole("dialog")).toHaveAccessibleName("无法快捷静音");
+    expect(await screen.findByRole("dialog")).toHaveAccessibleName("无法快捷静默");
     bumpAlertRefresh(view, 2);
     await waitFor(() => {
       expect(explanation.isConnected).toBe(false);
       expect(document.querySelector('[data-silence-focus-scope] button[data-silence-alert="alert-103"]')).toBeInstanceOf(HTMLButtonElement);
     });
-    await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "关闭" }));
+    await user.click(within(screen.getByRole("dialog")).getAllByRole("button", { name: "关闭" }).at(-1)!);
     await waitFor(() => expect(document.activeElement).toHaveAttribute("data-silence-alert", "alert-103"));
     expect(explanation.isConnected).toBe(false);
     expect(document.activeElement).not.toBe(explanation);
@@ -2911,7 +3111,7 @@ describe("NotificationsPage", () => {
     await chooseSilence(user, explanation);
     desktop.style.display = "none";
     expect(explanation.isConnected).toBe(true);
-    await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "关闭" }));
+    await user.click(within(screen.getByRole("dialog")).getAllByRole("button", { name: "关闭" }).at(-1)!);
     await waitFor(() => expect(rowMore(mobile, "平台定时")).toHaveFocus());
     expect(explanation).not.toHaveFocus();
     expect(mockCreateSilence).not.toHaveBeenCalled();
@@ -2956,6 +3156,23 @@ describe("NotificationsPage", () => {
     expect(within(card).getByRole("button", { name: "查看恢复结果：文件已恢复，作业 dddddddd" })).toBeInTheDocument();
     // Unread alert totals stay the alert service's numbers; restore results never add to them.
     await waitFor(() => expect(alertStatCard("待处理告警").value).toHaveTextContent(/^1$/));
+    // Unread restore results are pinned before stat cards and the alert list.
+    const statCard = alertStatCard("待处理告警").card;
+    const alertHeading = screen.getByRole("heading", { level: 2, name: "告警列表" });
+    expect(card.compareDocumentPosition(statCard) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0);
+    expect(statCard.compareDocumentPosition(alertHeading) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0);
+  });
+
+  it("places empty restore results and delivery stats after the alert list", async () => {
+    render(<NotificationsPage />);
+    expect(await screen.findByText("共 2 条")).toBeInTheDocument();
+    const statCard = alertStatCard("待处理告警").card;
+    const alertHeading = screen.getByRole("heading", { level: 2, name: "告警列表" });
+    const recoveryCard = await screen.findByRole("region", { name: "恢复结果" });
+    const deliveryStats = screen.getByRole("button", { name: /投递统计/ });
+    expect(statCard.compareDocumentPosition(alertHeading) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0);
+    expect(alertHeading.compareDocumentPosition(recoveryCard) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0);
+    expect(alertHeading.compareDocumentPosition(deliveryStats) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0);
   });
 
   it.each(["operator", "viewer"] as const)("never reads restore results for %s", async (role) => {
@@ -2993,4 +3210,75 @@ describe("NotificationsPage", () => {
     expect(document.activeElement).not.toHaveAttribute("data-silence-alert");
     expect(mockCreateSilence).not.toHaveBeenCalled();
   });
+
+  it.each(["target-first", "list-first"] as const)(
+    "excludes an out-of-list targeted alert from select-all and bulk resolve (%s)",
+    async (order) => {
+      const user = userEvent.setup();
+      const originalScrollIntoView = Element.prototype.scrollIntoView;
+      Element.prototype.scrollIntoView = vi.fn();
+      try {
+      const targetAlert = quickAlert({ id: "alert-901", nodeId: 9, errorCode: "PINNED_ERR", message: "额外定位告警" });
+      const listAlert = quickAlert({ id: "alert-101", nodeId: 1, errorCode: "LIST_ERR", message: "列表告警" });
+
+      let resolveList!: (value: { items: typeof listAlert[]; total: number; page: number; pageSize: number }) => void;
+      let resolveTarget!: (value: typeof targetAlert) => void;
+      mockGetAlertsPaginated.mockImplementationOnce(
+        () => new Promise((resolve) => { resolveList = resolve; }),
+      );
+      vi.mocked(apiClient.getAlert).mockImplementationOnce(
+        () => new Promise((resolve) => { resolveTarget = resolve; }),
+      );
+      mockResolveAlertsBulk.mockResolvedValueOnce({ resolvedCount: 1 });
+
+      rtlRender(
+        <MemoryRouter initialEntries={["/app/notifications?alert=901"]}>
+          <NotificationsPage />
+        </MemoryRouter>,
+      );
+
+      await waitFor(() => {
+        expect(resolveList).toBeDefined();
+        expect(resolveTarget).toBeDefined();
+      });
+
+      if (order === "target-first") {
+        await act(async () => {
+          resolveTarget(targetAlert);
+        });
+        await screen.findAllByText("额外定位告警");
+        await act(async () => {
+          resolveList({ items: [listAlert], total: 1, page: 1, pageSize: 20 });
+        });
+      } else {
+        await act(async () => {
+          resolveList({ items: [listAlert], total: 1, page: 1, pageSize: 20 });
+        });
+        await screen.findAllByText("列表告警");
+        await act(async () => {
+          resolveTarget(targetAlert);
+        });
+      }
+
+      const desktop = alertSurfaces().desktop;
+      expect((await within(desktop).findAllByText("额外定位告警")).length).toBeGreaterThan(0);
+      expect((await within(desktop).findAllByText("列表告警")).length).toBeGreaterThan(0);
+
+      const pinnedCheckbox = within(desktop).getByRole("checkbox", { name: /PINNED_ERR/ });
+      expect(pinnedCheckbox).toBeDisabled();
+      expect(pinnedCheckbox).toHaveAttribute("aria-checked", "false");
+
+      const selectAll = within(desktop).getByRole("checkbox", { name: "选择当前页所有未解决告警" });
+      await user.click(selectAll);
+      expect(pinnedCheckbox).toHaveAttribute("aria-checked", "false");
+
+      await user.click(screen.getByRole("button", { name: "标记所选告警为已解决" }));
+      await waitFor(() => {
+        expect(mockResolveAlertsBulk).toHaveBeenCalledWith("test-token", { alertIds: ["alert-101"] });
+      });
+      } finally {
+        Element.prototype.scrollIntoView = originalScrollIntoView;
+      }
+    },
+  );
 });

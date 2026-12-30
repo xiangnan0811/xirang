@@ -4,6 +4,7 @@ import {
   Download,
   FileUp,
   Layers,
+  ListChecks,
   MoreHorizontal,
   Terminal,
   Trash2,
@@ -17,6 +18,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { ViewModeToggle } from "@/components/ui/view-mode-toggle";
+import { cn } from "@/lib/utils";
 import type { NodesPageState } from "@/pages/nodes-page.state";
 
 export type NodesPageToolbarProps = Omit<
@@ -69,59 +71,32 @@ export function NodesPageToolbar({
   const { t } = useTranslation();
 
   return (
-    <div className="flex flex-wrap items-center gap-2">
-      {/* 移动端：收纳导入/模板/导出到下拉菜单 */}
+    <div className="flex flex-wrap items-center gap-1.5 md:gap-2">
+      {/* 导入/模板/导出统一收进“更多”菜单 */}
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
-          <Button variant="outline" size="sm" className="shrink-0 md:hidden">
-            <MoreHorizontal className="mr-1 size-3.5" />
+          <Button variant="outline" size="sm" className="shrink-0">
+            <MoreHorizontal className="mr-1 size-3.5" aria-hidden />
             {t("nodes.more")}
           </Button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="start">
           {isAdmin && (
             <DropdownMenuItem onClick={() => csvInputRef.current?.click()}>
-              <FileUp className="mr-2 size-3.5" />
+              <FileUp className="mr-2 size-3.5" aria-hidden />
               {t("nodes.csvImport")}
             </DropdownMenuItem>
           )}
           <DropdownMenuItem onClick={handleDownloadTemplate}>
-            <Download className="mr-2 size-3.5" />
+            <Download className="mr-2 size-3.5" aria-hidden />
             {t("nodes.downloadTemplate")}
           </DropdownMenuItem>
           <DropdownMenuItem onClick={handleExportCSV}>
-            <Download className="mr-2 size-3.5" />
+            <Download className="mr-2 size-3.5" aria-hidden />
             {t("nodes.exportNodes")}
           </DropdownMenuItem>
         </DropdownMenuContent>
       </DropdownMenu>
-      {/* 平板/桌面端：展示独立按钮 */}
-      {isAdmin && (
-        <Button
-          variant="outline"
-          size="sm"
-          className="hidden shrink-0 md:inline-flex"
-          onClick={() => {
-            csvInputRef.current?.click();
-          }}
-        >
-          <FileUp className="mr-1 size-3.5" />
-          {t("nodes.csvImport")}
-        </Button>
-      )}
-      <Button
-        variant="outline"
-        size="sm"
-        className="hidden shrink-0 md:inline-flex"
-        onClick={handleDownloadTemplate}
-      >
-        <Download className="mr-1 size-3.5" />
-        {t("nodes.templateShort")}
-      </Button>
-      <Button variant="outline" size="sm" className="hidden shrink-0 md:inline-flex" onClick={handleExportCSV}>
-        <Download className="mr-1 size-3.5" />
-        {t("nodes.exportShort")}
-      </Button>
       {isAdmin && (
         <input
           ref={csvInputRef}
@@ -158,8 +133,8 @@ export function NodesPageToolbar({
       {/* 分组在所有宽度可切换：分组状态会持久化，小屏也必须能退出。 */}
       <Button
         size="sm"
-        variant={groupView ? "default" : "outline"}
-        className="shrink-0"
+        variant="outline"
+        className={cn("shrink-0", groupView && "bg-accent font-medium text-foreground")}
         onClick={() => setGroupView(!groupView)}
         aria-pressed={groupView}
         title={t("nodes.groupByTag")}
@@ -167,26 +142,26 @@ export function NodesPageToolbar({
         <Layers className="mr-1 size-3.5" aria-hidden />
         {t("nodes.groupLabel")}
       </Button>
-      <DropdownMenu>
-        <DropdownMenuTrigger asChild>
-          <Button size="sm" variant="outline">
-            <MoreHorizontal className="mr-1 size-4" aria-hidden />
-            {selectedNodeIds.length > 0 ? t("nodes.batchWithCount", { count: selectedNodeIds.length }) : t("nodes.batchLabel")}
-          </Button>
-        </DropdownMenuTrigger>
-        <DropdownMenuContent align="end">
-          <DropdownMenuItem onClick={() => toggleSelectAllVisible(!allVisibleSelected)}>
-            <CheckSquare className="mr-2 size-4" aria-hidden />
-            {allVisibleSelected ? t("nodes.deselectAll") : t("nodes.selectAllFiltered")}
-          </DropdownMenuItem>
-          <DropdownMenuItem
-            disabled={!selectedNodeIds.length}
-            onClick={() => setSelectedNodeIds([])}
-          >
-            {t("nodes.clearSelection")}
-          </DropdownMenuItem>
-          <DropdownMenuSeparator />
-          {canOperateNodes && (
+      {canOperateNodes && (
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <Button size="sm" variant="outline">
+              <ListChecks className="mr-1 size-3.5" aria-hidden />
+              {selectedNodeIds.length > 0 ? t("nodes.batchWithCount", { count: selectedNodeIds.length }) : t("nodes.batchLabel")}
+            </Button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end">
+            <DropdownMenuItem onClick={() => toggleSelectAllVisible(!allVisibleSelected)}>
+              <CheckSquare className="mr-2 size-4" aria-hidden />
+              {allVisibleSelected ? t("nodes.deselectAll") : t("nodes.selectAllFiltered")}
+            </DropdownMenuItem>
+            <DropdownMenuItem
+              disabled={!selectedNodeIds.length}
+              onClick={() => setSelectedNodeIds([])}
+            >
+              {t("nodes.clearSelection")}
+            </DropdownMenuItem>
+            <DropdownMenuSeparator />
             <DropdownMenuItem
               disabled={!selectedNodeIds.length}
               onClick={() => setBatchCmdOpen(true)}
@@ -194,20 +169,20 @@ export function NodesPageToolbar({
               <Terminal className="mr-2 size-3.5" aria-hidden />
               {t("nodes.batchCommandCount", { count: selectedNodeIds.length })}
             </DropdownMenuItem>
-          )}
-          {isAdmin && <DropdownMenuSeparator />}
-          {isAdmin && (
-            <DropdownMenuItem
-              disabled={!selectedNodeIds.length}
-              className="text-destructive focus:text-destructive"
-              onClick={() => void handleBulkDelete()}
-            >
-              <Trash2 className="mr-2 size-3.5" aria-hidden />
-              {t("nodes.deleteCount", { count: selectedNodeIds.length })}
-            </DropdownMenuItem>
-          )}
-        </DropdownMenuContent>
-      </DropdownMenu>
+            {isAdmin && <DropdownMenuSeparator />}
+            {isAdmin && (
+              <DropdownMenuItem
+                disabled={!selectedNodeIds.length}
+                className="text-destructive focus:text-destructive"
+                onClick={() => void handleBulkDelete()}
+              >
+                <Trash2 className="mr-2 size-3.5" aria-hidden />
+                {t("nodes.deleteCount", { count: selectedNodeIds.length })}
+              </DropdownMenuItem>
+            )}
+          </DropdownMenuContent>
+        </DropdownMenu>
+      )}
       <Button size="sm" variant="outline" disabled={!hasActiveFilters} onClick={resetFilters}>
         {t("nodes.reset")}
       </Button>

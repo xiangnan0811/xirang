@@ -4,8 +4,14 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 
 import { formatBytes } from "@/lib/utils";
 
-import { AssetSelectionCheckbox, AssetTypeIcon, RetainedVersionCount, type AssetResultsViewProps } from "./asset-list";
-import { assetRefKey } from "./backup-assets-state";
+import {
+  AssetSelectionCheckbox,
+  AssetTypeIcon,
+  MatchedVersionsButton,
+  type AssetResultsViewProps,
+} from "./asset-list";
+import { AssetName } from "./asset-name";
+import { assetRefKey, hasSeveralVersions } from "./backup-assets-state";
 
 const TILE_HEIGHT = 144;
 const TILE_MIN_WIDTH = 168;
@@ -19,6 +25,7 @@ export function AssetGrid({
   onActiveChange,
   onSelectionToggle,
   onOpen,
+  onOpenVersions,
   restorationAnchor = null,
   onRestorationComplete,
 }: AssetResultsViewProps) {
@@ -124,7 +131,7 @@ export function AssetGrid({
       aria-label={t("backupAssets.browser.gridLabel")}
       aria-multiselectable="true"
       tabIndex={-1}
-      className="thin-scrollbar min-h-0 flex-1 overflow-auto p-2"
+      className="thin-scrollbar min-h-[12rem] flex-1 overflow-auto p-2"
     >
       <div className="relative w-full" style={{ height: virtualizer.getTotalSize() }}>
         {virtualizer.getVirtualItems().map((virtualRow) => (
@@ -166,10 +173,7 @@ export function AssetGrid({
                       <span className="flex size-9 items-center justify-center border border-border bg-background">
                         <AssetTypeIcon type={row.asset.entryType} />
                       </span>
-                      <span className="mt-3 line-clamp-2 min-w-0 break-all text-xs font-medium" title={row.asset.name}>
-                        {row.asset.name}
-                      </span>
-                      <RetainedVersionCount row={row} />
+                      <AssetName name={row.asset.name} columns={24} stacked className="mt-3 text-xs font-medium" />
                       <span className="mt-auto text-[11px] tabular-nums text-muted-foreground">
                         {formatBytes(row.asset.size)}
                       </span>
@@ -181,6 +185,17 @@ export function AssetGrid({
                         onSelectionToggle={onSelectionToggle}
                       />
                     </span>
+                    {onOpenVersions && hasSeveralVersions(row) ? (
+                      <MatchedVersionsButton
+                        row={row}
+                        className="bottom-0 right-0"
+                        onClick={() => {
+                          setFocusIndex(index);
+                          onActiveChange(row);
+                          onOpenVersions(row, { index, offset: scrollRef.current?.scrollTop ?? 0 });
+                        }}
+                      />
+                    ) : null}
                   </div>
                 );
               })}

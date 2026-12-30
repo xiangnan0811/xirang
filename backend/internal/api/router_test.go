@@ -1748,6 +1748,37 @@ func TestCronBackupStatusRouteRequiresAdminAndUsesRuntimeDialect(t *testing.T) {
 	}
 }
 
+func TestFailedDeliveriesRouteRBAC(t *testing.T) {
+	fixture := setupConfigImportPreviewRouterFixture(t)
+	alert, _ := escalationSeed(t, fixture.db)
+	row := model.AlertDelivery{AlertID: alert.ID, IntegrationID: 1, Status: model.AlertDeliveryStatusFailed,
+		DeliveryKey: "direct", AttemptCount: 1, LastError: "PRIVATE_DELIVERY_ERROR", CreatedAt: time.Now().UTC()}
+	if err := fixture.db.Create(&row).Error; err != nil {
+		t.Fatal(err)
+	}
+	request := func(role string, status, count int) {
+		t.Helper()
+		rec := configImportPreviewRouterRequest(t, fixture.router, http.MethodGet, "/api/v1/alerts/failed-deliveries", fixture.tokens[role], nil, nil)
+		if rec.Code != status || strings.Count(rec.Body.String(), `"alert_id":`) != count || strings.Contains(rec.Body.String(), "PRIVATE_") {
+			t.Fatalf("%q: %d %s", role, rec.Code, rec.Body.String())
+		}
+	}
+	for _, role := range []string{"", "invalid", "revoked"} {
+		request(role, http.StatusUnauthorized, 0)
+	}
+	request("viewer", http.StatusOK, 1)
+	request("admin", http.StatusOK, 1)
+	request("operator", http.StatusOK, 0)
+	claims, err := fixture.jwt.ParseToken(fixture.tokens["operator"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fixture.db.Create(&model.NodeOwner{UserID: claims.UserID, NodeID: alert.NodeID}).Error; err != nil {
+		t.Fatal(err)
+	}
+	request("operator", http.StatusOK, 1)
+}
+
 func TestAlertBulkResolveRouteRBAC(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 

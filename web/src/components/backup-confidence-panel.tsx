@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
-import { AlertTriangle, CheckCircle2, DatabaseBackup, HelpCircle, ShieldCheck, ShieldQuestion, Terminal } from "lucide-react";
+import { useEffect, useId, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
+import { AlertTriangle, CheckCircle2, DatabaseBackup, HelpCircle, RefreshCw, ShieldCheck, ShieldQuestion, Terminal } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router-dom";
 import { DatabaseRepairDialog } from "@/components/database-repair-dialog";
@@ -18,19 +18,29 @@ import { useTasksContextOptional } from "@/context/tasks-context.hooks";
 import { useDatabaseRepairPreviews, type DatabaseRepairLookup } from "@/hooks/use-database-repair-previews";
 import { apiClient } from "@/lib/api/client";
 import { formatTime } from "@/lib/date-utils";
-import { getErrorMessage } from "@/lib/utils";
+import { cn, getErrorMessage } from "@/lib/utils";
 import type {
   BackupConfidenceData,
   BackupConfidenceEvidence,
   BackupConfidenceItem,
   BackupConfidenceStatus,
+  TaskRecord,
 } from "@/types/domain";
+
+const CONFIDENCE_INITIAL_LIMIT = 6;
 
 const statusTone: Record<BackupConfidenceStatus, "success" | "warning" | "destructive" | "info"> = {
   healthy: "success",
   warning: "warning",
   at_risk: "destructive",
   insufficient: "info",
+};
+
+const statusPriority: Record<BackupConfidenceStatus, number> = {
+  at_risk: 0,
+  warning: 1,
+  insufficient: 2,
+  healthy: 3,
 };
 
 function StatusIcon({ status }: { status: BackupConfidenceStatus }) {
@@ -51,10 +61,50 @@ function itemTitle(item: BackupConfidenceItem): string {
   return item.policyName || item.nodeName || item.id;
 }
 
-/** The latest backup attempt when it did not succeed; a separate fact from the last verified success. */
-function failedAttempt(item: BackupConfidenceItem): BackupConfidenceEvidence | undefined {
-  return item.evidence.find((evidence) =>
+function attemptStatusKey(status: string): string {
+  switch (status) {
+    case "running":
+    case "pending":
+    case "retrying":
+    case "success":
+    case "failed":
+    case "canceled":
+    case "skipped":
+      return `status.task.${status}`;
+    default:
+      return "status.task.unknown";
+  }
+}
+
+function attemptStatusClass(status: string): string {
+  if (status === "failed" || status === "canceled") return "text-[hsl(var(--destructive-text))]";
+  if (status === "success") return "text-[hsl(var(--success-text))]";
+  return "text-foreground";
+}
+
+function failedAttempts(item: BackupConfidenceItem): BackupConfidenceEvidence[] {
+  return item.evidence.filter((evidence) =>
     evidence.type === "backup_attempt" && (evidence.status === "failed" || evidence.status === "canceled"));
+}
+
+/**
+ * Only structured `recent_backup_failed` reasons mark a failure as current; pre-repair historical attempts
+ * never carry that reason. When several failed attempts exist on one policy, none can be singled out here.
+ */
+function currentFailedAttempt(item: BackupConfidenceItem): BackupConfidenceEvidence | undefined {
+  if (!item.reasons.some((reason) => reason.code === "recent_backup_failed")) return undefined;
+  const failed = failedAttempts(item);
+  return failed.length === 1 ? failed[0] : undefined;
+}
+
+/** Keeps repair preview lookups available when a single task owns the failed evidence, even for pre-repair history. */
+function repairCandidateAttempt(item: BackupConfidenceItem): BackupConfidenceEvidence | undefined {
+  const current = currentFailedAttempt(item);
+  if (current?.taskId) return current;
+  const failed = failedAttempts(item);
+  const taskIds = new Set(failed.map((entry) => entry.taskId).filter((id): id is number => Boolean(id)));
+  if (taskIds.size !== 1) return undefined;
+  return failed.find((entry) => entry.taskId);
 }
 
 /**
@@ -83,10 +133,14 @@ function BackupConfidencePanelContent() {
   const { token, role } = useAuth();
   const context = useTasksContextOptional();
   const operations = role === "admin" || role === "operator" ? context : null;
+  const canRetry = Boolean(token) || import.meta.env.VITE_ENABLE_DEMO_MODE === "true";
   const [revision, setRevision] = useState(0);
   const [data, setData] = useState<BackupConfidenceData | null>(null);
-  const [loading, setLoading] = useState(Boolean(token) || import.meta.env.VITE_ENABLE_DEMO_MODE === "true");
+  const [loading, setLoading] = useState(canRetry);
+  const [retrying, setRetrying] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [showAll, setShowAll] = useState(false);
+  const listId = useId();
 
   useEffect(() => {
     if (!token) {
@@ -95,6 +149,7 @@ function BackupConfidencePanelContent() {
         import("@/data/mock")
           .then((mocks) => {
             if (!cancelled) {
+              setError(null);
               setData(mocks.buildMockBackupConfidence());
             }
           })
@@ -106,6 +161,7 @@ function BackupConfidencePanelContent() {
           .finally(() => {
             if (!cancelled) {
               setLoading(false);
+              setRetrying(false);
             }
           });
         return () => {
@@ -131,30 +187,70 @@ function BackupConfidencePanelContent() {
       .finally(() => {
         if (!controller.signal.aborted) {
           setLoading(false);
+          setRetrying(false);
         }
       });
     return () => controller.abort();
   }, [token, t, revision]);
 
-  const visibleItems = useMemo(() => data?.items.slice(0, 6) ?? [], [data?.items]);
+  const sortedItems = useMemo(
+    () => [...(data?.items ?? [])].sort(
+      (a, b) => (statusPriority[a.status] - statusPriority[b.status]) || (a.score - b.score),
+    ),
+    [data?.items],
+  );
+  const hasOverflow = sortedItems.length > CONFIDENCE_INITIAL_LIMIT;
+  const visibleItems = useMemo(
+    () => (showAll ? sortedItems : sortedItems.slice(0, CONFIDENCE_INITIAL_LIMIT)),
+    [showAll, sortedItems],
+  );
   const { previews, refreshPreviews } = useDatabaseRepairPreviews(token, visibleItems.flatMap((item) => {
-    const attempt = failedAttempt(item);
-    return attempt?.taskId ? [{ taskId: attempt.taskId, version: String(attempt.taskRunId ?? "") }] : [];
+    const candidate = repairCandidateAttempt(item);
+    return candidate?.taskId ? [{ taskId: candidate.taskId, version: String(candidate.taskRunId ?? "") }] : [];
   }));
   const [repairTarget, setRepairTarget] = useState<{ taskId: number; name: string } | null>(null);
   const repairOpenerRef = useRef<HTMLElement | null>(null);
 
-  if (loading) {
+  const handleRetry = () => {
+    if (!canRetry || retrying) return;
+    setRetrying(true);
+    setRevision((value) => value + 1);
+  };
+
+  const panelTitle = (
+    <span className="inline-flex flex-wrap items-center gap-2">
+      <ShieldCheck className="size-4 text-primary" aria-hidden="true" />
+      {t("backupConfidence.title")}
+      <Badge dot={false} tone="neutral">{t("backupConfidence.scopeLabel")}</Badge>
+    </span>
+  );
+
+  const renderErrorAlert = (message: string) => (
+    <InlineAlert tone="warning">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <span>{message}</span>
+        {canRetry ? (
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            className="touch-target min-h-11 shrink-0 lg:min-h-8"
+            aria-busy={retrying || undefined}
+            aria-disabled={retrying || undefined}
+            onClick={handleRetry}
+          >
+            <RefreshCw className={cn("size-3.5", retrying && "animate-spin motion-reduce:animate-none")} aria-hidden="true" />
+            {t("backupConfidence.retry")}
+          </Button>
+        ) : null}
+      </div>
+    </InlineAlert>
+  );
+
+  if (loading && !data) {
     return (
       <DataSurface>
-        <DataSurfaceHeader
-          title={
-            <span className="inline-flex items-center gap-2">
-              <ShieldCheck className="size-4 text-primary" aria-hidden="true" />
-              {t("backupConfidence.title")}
-            </span>
-          }
-        />
+        <DataSurfaceHeader title={panelTitle} />
         <DataSurfaceContent>
           <LoadingState title={t("backupConfidence.loadingTitle")} rows={3} />
         </DataSurfaceContent>
@@ -162,19 +258,12 @@ function BackupConfidencePanelContent() {
     );
   }
 
-  if ((error && !repairTarget) || !data) {
+  if (!data) {
     return (
       <DataSurface>
-        <DataSurfaceHeader
-          title={
-            <span className="inline-flex items-center gap-2">
-              <ShieldCheck className="size-4 text-primary" aria-hidden="true" />
-              {t("backupConfidence.title")}
-            </span>
-          }
-        />
+        <DataSurfaceHeader title={panelTitle} />
         <DataSurfaceContent>
-          <InlineAlert tone="warning">{error ?? t("common.noData")}</InlineAlert>
+          {renderErrorAlert(error ?? t("common.noData"))}
         </DataSurfaceContent>
       </DataSurface>
     );
@@ -183,16 +272,11 @@ function BackupConfidencePanelContent() {
   return (
     <DataSurface>
       <DataSurfaceHeader
-        title={
-          <span className="inline-flex items-center gap-2">
-            <ShieldCheck className="size-4 text-primary" aria-hidden="true" />
-            {t("backupConfidence.title")}
-          </span>
-        }
+        title={panelTitle}
         description={t("backupConfidence.description")}
         className="md:flex-col md:items-stretch md:justify-start lg:flex-row lg:items-center lg:justify-between"
         actions={
-          <div className="grid grid-cols-2 gap-2 sm:grid-cols-4" aria-label={t("backupConfidence.summaryAriaLabel")}>
+          <div role="group" className="grid grid-cols-2 gap-2 sm:grid-cols-4" aria-label={t("backupConfidence.summaryAriaLabel")}>
             <SummaryBadge label={t("backupConfidence.status.healthy")} value={data.summary.healthy} tone="success" />
             <SummaryBadge label={t("backupConfidence.status.warning")} value={data.summary.warning} tone="warning" />
             <SummaryBadge label={t("backupConfidence.status.at_risk")} value={data.summary.atRisk} tone="destructive" />
@@ -201,29 +285,55 @@ function BackupConfidencePanelContent() {
         }
       />
       <DataSurfaceContent>
+        {error && !repairTarget ? (
+          <div className="mb-3">{renderErrorAlert(error)}</div>
+        ) : null}
         {visibleItems.length > 0 ? (
-          <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
-            {visibleItems.map((item) => {
-              const attempt = failedAttempt(item);
-              const taskId = attempt?.taskId;
-              return (
-                <ConfidenceItemCard
-                  key={item.id}
-                  item={item}
-                  attempt={attempt}
-                  repair={taskId ? previews.get(taskId) : undefined}
-                  onOpenRepair={taskId ? (event) => {
-                    repairOpenerRef.current = event.currentTarget;
-                    setRepairTarget({ taskId, name: itemTitle(item) });
-                  } : undefined}
-                />
-              );
-            })}
-          </div>
+          <>
+            <div id={listId} className="grid grid-cols-1 gap-3 xl:grid-cols-2">
+              {visibleItems.map((item) => {
+                const attempt = currentFailedAttempt(item);
+                const taskId = repairCandidateAttempt(item)?.taskId;
+                return (
+                  <ConfidenceItemCard
+                    key={item.id}
+                    item={item}
+                    attempt={attempt}
+                    tasks={context?.tasks}
+                    repair={taskId ? previews.get(taskId) : undefined}
+                    onOpenRepair={taskId ? (event) => {
+                      repairOpenerRef.current = event.currentTarget;
+                      setRepairTarget({ taskId, name: itemTitle(item) });
+                    } : undefined}
+                  />
+                );
+              })}
+            </div>
+            {hasOverflow ? (
+              <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-3">
+                <span className="text-xs tabular-nums text-muted-foreground">
+                  {t("backupConfidence.showingCount", { shown: visibleItems.length, total: sortedItems.length })}
+                </span>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="touch-target min-h-11 lg:min-h-8"
+                  aria-expanded={showAll}
+                  aria-controls={listId}
+                  onClick={() => setShowAll((current) => !current)}
+                >
+                  {showAll
+                    ? t("backupConfidence.showLess")
+                    : t("backupConfidence.showAll", { count: sortedItems.length })}
+                </Button>
+              </div>
+            ) : null}
+          </>
         ) : (
           <div className="flex min-h-[120px] flex-col items-center justify-center gap-2 text-center text-muted-foreground">
             <CheckCircle2 className="size-8 text-success" aria-hidden="true" />
-            <p className="text-sm font-medium text-success">{t("backupConfidence.empty")}</p>
+            <p className="text-sm font-medium text-[hsl(var(--success-text))]">{t("backupConfidence.empty")}</p>
           </div>
         )}
       </DataSurfaceContent>
@@ -241,6 +351,7 @@ function BackupConfidencePanelContent() {
           onUpdated={(affected) => {
             refreshPreviews(affected);
             void context?.refreshTasks({ force: true });
+            setRetrying(true);
             setRevision((value) => value + 1);
           }}
           onCloseAutoFocus={(event) => restoreConnectedDialogOpener(event, repairOpenerRef.current)}
@@ -268,9 +379,10 @@ function AttemptFact({ label, children }: { label: string; children: ReactNode }
   );
 }
 
-function ConfidenceItemCard({ item, attempt, repair, onOpenRepair }: {
+function ConfidenceItemCard({ item, attempt, tasks, repair, onOpenRepair }: {
   item: BackupConfidenceItem;
   attempt?: BackupConfidenceEvidence;
+  tasks?: readonly TaskRecord[];
   repair?: DatabaseRepairLookup;
   onOpenRepair?: (event: MouseEvent<HTMLButtonElement>) => void;
 }) {
@@ -278,14 +390,61 @@ function ConfidenceItemCard({ item, attempt, repair, onOpenRepair }: {
   const { role } = useAuth();
   const mainReason = item.reasons[0];
   const primaryNextStep = item.nextSteps[0];
-  const lastSuccess = item.evidence.find((evidence) => evidence.type === "backup" && evidence.observedAt);
+  // The API lists the newest-created backup attempt first; preserve that order without re-sorting.
+  const latest = item.evidence.find((evidence) => evidence.type === "backup_attempt");
+  const hasDistinctLatest = Boolean(
+    latest && attempt && latest !== attempt && !(latest.taskRunId && attempt.taskRunId && latest.taskRunId === attempt.taskRunId),
+  );
+  const mainReasonMessage = mainReason
+    ? mainReason.code === "recent_backup_failed" && latest && latest.status !== "failed" && latest.status !== "canceled"
+      ? t("backupConfidence.taskLatestBackupFailed")
+      : mainReason.message
+    : null;
+  const hasBackupAggregate = item.evidence.some((evidence) => evidence.type === "backup");
+  const hasBackupFact = item.evidence.some((evidence) => evidence.type === "backup" && Boolean(evidence.observedAt));
+  const matchingLastSuccess = attempt?.taskId
+    ? item.evidence.find((evidence) =>
+        evidence.type === "backup"
+        && Boolean(evidence.observedAt)
+        && Boolean(evidence.taskId)
+        && evidence.taskId === attempt.taskId)
+    : undefined;
   const drill = item.evidence.find((evidence) => evidence.type === "drill");
-  // These facts have their own rows when the latest attempt failed, so the list does not repeat them.
+  // These facts have their own rows when a current failed attempt is shown, so the list does not repeat them.
   const listedEvidence = attempt
     ? item.evidence.filter(({ type }) => type !== "backup_attempt" && type !== "backup" && type !== "drill")
     : item.evidence;
   const preview = typeof repair === "object" && repair.state !== "not_applicable" ? repair : null;
   const actionable = preview?.state === "available" || preview?.state === "preparing";
+
+  const taskLabel = (taskId?: number): string | undefined => {
+    if (!taskId) return undefined;
+    const name = tasks?.find((task) => task.id === taskId)?.name?.trim();
+    return name ? `${name} (#${taskId})` : t("backupConfidence.taskFallback", { id: taskId });
+  };
+
+  const renderAttemptMeta = (entry: BackupConfidenceEvidence) => {
+    const label = taskLabel(entry.taskId);
+    return (
+      <>
+        {label ? <span className="font-medium text-foreground">{label}</span> : null}
+        <span className={cn("font-medium", attemptStatusClass(entry.status))}>
+          {t(attemptStatusKey(entry.status))}
+        </span>
+        {entry.observedAt ? <span className="tabular-nums">{formatTime(entry.observedAt)}</span> : null}
+        {entry.taskId && entry.taskRunId ? (
+          <Link
+            to={`/app/logs?task=${entry.taskId}&run=${entry.taskRunId}`}
+            aria-label={label ? t("backupConfidence.viewLogsForTask", { task: label }) : t("databaseRepair.confidence.viewLogs")}
+            className="inline-flex items-center gap-1 rounded-sm font-medium text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            <Terminal className="size-3.5" aria-hidden="true" />
+            {t("databaseRepair.confidence.viewLogs")}
+          </Link>
+        ) : null}
+      </>
+    );
+  };
 
   return (
     <article className="rounded-lg border border-border bg-card p-4 shadow-sm">
@@ -304,9 +463,9 @@ function ConfidenceItemCard({ item, attempt, repair, onOpenRepair }: {
       </div>
 
       <div className="mt-3 space-y-2">
-        {mainReason ? (
+        {mainReason && mainReasonMessage ? (
           <InlineAlert tone={mainReason.severity === "critical" ? "critical" : "warning"}>
-            {mainReason.message}
+            {mainReasonMessage}
           </InlineAlert>
         ) : (
           <InlineAlert tone="success">{t("backupConfidence.noIssues")}</InlineAlert>
@@ -314,25 +473,20 @@ function ConfidenceItemCard({ item, attempt, repair, onOpenRepair }: {
 
         {attempt ? (
           <dl className="space-y-1.5 text-xs">
-            <AttemptFact label={t("databaseRepair.confidence.latest")}>
-              <span className="font-medium text-destructive">
-                {t(attempt.status === "canceled" ? "status.task.canceled" : "status.task.failed")}
-              </span>
-              {attempt.observedAt ? <span className="tabular-nums">{formatTime(attempt.observedAt)}</span> : null}
-              {attempt.taskId && attempt.taskRunId ? (
-                <Link
-                  to={`/app/logs?task=${attempt.taskId}&run=${attempt.taskRunId}`}
-                  className="inline-flex items-center gap-1 rounded-sm font-medium text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                >
-                  <Terminal className="size-3.5" aria-hidden="true" />
-                  {t("databaseRepair.confidence.viewLogs")}
-                </Link>
-              ) : null}
+            {hasDistinctLatest && latest ? (
+              <AttemptFact label={t("databaseRepair.confidence.latest")}>
+                {renderAttemptMeta(latest)}
+              </AttemptFact>
+            ) : null}
+            <AttemptFact label={t(hasDistinctLatest ? "backupConfidence.failedTask" : "databaseRepair.confidence.latest")}>
+              {renderAttemptMeta(attempt)}
             </AttemptFact>
             <AttemptFact label={t("databaseRepair.confidence.lastSuccess")}>
-              {lastSuccess?.observedAt
-                ? <span className="tabular-nums">{formatTime(lastSuccess.observedAt)}</span>
-                : t("databaseRepair.confidence.noSuccess")}
+              {matchingLastSuccess?.observedAt
+                ? <span className="tabular-nums">{formatTime(matchingLastSuccess.observedAt)}</span>
+                : hasBackupFact
+                  ? t("backupConfidence.policyLevelSuccessUnknown")
+                  : t("databaseRepair.confidence.noSuccess")}
             </AttemptFact>
             {preview?.oldCopy ? (
               <AttemptFact label={t("databaseRepair.oldCopy.title")}>
@@ -345,10 +499,16 @@ function ConfidenceItemCard({ item, attempt, repair, onOpenRepair }: {
                 : "databaseRepair.confidence.restoreUnverified")}
             </AttemptFact>
           </dl>
+        ) : latest && !hasBackupAggregate ? (
+          <dl className="space-y-1.5 text-xs">
+            <AttemptFact label={t("backupConfidence.evidence.backup")}>
+              {t("backupConfidence.coverageIncomplete")}
+            </AttemptFact>
+          </dl>
         ) : null}
 
         {listedEvidence.length > 0 ? (
-          <div className="space-y-1.5" aria-label={t("backupConfidence.evidenceLabel")}>
+          <div role="group" className="space-y-1.5" aria-label={t("backupConfidence.evidenceLabel")}>
             {previewEvidence(listedEvidence).map((evidence, index) => (
               <div key={`${evidence.type}-${evidence.taskRunId ?? evidence.alertId ?? index}`} className="flex items-start gap-2 text-xs text-muted-foreground">
                 <span className="mt-1 size-1.5 rounded-full bg-primary/70" aria-hidden="true" />

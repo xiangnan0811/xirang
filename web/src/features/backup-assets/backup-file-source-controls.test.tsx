@@ -42,6 +42,30 @@ afterEach(async () => {
 });
 
 describe("BackupFileSourceControls", () => {
+  it("focuses on node selection until a node is chosen, then reveals set, version, and compare controls", () => {
+    const { rerender } = render(<BackupFileSourceControls
+      status="ready" nodes={[node]} sets={[]} versions={[]} selectedNodeId={undefined}
+      selectedBackupSetId={undefined} selectedRecoveryPointId={undefined}
+      onSelectNode={vi.fn()} onSelectSet={vi.fn()} onSelectVersion={vi.fn()}
+      versionAction={<button type="button">Compare action</button>}
+      {...pagingProps}
+    />);
+    expect(screen.getByLabelText(/^(Node|节点)$/)).toBeInTheDocument();
+    expect(screen.queryByLabelText(/Backup set|备份集/)).not.toBeInTheDocument();
+    expect(screen.queryByLabelText(/Version|版本/)).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Compare action" })).not.toBeInTheDocument();
+
+    rerender(<BackupFileSourceControls
+      status="ready" nodes={[node]} sets={[set]} versions={[version]} selectedNodeId={7}
+      selectedBackupSetId={undefined} selectedRecoveryPointId={undefined}
+      onSelectNode={vi.fn()} onSelectSet={vi.fn()} onSelectVersion={vi.fn()}
+      versionAction={<button type="button">Compare action</button>}
+      {...pagingProps}
+    />);
+    expect(screen.getByLabelText(/Version|版本/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Compare action" })).toBeInTheDocument();
+  });
+
   it("keeps a sole set implicit and emits exact opaque version context", async () => {
     const onSelectVersion = vi.fn();
     render(<BackupFileSourceControls
@@ -90,7 +114,7 @@ describe("BackupFileSourceControls", () => {
     const { rerender } = render(<BackupFileSourceControls {...props} status="partial" />);
     const partial = screen.getByRole("status");
     expect(partial).toHaveTextContent(/partial|不完整/i);
-    expect(partial.className).toContain("text-warning");
+    expect(partial.className).toContain("warning-text");
     expect(partial.className).not.toContain("amber-");
     rerender(<BackupFileSourceControls {...props} status="blocked" />);
     expect(screen.getByRole("alert")).toHaveTextContent(/unavailable|不可用/i);
@@ -336,6 +360,138 @@ describe("BackupFileSourceControls", () => {
 
     expect(screen.getByRole("alert")).toHaveTextContent(/permission|权限/i);
     expect(screen.queryByRole("button", { name: /more nodes|更多节点/i })).not.toBeInTheDocument();
+  });
+
+  it("prompts to select a version after choosing a node without auto-selecting one", () => {
+    const onSelectVersion = vi.fn();
+    render(
+      <BackupFileSourceControls
+        status="ready"
+        nodes={[node]}
+        sets={[set]}
+        versions={[version]}
+        selectedNodeId={7}
+        selectedBackupSetId={undefined}
+        selectedRecoveryPointId={undefined}
+        onSelectNode={vi.fn()}
+        onSelectSet={vi.fn()}
+        onSelectVersion={onSelectVersion}
+        {...pagingProps}
+      />,
+    );
+
+    const versionSelect = screen.getByLabelText(/Version|版本/);
+    expect(versionSelect).toHaveValue("");
+    expect(screen.getByRole("status")).toHaveTextContent(/Select a version to browse files|请选择一个版本以浏览文件/);
+    expect(onSelectVersion).not.toHaveBeenCalled();
+  });
+
+  it("collapses a healthy selected source into a mobile summary with Change and single compare action", async () => {
+    const user = userEvent.setup();
+    render(
+      <BackupFileSourceControls
+        status="ready"
+        nodes={[node]}
+        sets={[set]}
+        versions={[version]}
+        selectedNodeId={7}
+        selectedBackupSetId={set.backupSetId}
+        selectedRecoveryPointId={version.recoveryPointId}
+        onSelectNode={vi.fn()}
+        onSelectSet={vi.fn()}
+        onSelectVersion={vi.fn()}
+        versionAction={<button type="button">Compare action</button>}
+        {...pagingProps}
+      />,
+    );
+
+    const summary = screen.getByTestId("backup-source-summary");
+    expect(summary).toHaveTextContent(node.displayName);
+    expect(summary).toHaveTextContent(set.displayLabel);
+    expect(summary.querySelector("time")).toHaveAttribute("dateTime", version.capturedAt);
+    // On a phone the comparison waits behind Change, so the summary stays one row.
+    const compare = screen.getByRole("button", { name: "Compare action" });
+    expect(compare.parentElement).toHaveClass("max-sm:hidden");
+
+    await user.click(within(summary).getByRole("button", { name: /Change|更改/ }));
+    expect(compare.parentElement).not.toHaveClass("max-sm:hidden");
+    expect(screen.queryByTestId("backup-source-summary")).not.toBeInTheDocument();
+    expect(screen.getByLabelText(/Version|版本/)).toHaveFocus();
+
+    await user.click(screen.getByRole("button", { name: /Done|收起/ }));
+    expect(screen.getByTestId("backup-source-summary")).toBeInTheDocument();
+    expect(within(screen.getByTestId("backup-source-summary")).getByRole("button", { name: /Change|更改/ })).toHaveFocus();
+  });
+
+  it("moves focus to Change after mobile auto-collapse when selecting a browsable version", async () => {
+    const user = userEvent.setup();
+    const originalWidth = window.innerWidth;
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 390 });
+    try {
+      const baseProps = {
+        status: "ready" as const,
+        nodes: [node],
+        sets: [set],
+        versions: [version],
+        selectedNodeId: 7,
+        selectedBackupSetId: set.backupSetId,
+        onSelectNode: vi.fn(),
+        onSelectSet: vi.fn(),
+        ...pagingProps,
+      };
+      const onSelectVersion = vi.fn();
+      const { rerender } = render(
+        <BackupFileSourceControls
+          {...baseProps}
+          selectedRecoveryPointId={undefined}
+          onSelectVersion={onSelectVersion}
+        />,
+      );
+
+      await user.selectOptions(screen.getByLabelText(/Version|版本/), version.recoveryPointId);
+      expect(onSelectVersion).toHaveBeenCalledWith(version, set.backupSetId);
+
+      rerender(
+        <BackupFileSourceControls
+          {...baseProps}
+          selectedRecoveryPointId={version.recoveryPointId}
+          onSelectVersion={onSelectVersion}
+        />,
+      );
+
+      const summary = screen.getByTestId("backup-source-summary");
+      expect(summary).toHaveTextContent(set.displayLabel);
+      expect(within(summary).getByRole("button", { name: /Change|更改/ })).toHaveFocus();
+    } finally {
+      Object.defineProperty(window, "innerWidth", { configurable: true, value: originalWidth });
+    }
+  });
+
+  it.each([
+    ["partial status", { status: "partial" as const, selectedRecoveryPointId: version.recoveryPointId }],
+    ["unavailable version", { status: "ready" as const, selectedRecoveryPointId: version.recoveryPointId, versions: [{ ...version, browseState: "unavailable" as const, unavailableReason: { code: "repository_offline" as const, params: {} } }] }],
+    ["requested missing version", { status: "ready" as const, selectedRecoveryPointId: "e".repeat(32), requestedPointUnavailable: true }],
+    ["pagination error", { status: "ready" as const, selectedRecoveryPointId: version.recoveryPointId, paginationError: true }],
+  ] as const)("keeps source controls visible when %s is present", (_, overrides) => {
+    render(
+      <BackupFileSourceControls
+        nodes={[node]}
+        sets={[set]}
+        versions={"versions" in overrides ? overrides.versions : [version]}
+        status={overrides.status}
+        selectedNodeId={7}
+        selectedBackupSetId={set.backupSetId}
+        selectedRecoveryPointId={overrides.selectedRecoveryPointId}
+        requestedPointUnavailable={"requestedPointUnavailable" in overrides ? overrides.requestedPointUnavailable : false}
+        paginationError={"paginationError" in overrides ? overrides.paginationError : false}
+        onSelectNode={vi.fn()}
+        onSelectSet={vi.fn()}
+        onSelectVersion={vi.fn()}
+        {...pagingProps}
+      />,
+    );
+
+    expect(screen.queryByTestId("backup-source-summary")).not.toBeInTheDocument();
   });
 
   it("keeps long Chinese and English labels, deterministic control order, mobile touch targets, and axe semantics", async () => {

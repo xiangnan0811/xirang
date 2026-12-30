@@ -404,6 +404,9 @@ func TestAutoConnectKeyExpiryCancelsStalledTransaction(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// As in serializeFirstBackupTestDB, pin the shared-memory DB and leave
+	// one slot so counts wait for database/sql's asynchronous rollback.
+	pool.SetMaxOpenConns(2)
 	keep, err := pool.Conn(context.Background())
 	if err != nil {
 		t.Fatal(err)

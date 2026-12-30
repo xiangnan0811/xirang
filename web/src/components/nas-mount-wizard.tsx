@@ -334,7 +334,7 @@ export function NasMountWizard({
 
               {protocol === "smb" && (
                 <div className="rounded-lg border border-warning/30 bg-warning/5 p-3">
-                  <p className="text-xs text-warning">
+                  <p className="text-xs text-[hsl(var(--warning-text))]">
                     {t("nasMountWizard.smbSecurityHint")}
                   </p>
                 </div>
@@ -356,7 +356,7 @@ export function NasMountWizard({
 
               {verifyError && (
                 <div className="rounded-lg border border-destructive/30 bg-destructive/5 p-3">
-                  <p className="text-sm text-destructive">{verifyError}</p>
+                  <p className="text-sm text-[hsl(var(--destructive-text))]">{verifyError}</p>
                 </div>
               )}
 
@@ -380,7 +380,7 @@ export function NasMountWizard({
 
                   {verifyResult.exists && verifyResult.isMountPoint && verifyResult.writable && (
                     <div className="rounded-lg border border-success/30 bg-success/5 p-3">
-                      <p className="text-sm text-success font-medium">
+                      <p className="text-sm font-medium text-[hsl(var(--success-text))]">
                         {t("nasMountWizard.mountSuccess")}
                       </p>
                     </div>
@@ -388,7 +388,7 @@ export function NasMountWizard({
 
                   {verifyResult.exists && !verifyResult.isMountPoint && (
                     <div className="rounded-lg border border-warning/30 bg-warning/5 p-3">
-                      <p className="text-xs text-warning">
+                      <p className="text-xs text-[hsl(var(--warning-text))]">
                         {t("nasMountWizard.notMountPointWarning")}
                       </p>
                     </div>

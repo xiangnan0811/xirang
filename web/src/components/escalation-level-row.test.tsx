@@ -96,4 +96,38 @@ describe("EscalationLevelRow", () => {
     );
     expect(screen.getByText("删除此级")).toBeTruthy();
   });
+
+  it("associates delay validation error with the delay input via aria-invalid and aria-describedby", () => {
+    const { rerender } = render(
+      <EscalationLevelRow
+        level={makeLevel({ delaySeconds: 600 })}
+        index={2}
+        isFirst={false}
+        integrations={integrations}
+        onChange={vi.fn()}
+        errors={{ delay: "延迟必须严格递增" }}
+      />
+    );
+
+    const delayInput = screen.getByLabelText("延迟 (秒)");
+    const alert = screen.getByRole("alert");
+    expect(alert).toHaveTextContent("延迟必须严格递增");
+    expect(alert.id).toBeTruthy();
+    expect(delayInput).toHaveAttribute("aria-invalid", "true");
+    expect(delayInput).toHaveAttribute("aria-describedby", alert.id);
+
+    rerender(
+      <EscalationLevelRow
+        level={makeLevel({ delaySeconds: 600 })}
+        index={2}
+        isFirst={false}
+        integrations={integrations}
+        onChange={vi.fn()}
+      />
+    );
+
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(delayInput).not.toHaveAttribute("aria-invalid");
+    expect(delayInput).not.toHaveAttribute("aria-describedby");
+  });
 });

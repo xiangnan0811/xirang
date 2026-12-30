@@ -1,5 +1,24 @@
 import { describe, expect, it } from "vitest";
-import { getVisibleNavItems, navItems } from "./navigation";
+import {
+  getExpandedNavItems,
+  getVisibleNavItems,
+  groupNavItems,
+  isExpandedNavItemActive,
+  navItems,
+} from "./navigation";
+
+  it.each([
+    ["admin", ["/app/backups/data", "/app/backups/overview", "/app/backups/recovery"]],
+    ["operator", ["/app/backups/data", "/app/backups/overview", "/app/backups/recovery"]],
+    ["viewer", ["/app/backups/overview", "/app/backups/recovery"]],
+    [null, ["/app/backups/overview", "/app/backups/recovery"]],
+  ] as const)("expands the backup pages open to %s and marks only the current one", (role, paths) => {
+    const pages = getExpandedNavItems(role).filter((item) => item.path.startsWith("/app/backups"));
+    expect(pages.map((item) => item.path)).toEqual(paths);
+    expect(pages.filter((item) => isExpandedNavItemActive(item, "/app/backups/recovery/")).map((item) => item.path))
+      .toEqual(["/app/backups/recovery"]);
+    expect(getExpandedNavItems(role).some((item) => item.path === "/app/audit")).toBe(role === "admin");
+  });
 
   it.each(["operator", "viewer", null] as const)("hides audit for %s", (role) => {
     expect(getVisibleNavItems(role).some((item) => item.path === "/app/audit")).toBe(false);
@@ -49,5 +68,36 @@ describe("getVisibleNavItems", () => {
     expect(getVisibleNavItems("admin").some((item) => item.path === "/app/credential-access-grants")).toBe(true);
     expect(getVisibleNavItems("operator").some((item) => item.path === "/app/credential-access-grants")).toBe(false);
     expect(getVisibleNavItems("viewer").some((item) => item.path === "/app/credential-access-grants")).toBe(false);
+  });
+
+  it("assigns a distinct icon to every navigation entry including credential views", () => {
+    const icons = navItems.map((item) => item.icon);
+    expect(new Set(icons).size).toBe(navItems.length);
+  });
+
+  it("groups navigation items in canonical order and separates pinned items", () => {
+    const { groups, pinned } = groupNavItems(getVisibleNavItems("admin").filter((item) => item.mobileTab !== true));
+    expect(groups.map((group) => group.key)).toEqual(["operate", "automate", "observe"]);
+    expect(groups.find((group) => group.key === "automate")?.items.some((item) => item.titleKey === "nav.backups")).toBe(true);
+    expect(pinned.map((item) => item.path)).toEqual(["/app/settings"]);
+    expect(navItems.filter((item) => item.mobileTab === true).map((item) => item.path)).toEqual([
+      "/app/overview",
+      "/app/nodes",
+      "/app/tasks",
+      "/app/logs",
+    ]);
+  });
+
+  it.each([
+    ["admin", ["/app/backups/data", "/app/backups/overview", "/app/backups/recovery"]],
+    ["operator", ["/app/backups/data", "/app/backups/overview", "/app/backups/recovery"]],
+    ["viewer", ["/app/backups/overview", "/app/backups/recovery"]],
+    [null, ["/app/backups/overview", "/app/backups/recovery"]],
+  ] as const)("places expanded backup entries in the first group for %s", (role, expectedPaths) => {
+    const { groups, pinned } = groupNavItems(getExpandedNavItems(role).filter((item) => item.mobileTab !== true));
+    expect(groups.map((group) => group.key)).toEqual(["backup", "operate", "automate", "observe"]);
+    expect(groups[0]?.items.map((item) => item.path)).toEqual(expectedPaths);
+    expect(groups.find((group) => group.key === "automate")?.items.some((item) => item.path.startsWith("/app/backups"))).toBe(false);
+    expect(pinned.map((item) => item.path)).toEqual(["/app/settings"]);
   });
 });

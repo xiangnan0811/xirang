@@ -276,24 +276,31 @@ function JobExecutionRecord({ job }: { job: CronJobObservation }) {
   return (
     <section data-evidence="job_record" aria-labelledby="cron-job-record-heading" className="min-w-0 space-y-3">
       <h4 id="cron-job-record-heading" className="text-sm font-medium text-foreground">{t("selfBackup.jobTitle")}</h4>
-      <p className="text-xs leading-relaxed text-muted-foreground">{t("selfBackup.jobDisclaimer")}</p>
       <InlineAlert tone={jobTone(job.status)} title={t(`selfBackup.jobStatus.${job.status}`)}>
         {t(`selfBackup.jobDetail.${job.status}`)}
       </InlineAlert>
-      <dl className="grid grid-cols-1 gap-3 text-xs sm:grid-cols-2">
-        <EvidenceFact label={t("selfBackup.jobEvidence")}>{t("selfBackup.evidenceJobRecord")}</EvidenceFact>
-        <EvidenceFact label={t("selfBackup.jobCheckedAt")}><ObservedInstant value={job.checkedAt} /></EvidenceFact>
-        <EvidenceFact label={t("selfBackup.jobThreshold")}><FreshnessThreshold seconds={job.maxAgeSeconds} /></EvidenceFact>
-        {attempt ? <EvidenceFact label={t("selfBackup.jobAttempt")}>{t(`selfBackup.attemptResult.${attempt.result}`)}</EvidenceFact> : null}
-        {attempt ? <EvidenceFact label={t("selfBackup.jobStartedAt")}><ObservedInstant value={attempt.startedAt} /></EvidenceFact> : null}
-        {attempt?.finishedAt ? <EvidenceFact label={t("selfBackup.jobFinishedAt")}><ObservedInstant value={attempt.finishedAt} /></EvidenceFact> : null}
-        {attempt?.detectedAt ? <EvidenceFact label={t("selfBackup.jobDetectedAt")}><ObservedInstant value={attempt.detectedAt} /></EvidenceFact> : null}
-        {attempt?.failureCode ? <EvidenceFact label={t("selfBackup.jobFailure")}>{t(`selfBackup.failureCode.${attempt.failureCode}`)}</EvidenceFact> : null}
-        {attempt?.artifactName ? <EvidenceFact label={t("selfBackup.jobAttemptArtifact")}><span className="font-mono">{attempt.artifactName}</span></EvidenceFact> : null}
-        {success ? <EvidenceFact label={t("selfBackup.jobSuccessArtifact")}><span className="font-mono">{success.artifactName}</span></EvidenceFact> : null}
-        {success ? <EvidenceFact label={t("selfBackup.jobSuccessStarted")}><ObservedInstant value={success.startedAt} /></EvidenceFact> : null}
-        {success ? <EvidenceFact label={t("selfBackup.jobSuccessFinished")}><ObservedInstant value={success.finishedAt} /></EvidenceFact> : null}
-      </dl>
+      <details className="rounded-md border border-border/60 bg-muted/20 px-3 py-2 text-xs">
+        <summary className="cursor-pointer select-none rounded-sm font-medium text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+          {t("common.details")}
+        </summary>
+        <div className="mt-2.5 space-y-3">
+          <p className="leading-relaxed text-muted-foreground">{t("selfBackup.jobDisclaimer")}</p>
+          <dl className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <EvidenceFact label={t("selfBackup.jobEvidence")}>{t("selfBackup.evidenceJobRecord")}</EvidenceFact>
+            <EvidenceFact label={t("selfBackup.jobCheckedAt")}><ObservedInstant value={job.checkedAt} /></EvidenceFact>
+            <EvidenceFact label={t("selfBackup.jobThreshold")}><FreshnessThreshold seconds={job.maxAgeSeconds} /></EvidenceFact>
+            {attempt ? <EvidenceFact label={t("selfBackup.jobAttempt")}>{t(`selfBackup.attemptResult.${attempt.result}`)}</EvidenceFact> : null}
+            {attempt ? <EvidenceFact label={t("selfBackup.jobStartedAt")}><ObservedInstant value={attempt.startedAt} /></EvidenceFact> : null}
+            {attempt?.finishedAt ? <EvidenceFact label={t("selfBackup.jobFinishedAt")}><ObservedInstant value={attempt.finishedAt} /></EvidenceFact> : null}
+            {attempt?.detectedAt ? <EvidenceFact label={t("selfBackup.jobDetectedAt")}><ObservedInstant value={attempt.detectedAt} /></EvidenceFact> : null}
+            {attempt?.failureCode ? <EvidenceFact label={t("selfBackup.jobFailure")}>{t(`selfBackup.failureCode.${attempt.failureCode}`)}</EvidenceFact> : null}
+            {attempt?.artifactName ? <EvidenceFact label={t("selfBackup.jobAttemptArtifact")}><span className="font-mono">{attempt.artifactName}</span></EvidenceFact> : null}
+            {success ? <EvidenceFact label={t("selfBackup.jobSuccessArtifact")}><span className="font-mono">{success.artifactName}</span></EvidenceFact> : null}
+            {success ? <EvidenceFact label={t("selfBackup.jobSuccessStarted")}><ObservedInstant value={success.startedAt} /></EvidenceFact> : null}
+            {success ? <EvidenceFact label={t("selfBackup.jobSuccessFinished")}><ObservedInstant value={success.finishedAt} /></EvidenceFact> : null}
+          </dl>
+        </div>
+      </details>
     </section>
   );
 }
@@ -303,29 +310,36 @@ function ArtifactObservation({ status }: { status: CronBackupStatus }) {
   return (
     <section data-evidence="artifact_pair" aria-labelledby="cron-artifact-evidence-heading" className="min-w-0 space-y-3 border-t border-border/60 pt-4">
       <h4 id="cron-artifact-evidence-heading" className="text-sm font-medium text-foreground">{t("selfBackup.artifactTitle")}</h4>
-      <p className="text-xs leading-relaxed text-muted-foreground">{t("selfBackup.cronDisclaimer")}</p>
       <InlineAlert tone={observerTone(status.status)} title={t(`selfBackup.status.${status.status}`)}>
         {t("selfBackup.cronNotEvidence")}
       </InlineAlert>
-      <dl className="grid grid-cols-1 gap-3 text-xs sm:grid-cols-2">
-        <EvidenceFact label={t("selfBackup.cronEngine")}>
-          {status.engine === "" ? t("selfBackup.engine.unknown") : t(`selfBackup.engine.${status.engine}`)}
-        </EvidenceFact>
-        <EvidenceFact label={t("selfBackup.cronCheckedAt")}><ObservedInstant value={status.checkedAt} /></EvidenceFact>
-        <EvidenceFact label={t("selfBackup.cronThreshold")}><FreshnessThreshold seconds={status.maxAgeSeconds} /></EvidenceFact>
-        <EvidenceFact label={t("selfBackup.cronEvidence")}>{t("selfBackup.evidenceArtifactPair")}</EvidenceFact>
-        <EvidenceFact label={t("selfBackup.cronTimeSource")}>{t("selfBackup.timeSourceMtime")}</EvidenceFact>
-        <EvidenceFact label={t("selfBackup.cronContent")}>{t("selfBackup.contentNotVerified")}</EvidenceFact>
-        {status.directory ? (
-          <EvidenceFact label={t("selfBackup.cronDirectory")}><span className="font-mono">{status.directory}</span></EvidenceFact>
-        ) : null}
-        {status.artifactName ? (
-          <EvidenceFact label={t("selfBackup.cronArtifact")}><span className="font-mono">{status.artifactName}</span></EvidenceFact>
-        ) : null}
-        {status.latestCompleteAt ? (
-          <EvidenceFact label={t("selfBackup.cronLatestComplete")}><ObservedInstant value={status.latestCompleteAt} /></EvidenceFact>
-        ) : null}
-      </dl>
+      <details className="rounded-md border border-border/60 bg-muted/20 px-3 py-2 text-xs">
+        <summary className="cursor-pointer select-none rounded-sm font-medium text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+          {t("common.details")}
+        </summary>
+        <div className="mt-2.5 space-y-3">
+          <p className="leading-relaxed text-muted-foreground">{t("selfBackup.cronDisclaimer")}</p>
+          <dl className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <EvidenceFact label={t("selfBackup.cronEngine")}>
+              {status.engine === "" ? t("selfBackup.engine.unknown") : t(`selfBackup.engine.${status.engine}`)}
+            </EvidenceFact>
+            <EvidenceFact label={t("selfBackup.cronCheckedAt")}><ObservedInstant value={status.checkedAt} /></EvidenceFact>
+            <EvidenceFact label={t("selfBackup.cronThreshold")}><FreshnessThreshold seconds={status.maxAgeSeconds} /></EvidenceFact>
+            <EvidenceFact label={t("selfBackup.cronEvidence")}>{t("selfBackup.evidenceArtifactPair")}</EvidenceFact>
+            <EvidenceFact label={t("selfBackup.cronTimeSource")}>{t("selfBackup.timeSourceMtime")}</EvidenceFact>
+            <EvidenceFact label={t("selfBackup.cronContent")}>{t("selfBackup.contentNotVerified")}</EvidenceFact>
+            {status.directory ? (
+              <EvidenceFact label={t("selfBackup.cronDirectory")}><span className="font-mono">{status.directory}</span></EvidenceFact>
+            ) : null}
+            {status.artifactName ? (
+              <EvidenceFact label={t("selfBackup.cronArtifact")}><span className="font-mono">{status.artifactName}</span></EvidenceFact>
+            ) : null}
+            {status.latestCompleteAt ? (
+              <EvidenceFact label={t("selfBackup.cronLatestComplete")}><ObservedInstant value={status.latestCompleteAt} /></EvidenceFact>
+            ) : null}
+          </dl>
+        </div>
+      </details>
     </section>
   );
 }
@@ -341,12 +355,11 @@ function CronBackupEvidence({
 }) {
   const { t } = useTranslation();
   return (
-    <Card data-panel="cron-backup-status" aria-labelledby="cron-backup-evidence-heading" className="glass-panel border-border/70 relative overflow-hidden">
-      <div className="absolute top-0 left-0 w-1 h-full bg-primary/50" aria-hidden="true" />
-      <CardHeader className="relative z-10 pb-3">
+    <Card data-panel="cron-backup-status" aria-labelledby="cron-backup-evidence-heading" className="border-border/70">
+      <CardHeader className="pb-3">
         <CardTitle id="cron-backup-evidence-heading" className="text-base">{t("selfBackup.cronTitle")}</CardTitle>
       </CardHeader>
-      <CardContent className="relative z-10">
+      <CardContent>
       {phase === "loading" ? (
         <p className="text-xs text-muted-foreground">{t("selfBackup.cronLoading")}</p>
       ) : phase === "error" || !status ? (
@@ -424,7 +437,14 @@ function SourceListBody({
     case "error":
       return <InlineAlert tone="critical" title={t(web ? "selfBackup.listLoadFailed" : "selfBackup.cronFilesLoadFailed")}>{retry}</InlineAlert>;
     case "ready-data":
-      return <BackupTable entries={entries} downloadDisabled={downloadDisabled} onDownload={onDownload} />;
+      return (
+        <BackupTable
+          entries={entries}
+          downloadDisabled={downloadDisabled}
+          onDownload={onDownload}
+          label={t(web ? "selfBackup.webListTitle" : "selfBackup.cronFilesTitle")}
+        />
+      );
     case "ready-empty":
       return <p className="text-xs text-muted-foreground">{t(web ? "selfBackup.noRecords" : "selfBackup.cronFilesEmpty")}</p>;
   }
@@ -433,7 +453,7 @@ function SourceListBody({
 function RefreshListButton({ label, disabled, onClick }: { label: string; disabled: boolean; onClick: () => void }) {
   const { t } = useTranslation();
   return (
-    <Button type="button" size="sm" variant="ghost" className="h-7 px-2 text-xs" aria-label={label} title={label} disabled={disabled} onClick={onClick}>
+    <Button type="button" size="sm" variant="ghost" className="h-11 px-2 text-xs md:h-7" aria-label={label} title={label} disabled={disabled} onClick={onClick}>
       <RefreshCw className="mr-1 size-3.5" aria-hidden="true" />
       {t("common.refresh")}
     </Button>
@@ -751,32 +771,19 @@ function SelfBackupPanelContent() {
 
   return (
     <>
-    <Card className="glass-panel border-border/70 relative overflow-hidden group">
-      <div className="absolute top-0 left-0 w-1 h-full bg-primary/50" />
-      <CardHeader className="pb-3 z-10 relative">
+    <Card className="border-border/70">
+      <CardHeader className="flex-row flex-wrap items-center justify-between gap-2 pb-3">
         <CardTitle className="text-base">{t("selfBackup.title")}</CardTitle>
-      </CardHeader>
-      <CardContent className="relative z-10 space-y-4">
-        <div className="space-y-2 text-xs leading-relaxed text-muted-foreground">
-          <p>{t("selfBackup.desc")}</p>
-          <p>{t("selfBackup.snapshotCaveat")}</p>
-          <p>{t("selfBackup.retentionNote")}</p>
-          <p>
-            <a
-              href={OFFLINE_RECOVERY_HREF}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex items-center gap-1 text-primary underline underline-offset-2 hover:text-primary/80"
-            >
-              {t("selfBackup.offlineRecovery")}
-              <ExternalLink className="size-3" aria-hidden="true" />
-            </a>
-          </p>
-        </div>
-        <Button type="button" size="sm" variant="outline" onClick={handleBackup} disabled={backing || webListPhase === "unsupported"}>
+        <Button type="button" size="sm" variant="outline" className="h-11 md:h-8" onClick={handleBackup} disabled={backing || webListPhase === "unsupported"}>
           {backing ? <Loader2 className="mr-1 size-3.5 animate-spin" aria-hidden="true" /> : <DatabaseBackup className="mr-1 size-3.5" aria-hidden="true" />}
           {t("selfBackup.backupNow")}
         </Button>
+      </CardHeader>
+      <CardContent className="space-y-4">
+        <div className="space-y-1.5 text-xs leading-relaxed text-muted-foreground">
+          <p>{t("selfBackup.desc")}</p>
+          <p>{t("selfBackup.snapshotCaveat")}</p>
+        </div>
 
         <section
           data-backup-source="web"
@@ -799,6 +806,26 @@ function SelfBackupPanelContent() {
             onRetry={() => reloadList("web")}
           />
         </section>
+
+        <details className="rounded-md border border-border/60 bg-muted/20 px-3 py-2 text-xs text-muted-foreground">
+          <summary className="cursor-pointer select-none rounded-sm font-medium text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+            {t("common.details")}
+          </summary>
+          <div className="mt-2 space-y-2 leading-relaxed">
+            <p>{t("selfBackup.retentionNote")}</p>
+            <p>
+              <a
+                href={OFFLINE_RECOVERY_HREF}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1 text-primary underline underline-offset-2 hover:text-primary/80"
+              >
+                {t("selfBackup.offlineRecovery")}
+                <ExternalLink className="size-3" aria-hidden="true" />
+              </a>
+            </p>
+          </div>
+        </details>
       </CardContent>
     </Card>
     <CronBackupEvidence phase={observerPhase} status={observer} onRetry={retryObserver} />
@@ -807,17 +834,15 @@ function SelfBackupPanelContent() {
       data-backup-source="cron"
       aria-labelledby={SOURCE_HEADING_ID.cron}
       aria-busy={cronListPhase === "loading"}
-      className="glass-panel relative overflow-hidden rounded-lg border border-border/70 bg-card text-card-foreground shadow-sm dark:shadow-none"
+      className="rounded-lg border border-border/70 bg-card text-card-foreground shadow-sm dark:shadow-none"
     >
-      <div className="absolute top-0 left-0 w-1 h-full bg-primary/50" aria-hidden="true" />
-      <CardHeader className="relative z-10 flex-row items-center justify-between gap-2 pb-3">
+      <CardHeader className="flex-row items-center justify-between gap-2 pb-3">
         <CardTitle id={SOURCE_HEADING_ID.cron} tabIndex={-1} className="rounded-sm text-base outline-none focus-visible:ring-2 focus-visible:ring-ring">
           {t("selfBackup.cronFilesTitle")}
         </CardTitle>
         <RefreshListButton label={t("selfBackup.refreshCron")} disabled={cronListPhase === "loading"} onClick={() => reloadList("cron")} />
       </CardHeader>
-      <CardContent className="relative z-10 space-y-3">
-        <p className="text-xs leading-relaxed text-muted-foreground">{t("selfBackup.cronFilesDesc")}</p>
+      <CardContent className="space-y-3">
         <SourceListBody
           source="cron"
           phase={cronListPhase}
@@ -826,6 +851,12 @@ function SelfBackupPanelContent() {
           onDownload={openDownload}
           onRetry={() => reloadList("cron")}
         />
+        <details className="rounded-md border border-border/60 bg-muted/20 px-3 py-2 text-xs text-muted-foreground">
+          <summary className="cursor-pointer select-none rounded-sm font-medium text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+            {t("common.details")}
+          </summary>
+          <p className="mt-2 leading-relaxed">{t("selfBackup.cronFilesDesc")}</p>
+        </details>
       </CardContent>
     </section>
     <SystemBackupDownloadDialog

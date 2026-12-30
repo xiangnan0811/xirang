@@ -1,15 +1,22 @@
 import { describe, expect, it } from "vitest";
 import {
-  SSH_PURPOSE_SUGGESTIONS,
+  SSH_PURPOSE_GROUPS,
   preserveSSHPurposeScope,
   retiredSSHPurposesIn,
   sshKeyIsBroadScope,
+  unofferedSSHPurposesIn,
 } from "./ssh-purpose-scope";
 
 describe("ssh purpose scope", () => {
-  it("does not suggest retired probe or node_logs purposes for new keys", () => {
-    expect(SSH_PURPOSE_SUGGESTIONS).not.toContain("probe");
-    expect(SSH_PURPOSE_SUGGESTIONS).not.toContain("node_logs");
+  it("offers each current purpose once and never the retired ones", () => {
+    const offered: string[] = SSH_PURPOSE_GROUPS.flatMap((group) => [...group.purposes]);
+    expect(new Set(offered).size).toBe(offered.length);
+    expect(offered).not.toContain("probe");
+    expect(offered).not.toContain("node_logs");
+  });
+
+  it("reports stored purposes this console cannot offer", () => {
+    expect(unofferedSSHPurposesIn("terminal,probe,future_purpose")).toEqual(["probe", "future_purpose"]);
   });
 
   it("keeps a retired-only scope instead of collapsing it to empty", () => {

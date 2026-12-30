@@ -300,6 +300,65 @@ describe("StatCardsSection", () => {
     expect(screen.getByText("静态指标")).toBeInTheDocument();
   });
 
+  it("数值为 0 时不着警示色，非零或带百分比单位时保留警示色且可省略描述", () => {
+    render(
+      <StatCardsSection
+        items={[
+          {
+            title: "待处理告警",
+            value: 0,
+            description: "当前无告警",
+            tone: "destructive",
+          },
+          {
+            title: "异常节点",
+            value: 0,
+            tone: "warning",
+          },
+          {
+            title: "需关注任务",
+            value: 3,
+            tone: "destructive",
+          },
+          {
+            title: "7日成功率",
+            value: 0,
+            unit: "%",
+            tone: "destructive",
+          },
+          {
+            title: "投递失败",
+            value: "—",
+            description: "统计加载失败",
+            tone: "warning",
+          },
+        ]}
+      />
+    );
+
+    const zeroAlertCard = screen.getByText("待处理告警").closest("[data-tone]") as HTMLElement;
+    expect(zeroAlertCard).toHaveAttribute("data-tone", "info");
+    expect(zeroAlertCard.querySelector(".tabular-nums")).not.toHaveClass("text-[hsl(var(--destructive-text))]");
+    expect(screen.getByText("当前无告警")).toHaveClass("text-muted-foreground");
+
+    const zeroWarnCard = screen.getByText("异常节点").closest("[data-tone]") as HTMLElement;
+    expect(zeroWarnCard).toHaveAttribute("data-tone", "info");
+    expect(zeroWarnCard.querySelector(".tabular-nums")).not.toHaveClass("text-[hsl(var(--warning-text))]");
+
+    const attentionCard = screen.getByText("需关注任务").closest("[data-tone]") as HTMLElement;
+    expect(attentionCard).toHaveAttribute("data-tone", "destructive");
+    expect(attentionCard.querySelector(".tabular-nums")).toHaveClass("text-[hsl(var(--destructive-text))]");
+
+    const zeroPercentCard = screen.getByText("7日成功率").closest("[data-tone]") as HTMLElement;
+    expect(zeroPercentCard).toHaveAttribute("data-tone", "destructive");
+    expect(zeroPercentCard.querySelector(".tabular-nums")).toHaveClass("text-[hsl(var(--destructive-text))]");
+
+    const errorCard = screen.getByText("投递失败").closest("[data-tone]") as HTMLElement;
+    expect(errorCard).toHaveAttribute("data-tone", "warning");
+    expect(errorCard.querySelector(".tabular-nums")).not.toHaveClass("text-[hsl(var(--warning-text))]");
+    expect(screen.getByText("统计加载失败")).toHaveClass("text-[hsl(var(--warning-text))]");
+  });
+
   it("静态与交互卡片组合均无 axe 可访问性违规", async () => {
     const { container } = render(
       <MemoryRouter>

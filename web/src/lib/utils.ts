@@ -19,6 +19,13 @@ export function getLocale(): string {
   return localeMap[i18n.language] ?? "en-US";
 }
 
+const FETCH_TRANSPORT_ERROR_MESSAGES: Record<string, true> = {
+  "failed to fetch": true,
+  "networkerror when attempting to fetch resource.": true,
+  "load failed": true,
+  "fetch failed": true,
+};
+
 export function getErrorMessage(error: unknown, fallback = i18n.t("common.operationFailed")): string {
   if (typeof error === "string") {
     const trimmed = error.trim();
@@ -34,6 +41,16 @@ export function getErrorMessage(error: unknown, fallback = i18n.t("common.operat
           return msg.trim();
         }
       }
+    }
+    if (
+      error instanceof TypeError
+      && !("status" in error)
+      && !("httpStatus" in error)
+      && !("detail" in error)
+      && Object.hasOwn(FETCH_TRANSPORT_ERROR_MESSAGES, error.message.trim().toLowerCase())
+    ) {
+      const offline = typeof navigator !== "undefined" && navigator.onLine === false;
+      return i18n.t(offline ? "common.networkOffline" : "common.serviceUnreachable");
     }
     const trimmed = error.message.trim();
     return trimmed || fallback;

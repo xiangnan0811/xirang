@@ -1,5 +1,5 @@
 import { request } from "./core";
-import { finiteNumber, nullableFiniteNumber } from "./number-utils";
+import { finiteNumber } from "./number-utils";
 
 export type ReportScopeType = "all" | "tag" | "node_ids";
 export type ReportPeriod = "weekly" | "monthly";
@@ -20,7 +20,7 @@ export type ReportConfig = {
 export type ReportFailure = {
   nodeName: string;
   taskName: string;
-  count: number;
+  count: number | null;
   lastErr: string;
 };
 
@@ -30,12 +30,12 @@ export type Report = {
   config?: ReportConfig;
   periodStart: string;
   periodEnd: string;
-  totalRuns: number;
-  successRuns: number;
-  failedRuns: number;
-  successRate: number;
-  avgDurationMs: number;
-  topFailures: ReportFailure[];
+  totalRuns: number | null;
+  successRuns: number | null;
+  failedRuns: number | null;
+  successRate: number | null;
+  avgDurationMs: number | null;
+  topFailures: ReportFailure[] | null;
   actualRpoMinutes?: number | null;
   actualRtoMinutes?: number | null;
   rpoCompliant?: boolean | null;
@@ -152,33 +152,73 @@ export function mapReportConfig(row: RawReportConfig | null | undefined): Report
   };
 }
 
+function parseNonNegativeNumber(raw: unknown): number | null {
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0) return null;
+  return raw;
+}
+
+function parseNonNegativeInteger(raw: unknown): number | null {
+  if (typeof raw !== "number" || !Number.isSafeInteger(raw) || raw < 0) return null;
+  return raw;
+}
+
+function parsePercentage(raw: unknown): number | null {
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0 || raw > 100) return null;
+  return raw;
+}
+
+function parseNullableBoolean(raw: unknown): boolean | null {
+  return typeof raw === "boolean" ? raw : null;
+}
+
+function parseTopFailures(raw: unknown): ReportFailure[] | null {
+  let items = raw;
+  if (typeof raw === "string") {
+    try {
+      items = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+  if (!Array.isArray(items)) return null;
+
+  const parsed: ReportFailure[] = [];
+  for (const item of items) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return null;
+    const failure = item as Record<string, unknown>;
+    parsed.push({
+      nodeName: typeof failure.node_name === "string" ? failure.node_name : "",
+      taskName: typeof failure.task_name === "string" ? failure.task_name : "",
+      count: parseNonNegativeInteger(failure.count),
+      lastErr: typeof failure.last_err === "string" ? failure.last_err : "",
+    });
+  }
+  return parsed;
+}
+
 export function mapReport(row: RawReport | null | undefined): Report {
+  const record = row && typeof row === "object" && !Array.isArray(row) ? row : undefined;
   return {
-    id: finiteNumber(row?.id),
-    configId: finiteNumber(row?.config_id),
-    config: row?.config ? mapReportConfig(row.config) : undefined,
-    periodStart: String(row?.period_start ?? ""),
-    periodEnd: String(row?.period_end ?? ""),
-    totalRuns: finiteNumber(row?.total_runs),
-    successRuns: finiteNumber(row?.success_runs),
-    failedRuns: finiteNumber(row?.failed_runs),
-    successRate: finiteNumber(row?.success_rate),
-    avgDurationMs: finiteNumber(row?.avg_duration_ms),
-    topFailures: parseJsonArray(row?.top_failures).map((item) => {
-      const failure = item && typeof item === "object" ? (item as Record<string, unknown>) : {};
-      return {
-        nodeName: String(failure.node_name ?? ""),
-        taskName: String(failure.task_name ?? ""),
-        count: finiteNumber(failure.count),
-        lastErr: String(failure.last_err ?? ""),
-      };
-    }),
-    actualRpoMinutes: nullableFiniteNumber(row?.actual_rpo_minutes),
-    actualRtoMinutes: nullableFiniteNumber(row?.actual_rto_minutes),
-    rpoCompliant: row?.rpo_compliant == null ? null : Boolean(row.rpo_compliant),
-    rtoCompliant: row?.rto_compliant == null ? null : Boolean(row.rto_compliant),
-    generatedAt: String(row?.generated_at ?? ""),
-    createdAt: String(row?.created_at ?? ""),
+    id: finiteNumber(record?.id),
+    configId: finiteNumber(record?.config_id),
+    config:
+      record?.config && typeof record.config === "object" && !Array.isArray(record.config)
+        ? mapReportConfig(record.config)
+        : undefined,
+    periodStart: typeof record?.period_start === "string" ? record.period_start : "",
+    periodEnd: typeof record?.period_end === "string" ? record.period_end : "",
+    totalRuns: parseNonNegativeInteger(record?.total_runs),
+    successRuns: parseNonNegativeInteger(record?.success_runs),
+    failedRuns: parseNonNegativeInteger(record?.failed_runs),
+    successRate: parsePercentage(record?.success_rate),
+    avgDurationMs: parseNonNegativeNumber(record?.avg_duration_ms),
+    topFailures: parseTopFailures(record?.top_failures),
+    actualRpoMinutes: parseNonNegativeNumber(record?.actual_rpo_minutes),
+    actualRtoMinutes: parseNonNegativeNumber(record?.actual_rto_minutes),
+    rpoCompliant: parseNullableBoolean(record?.rpo_compliant),
+    rtoCompliant: parseNullableBoolean(record?.rto_compliant),
+    generatedAt: typeof record?.generated_at === "string" ? record.generated_at : "",
+    createdAt: typeof record?.created_at === "string" ? record.created_at : "",
   };
 }
 
@@ -308,8 +348,16 @@ function mapReportSchedulePreview(raw: unknown): ReportSchedulePreview {
 
 export function createReportsApi() {
   return {
-    listConfigs: async (token: string): Promise<ReportConfig[]> => {
-      const rows = await request<RawReportConfig[]>("/report-configs", { method: "GET", token });
+    listConfigs: async (
+      token: string,
+      options: { signal?: AbortSignal } = {},
+    ): Promise<ReportConfig[]> => {
+      const rows = await request<RawReportConfig[]>("/report-configs", {
+        method: "GET",
+        token,
+        signal: options.signal,
+      });
+      options.signal?.throwIfAborted();
       if (!Array.isArray(rows)) throw new Error("Invalid report configuration list");
       return rows.map(mapReportConfig);
     },
@@ -344,8 +392,17 @@ export function createReportsApi() {
       return mapReport(row);
     },
 
-    listReports: async (token: string, configId: number): Promise<Report[]> => {
-      const rows = await request<RawReport[]>(`/report-configs/${configId}/reports`, { method: "GET", token });
+    listReports: async (
+      token: string,
+      configId: number,
+      options: { signal?: AbortSignal } = {},
+    ): Promise<Report[]> => {
+      const rows = await request<RawReport[]>(`/report-configs/${configId}/reports`, {
+        method: "GET",
+        token,
+        signal: options.signal,
+      });
+      options.signal?.throwIfAborted();
       if (!Array.isArray(rows)) throw new Error("Invalid report history");
       return rows.map(mapReport);
     },

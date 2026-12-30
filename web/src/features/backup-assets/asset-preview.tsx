@@ -13,6 +13,7 @@ import {
 import { InlineAlert } from "@/components/ui/inline-alert";
 import { StepUpPrerequisiteNotice } from "@/components/step-up-prerequisite-notice";
 import { LoadingState } from "@/components/ui/loading-state";
+import { useAuth } from "@/context/auth-context.hooks";
 import type { AuthContextValue } from "@/context/auth-context.shared";
 import { cn } from "@/lib/utils";
 import type { AssetRef, BackupAsset, BackupContentTicket } from "@/types/domain";
@@ -209,8 +210,8 @@ export function AssetPreview({
   };
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-      {processingRuntime?.role === "admin" || (processingRuntime?.role === "operator" && canDownload) ? (
+    <div className="flex min-h-0 flex-1 flex-col overflow-x-hidden overflow-y-auto">
+      {!canDownload && processingRuntime?.role === "admin" ? (
         <StepUpPrerequisiteNotice className="m-2" />
       ) : null}
       <div className="flex min-h-11 shrink-0 flex-wrap items-center justify-end gap-2 border-b border-border px-2 py-1.5">
@@ -244,10 +245,7 @@ export function AssetPreview({
           </Button>
         ) : null}
         {canDownload && ticket?.action !== "download" ? (
-          <Button type="button" variant="ghost" size="sm" className="touch-target min-h-11 lg:min-h-8" onClick={() => onPrepareDownload(asset)}>
-            <Download className="size-4" aria-hidden />
-            {t("backupAssets.preview.prepareDownload")}
-          </Button>
+          <AssetDownloadControl asset={asset} ticket={ticket} onPrepareDownload={onPrepareDownload} />
         ) : null}
       </div>
 
@@ -257,8 +255,10 @@ export function AssetPreview({
           "flex min-w-0 items-center justify-center overflow-auto bg-muted/20 p-3",
           // Leaves room to see the whole image and the open panel together.
           typelessPng && processingOpen
-            ? "h-[clamp(9rem,21dvh,20rem)] flex-none lg:h-[clamp(9rem,30dvh,20rem)]"
-            : "min-h-[24rem] flex-1"
+            ? "h-[clamp(9rem,21dvh,20rem)] min-h-[6rem] shrink p-2 lg:h-[clamp(9rem,30dvh,20rem)] lg:shrink-0 lg:p-3"
+            : ticket?.action === "download" && ticket.renderer === "attachment"
+              ? "min-h-fit flex-1"
+              : "min-h-[24rem] flex-1"
         )}
       >
         <PreviewBody
@@ -468,15 +468,89 @@ function assetForProcessingPreview(asset: BackupAsset, source: ProcessingPreview
   }
 }
 
-function AttachmentLink({ asset, ticket, onPrepareDownload }: {
+interface AssetDownloadProps {
   asset: BackupAsset;
-  ticket: BackupContentTicket;
   onPrepareDownload: AssetPreviewProps["onPrepareDownload"];
+}
+
+/** Original download of one authorized file: its verification prerequisite, then prepare, then the issued link. */
+function AssetDownloadControl({ asset, ticket, onPrepareDownload }: AssetDownloadProps & {
+  ticket: BackupContentTicket | null;
 }) {
   const { t } = useTranslation();
+  const { totpEnabled, authTransitioning } = useAuth();
+  const blocked = !totpEnabled || authTransitioning;
+  return (
+    <>
+      <StepUpPrerequisiteNotice className="order-first w-full basis-full text-left" />
+      {ticket?.action === "download" && ticket.renderer === "attachment" ? (
+        <AttachmentLink
+          key={ticket.contentUrl}
+          asset={asset}
+          ticket={ticket}
+          blocked={blocked}
+          onPrepareDownload={onPrepareDownload}
+        />
+      ) : (
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          className="touch-target min-h-11 lg:min-h-8"
+          disabled={blocked}
+          onClick={() => onPrepareDownload(asset)}
+        >
+          <Download className="size-4" aria-hidden />
+          {t("backupAssets.preview.prepareDownload")}
+        </Button>
+      )}
+    </>
+  );
+}
+
+/** The same download on the metadata view, where no preview is loaded and the ticket outcome shows in place. */
+export function AssetMetadataDownload({ asset, resource, onPrepareDownload }: AssetDownloadProps & {
+  resource: BackupAssetsValueResource<BackupContentTicket>;
+}) {
+  const { t } = useTranslation();
+  const { role } = useAuth();
+  const failed = resource.status === "blocked" || resource.status === "error";
+  return (
+    <div className="flex flex-wrap items-center justify-end gap-2 border-b border-border px-3 py-2">
+      {resource.status === "loading" ? (
+        <p role="status" className="flex min-h-11 items-center text-xs text-muted-foreground lg:min-h-8">
+          {t("backupAssets.preview.preparingDownload")}
+        </p>
+      ) : (
+        <AssetDownloadControl
+          asset={asset}
+          ticket={resource.status === "ready" ? resource.value : null}
+          onPrepareDownload={onPrepareDownload}
+        />
+      )}
+      {failed ? (
+        <div className="w-full basis-full">
+          <ContentFailure resource={resource} role={role} />
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function AttachmentLink({ asset, ticket, blocked, onPrepareDownload }: AssetDownloadProps & {
+  ticket: BackupContentTicket;
+  blocked: boolean;
+}) {
+  const { t } = useTranslation();
+  const linkRef = useRef<HTMLAnchorElement | null>(null);
   const [requested, setRequested] = useState(false);
   const deadline = Math.min(Date.parse(ticket.expiresAt), Date.parse(ticket.idleExpiresAt));
   const [expired, setExpired] = useState(() => Date.now() >= deadline);
+  useEffect(() => {
+    if (expired) return;
+    linkRef.current?.focus({ preventScroll: true });
+    linkRef.current?.scrollIntoView?.({ block: "nearest" });
+  }, [expired, ticket.contentUrl]);
   useEffect(() => {
     const check = () => { if (Date.now() >= deadline) setExpired(true); };
     const timer = window.setTimeout(check, Math.max(0, deadline - Date.now()));
@@ -489,25 +563,62 @@ function AttachmentLink({ asset, ticket, onPrepareDownload }: {
   if (expired) return (
     <div className="max-w-sm space-y-2 text-center">
       <p role="status" className="text-sm text-muted-foreground">{t("backupAssets.preview.downloadExpired")}</p>
-      <Button type="button" variant="outline" onClick={() => onPrepareDownload(asset)}>{t("backupAssets.preview.prepareDownload")}</Button>
+      <Button
+        type="button"
+        variant="outline"
+        className="touch-target min-h-11 lg:min-h-9"
+        disabled={blocked}
+        onClick={() => onPrepareDownload(asset)}
+      >
+        {t("backupAssets.preview.prepareDownload")}
+      </Button>
     </div>
   );
   return (
     <div className="min-w-0 max-w-sm space-y-2 text-center">
-      <a href={ticket.contentUrl} download={asset.name} rel="noreferrer" onClick={(event) => {
-        if (Date.now() >= deadline) {
-          event.preventDefault();
-          setExpired(true);
-        } else setRequested(true);
-      }}
-        className="inline-flex min-h-11 max-w-full items-center gap-2 rounded-md border border-input bg-card px-3 text-sm font-medium focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/35">
+      <a
+        ref={linkRef}
+        href={ticket.contentUrl}
+        download={asset.name}
+        rel="noreferrer"
+        onClick={(event) => {
+          if (Date.now() >= deadline) {
+            event.preventDefault();
+            setExpired(true);
+          } else setRequested(true);
+        }}
+        className="inline-flex min-h-11 max-w-full items-center gap-2 rounded-md bg-primary px-4 py-2 text-left text-sm font-medium text-primary-foreground shadow-sm transition-colors hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/35"
+      >
         <Download className="size-4 shrink-0" aria-hidden />
-        <span className="truncate">{t("backupAssets.preview.download", { name: asset.name })}</span>
+        <span className="min-w-0 [overflow-wrap:anywhere]">{t("backupAssets.preview.download", { name: asset.name })}</span>
       </a>
       <p className="text-sm text-muted-foreground" role="status">
         {t(requested ? "backupAssets.preview.downloadRequested" : "backupAssets.preview.downloadReady")}
       </p>
     </div>
+  );
+}
+
+/** Why the content request for the selected file failed, without any provider detail. */
+function ContentFailure({ resource, role }: {
+  resource: BackupAssetsValueResource<BackupContentTicket>;
+  role: AuthContextValue["role"];
+}) {
+  const { t } = useTranslation();
+  const { error } = resource;
+  const reasonKey = error?.sourceStage !== undefined
+    ? `backupAssets.preview.sourceFailure.${error.sourceStage}`
+    : error?.capabilityCode !== undefined
+      ? presentBackupAssetsCode("capability", error.capabilityCode).translationKey
+      : error?.translationKey ?? "backupAssets.preview.unavailable";
+  return (
+    <InlineAlert tone={resource.status === "blocked" ? "warning" : "critical"}>
+      <span>{t(reasonKey)}</span>
+      {error?.correlationId ? (
+        <span className="mt-2 block text-xs">{t("backupAssets.preview.correlation", { id: error.correlationId })}</span>
+      ) : null}
+      {error?.code === "secure_transport_required" ? <ContentTransportGuidance authRole={role} /> : null}
+    </InlineAlert>
   );
 }
 
@@ -539,24 +650,7 @@ function PreviewBody({
     return <LoadingState title={t("backupAssets.preview.loading")} rows={4} />;
   }
   if (resource.status === "blocked" || resource.status === "error") {
-    const capabilityKey =
-      resource.error?.capabilityCode === undefined
-        ? null
-        : presentBackupAssetsCode("capability", resource.error.capabilityCode).translationKey;
-    const sourceFailureKey = resource.error?.sourceStage === undefined
-      ? null
-      : `backupAssets.preview.sourceFailure.${resource.error.sourceStage}`;
-    return (
-      <InlineAlert tone={resource.status === "blocked" ? "warning" : "critical"}>
-        <span>{t(sourceFailureKey ?? capabilityKey ?? resource.error?.translationKey ?? "backupAssets.preview.unavailable")}</span>
-        {resource.error?.correlationId ? (
-          <span className="mt-2 block text-xs">{t("backupAssets.preview.correlation", { id: resource.error.correlationId })}</span>
-        ) : null}
-        {resource.error?.code === "secure_transport_required" ? (
-          <ContentTransportGuidance authRole={role} />
-        ) : null}
-      </InlineAlert>
-    );
+    return <ContentFailure resource={resource} role={role} />;
   }
   if (!ticket) {
     return (
@@ -568,7 +662,11 @@ function PreviewBody({
     );
   }
   if (ticket.action === "download" && ticket.renderer === "attachment") {
-    return canDownload ? <AttachmentLink key={ticket.contentUrl} asset={asset} ticket={ticket} onPrepareDownload={onPrepareDownload} /> : (
+    return canDownload ? (
+      <div className="flex w-full max-w-sm flex-col items-center gap-3">
+        <AssetDownloadControl asset={asset} ticket={ticket} onPrepareDownload={onPrepareDownload} />
+      </div>
+    ) : (
       <InlineAlert tone="warning">{t("backupAssets.preview.actionsUnavailable")}</InlineAlert>
     );
   }
@@ -638,6 +736,9 @@ function PreviewBody({
       : ticket.renderer === "metadata_hex"
         ? t("backupAssets.preview.hexTitle")
         : t("backupAssets.preview.frameTitle");
+  // The browser colors a plain-text document by the system scheme, not by this app's theme, and leaves it
+  // transparent: the frame uses the same system scheme and canvas, or dark systems show white on white.
+  const systemText = ticket.renderer !== "same_origin_pdf";
   return (
     <div
       data-testid="asset-preview-frame-layout"
@@ -648,7 +749,10 @@ function PreviewBody({
         src={ticket.contentUrl}
         title={title}
         sandbox=""
-        className="min-h-0 min-w-0 flex-1 self-stretch border-0 bg-card"
+        className={cn(
+          "min-h-0 min-w-0 flex-1 self-stretch border-0",
+          systemText ? "[color-scheme:light_dark] [background-color:Canvas]" : "bg-card"
+        )}
         onError={onMediaError}
       />
     </div>

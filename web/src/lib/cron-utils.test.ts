@@ -1,6 +1,17 @@
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { getLanguage, setLanguage, type SupportedLanguage } from "@/i18n";
-import { buildCronExpression, cronTimezoneNoteKey, cronToNatural, describeCron, nextRunPreview, parseCronBuilderState } from "./cron-utils";
+import {
+  buildCronExpression,
+  cronToNatural,
+  describeCron,
+  formatInstantInZone,
+  newTaskDailyCron,
+  nextRunPreview,
+  parseCronBuilderState,
+  sameWallTime,
+  scheduleDisplayZone,
+  splitCronZone,
+} from "./cron-utils";
 
 const fallback = (cron: string) => `By expression ${cron}`;
 
@@ -62,16 +73,24 @@ describe("cronToNatural", () => {
     "60 * * * *",
     "0 24 * * *",
     "000 2 * * *",
-    // Descriptors, timezone prefixes and field-count mismatches.
+    // Descriptors, unknown zones and field-count mismatches.
     "@daily",
     "@every 1h",
-    "CRON_TZ=Asia/Shanghai 0 2 * * *",
-    "TZ=UTC 0 2 * * *",
+    "CRON_TZ=Asia/Shanghai @daily",
+    "CRON_TZ=Mars/Olympus 0 2 * * *",
+    "TZ=asia/shanghai 0 2 * * *",
+    "TZ=Asia/Shanghai",
     "0 0 2 * * *",
     "0 2 * *",
   ])("shows the raw expression for undetermined pattern %s", (cron) => {
     expect(cronToNatural(cron)).toBe(fallback(cron));
     expect(describeCron(cron)).toBeNull();
+  });
+
+  it("explains the fields after an explicit zone and always names that zone", () => {
+    expect(describeCron("CRON_TZ=Asia/Shanghai 0 2 * * *")).toBe("Daily at 02:00");
+    expect(cronToNatural("CRON_TZ=Asia/Shanghai 0 2 * * *")).toBe("Daily at 02:00 (Asia/Shanghai)");
+    expect(cronToNatural("TZ=UTC 0 9 * * 1")).toBe("Mon at 09:00 (UTC)");
   });
 
   it.each([undefined, null, "", "   "])("returns the not-configured label for %j", (cron) => {
@@ -118,14 +137,56 @@ describe("parseCronBuilderState", () => {
   });
 });
 
-describe("cronTimezoneNoteKey", () => {
+describe("schedule zones", () => {
+  afterEach(() => { vi.restoreAllMocks(); });
+
+  const browserZone = (timeZone: string) => {
+    const options = new Intl.DateTimeFormat().resolvedOptions();
+    vi.spyOn(Intl.DateTimeFormat.prototype, "resolvedOptions").mockReturnValue({ ...options, timeZone });
+  };
+
   it.each([
-    ["0 2 * * *", "tasks.scheduleTimezoneUtc"],
-    ["@daily", "tasks.scheduleTimezoneUtc"],
-    ["CRON_TZ=Asia/Shanghai 0 2 * * *", "tasks.scheduleTimezoneExplicit"],
-    ["  TZ=UTC 0 2 * * *", "tasks.scheduleTimezoneExplicit"],
-  ])("selects the timezone note for %s", (cron, expected) => {
-    expect(cronTimezoneNoteKey(cron)).toBe(expected);
+    ["0 2 * * *", "UTC"],
+    ["@daily", "UTC"],
+    ["CRON_TZ=Asia/Shanghai 0 2 * * *", "Asia/Shanghai"],
+    ["  TZ=America/New_York 0 2 * * *", "America/New_York"],
+    ["TZ= 0 2 * * *", "UTC"],
+  ])("names the zone %s runs in", (cron, expected) => {
+    expect(scheduleDisplayZone(cron)).toBe(expected);
+  });
+
+  it("splits the prefix without touching the fields", () => {
+    expect(splitCronZone(" TZ=Europe/Paris   0 2 * * 1-5 ")).toEqual({
+      prefix: "TZ=Europe/Paris", zone: "Europe/Paris", expression: "0 2 * * 1-5",
+    });
+    expect(splitCronZone("CRON_TZ=Europe/Paris")).toEqual({
+      prefix: "CRON_TZ=Europe/Paris", zone: "Europe/Paris", expression: "",
+    });
+    expect(splitCronZone("@daily")).toEqual({ prefix: "", zone: null, expression: "@daily" });
+  });
+
+  it.each([
+    ["Asia/Shanghai", "CRON_TZ=Asia/Shanghai 0 2 * * *"],
+    ["America/Argentina/Buenos_Aires", "CRON_TZ=America/Argentina/Buenos_Aires 0 2 * * *"],
+    // Without a usable zone name the schedule falls back to plain UTC.
+    ["UTC", "0 2 * * *"],
+    ["Etc/UTC", "0 2 * * *"],
+    ["Etc/Unknown", "0 2 * * *"],
+    ["+08:00", "0 2 * * *"],
+    ["", "0 2 * * *"],
+  ])("starts a new task daily at 02:00 in browser zone %j", (zone, expected) => {
+    browserZone(zone);
+    expect(newTaskDailyCron()).toBe(expected);
+  });
+
+  it("formats one instant in different zones across the date line", () => {
+    const instant = Date.parse("2026-12-30T18:00:00Z");
+    expect(formatInstantInZone(instant, "Asia/Shanghai")).toBe("2026-12-31 02:00 (UTC+08:00)");
+    expect(formatInstantInZone(instant, "America/New_York")).toBe("2026-12-30 13:00 (UTC-05:00)");
+    expect(formatInstantInZone(instant, "Asia/Kolkata")).toBe("2026-12-30 23:30 (UTC+05:30)");
+    expect(formatInstantInZone(instant, "UTC")).toBe("2026-12-30 18:00 (UTC)");
+    expect(sameWallTime(instant, "Asia/Shanghai", "Asia/Singapore")).toBe(true);
+    expect(sameWallTime(instant, "Asia/Shanghai", "UTC")).toBe(false);
   });
 });
 
@@ -173,10 +234,39 @@ describe("nextRunPreview", () => {
     expect(nextRunPreview("0 2 29 2 *", at("0099-03-01T02:00:00Z"))).toEqual(estimated("0104-02-29T02:00:00Z"));
   });
 
-  it("does not treat an explicit timezone prefix as UTC", () => {
-    for (const cron of ["TZ=America/New_York 30 2 * * *", "CRON_TZ=Asia/Shanghai 0 2 * * *"]) {
-      expect(nextRunPreview(cron, at("2026-10-15T00:00:00Z"))).toEqual({ status: "unsupported" });
-    }
+  it.each([
+    // 02:00 in Shanghai is 18:00Z on the previous UTC day.
+    ["CRON_TZ=Asia/Shanghai 0 2 * * *", "2026-10-15T10:00:00Z", "2026-10-15T18:00:00Z"],
+    ["CRON_TZ=Asia/Shanghai 0 2 * * *", "2026-10-15T18:00:00Z", "2026-10-16T18:00:00Z"],
+    // Weekday and day of month belong to the zone's calendar, not to UTC's.
+    ["CRON_TZ=Asia/Shanghai 0 2 * * 1", "2026-10-15T10:00:00Z", "2026-10-18T18:00:00Z"],
+    ["CRON_TZ=Asia/Shanghai 0 2 1 * *", "2026-10-15T10:00:00Z", "2026-10-31T18:00:00Z"],
+    ["TZ=America/New_York 30 22 * * 0", "2026-10-15T10:00:00Z", "2026-10-19T02:30:00Z"],
+    ["TZ=UTC 0 2 * * *", "2026-10-15T10:00:00Z", "2026-10-16T02:00:00Z"],
+  ])("estimates %s after %s in its own zone", (cron, now, expected) => {
+    expect(nextRunPreview(cron, at(now))).toEqual(estimated(expected));
+  });
+
+  it("follows America/New_York daylight saving the way the scheduler does", () => {
+    const daily = "CRON_TZ=America/New_York 0 2 * * *";
+    // 02:00 does not exist on 2026-03-08, so that day is skipped and the UTC hour shifts afterwards.
+    expect(nextRunPreview(daily, at("2026-03-06T12:00:00Z"))).toEqual(estimated("2026-03-07T07:00:00Z"));
+    expect(nextRunPreview(daily, at("2026-03-07T07:00:00Z"))).toEqual(estimated("2026-03-09T06:00:00Z"));
+    // 01:30 happens twice on 2026-11-01 and runs both times.
+    const repeated = "CRON_TZ=America/New_York 30 1 * * *";
+    expect(nextRunPreview(repeated, at("2026-11-01T00:00:00Z"))).toEqual(estimated("2026-11-01T05:30:00Z"));
+    expect(nextRunPreview(repeated, at("2026-11-01T05:30:00Z"))).toEqual(estimated("2026-11-01T06:30:00Z"));
+    expect(nextRunPreview(repeated, at("2026-11-01T06:30:00Z"))).toEqual(estimated("2026-11-02T06:30:00Z"));
+  });
+
+  it.each([
+    "TZ=Asia/Shanghai",
+    "TZ= 0 2 * * *",
+    "CRON_TZ=Mars/Olympus 0 2 * * *",
+    "CRON_TZ=Asia/Shanghai @daily",
+    "CRON_TZ=Asia/Shanghai 0 2 * * 1-5",
+  ])("does not guess %s", (cron) => {
+    expect(nextRunPreview(cron, at("2026-10-15T00:00:00Z"))).toEqual({ status: "unsupported" });
   });
 
   it("is strictly after now and ignores sub-minute precision", () => {

@@ -433,6 +433,23 @@ describe("useTaskOperations trigger lifetime", () => {
     expect(ensureStepUpProof).not.toHaveBeenCalled();
   });
 
+  it("passes expected task and policy revisions and refuses to trigger if either changed during step-up", async () => {
+    apiClientMock.getTask.mockResolvedValueOnce({ ...createTask(7), revision: "2", policyRevision: "10" });
+    const { result } = renderOperations();
+    await act(async () => {
+      await expect(
+        result.current.retryTask(7, () => true, { revision: "1", policyRevision: "10" }),
+      ).rejects.toThrow(/已变化/);
+    });
+    expect(apiClientMock.triggerTask).not.toHaveBeenCalled();
+
+    apiClientMock.getTask.mockResolvedValueOnce({ ...createTask(7), revision: "1", policyRevision: "10" });
+    await act(async () => {
+      await result.current.retryTask(7, () => true, { revision: "1", policyRevision: "10" });
+    });
+    expect(apiClientMock.triggerTask).toHaveBeenCalledWith("token-1", 7, undefined, "1", "10");
+  });
+
   it("swallows a stale retry step-up rejection inside the grant callback", async () => {
     const grant = createDeferred<unknown>();
     apiClientMock.requestTaskManualTriggerCredentialGrant.mockReturnValueOnce(grant.promise);
@@ -660,6 +677,72 @@ describe("useTaskOperations update completion continuity", () => {
     await act(async () => { read.resolve({ ...saved, hasActiveRun: true, activeProgress: 0, lastFinishedAt: "finished", lastDurationMs: 50 }); await read.promise; });
     const hydrated = (setTasks.mock.calls[1][0] as (rows: TaskRecord[]) => TaskRecord[])([savedRow])[0];
     expect(hydrated).toMatchObject({ hasActiveRun: true, activeProgress: 0, lastFinishedAt: "finished", lastDurationMs: 50 });
+  });
+
+  it("retains same-node queued execution on partial save, respects explicit false and node changes, and reconciles via guarded detail read", async () => {
+    const queued = { ...loaded, hasQueuedExecution: true };
+    const savedPartial = { ...createTask(7), revision: "1772791200000000001", name: "rescheduled" };
+    const read = createDeferred<TaskRecord>();
+    apiClientMock.updateTask.mockResolvedValueOnce(savedPartial);
+    apiClientMock.getTask.mockReturnValueOnce(read.promise);
+
+    // Loaded queued=true + completion present + PUT omits hasQueuedExecution: retains true immediately and triggers guarded detail read.
+    const first = renderOperations({ tasks: [queued] });
+    await act(async () => first.result.current.updateTask(7, { name: "rescheduled", expectedRevision }));
+    const retainedRow = (first.setTasks.mock.calls[0][0] as (rows: TaskRecord[]) => TaskRecord[])([queued])[0];
+    expect(retainedRow).toMatchObject({ name: "rescheduled", hasQueuedExecution: true, lastFinishedAt: loaded.lastFinishedAt });
+    expect(apiClientMock.getTask).toHaveBeenCalledTimes(1);
+
+    // Authoritative detail read returning false clears the retained queued fact.
+    await act(async () => { read.resolve({ ...savedPartial, hasQueuedExecution: false, lastFinishedAt: loaded.lastFinishedAt }); await read.promise; });
+    const clearedRow = (first.setTasks.mock.calls[1][0] as (rows: TaskRecord[]) => TaskRecord[])([retainedRow])[0];
+    expect(clearedRow.hasQueuedExecution).toBe(false);
+
+    // Explicit false from PUT clears retained true without an extra detail read.
+    apiClientMock.getTask.mockReset();
+    apiClientMock.updateTask.mockResolvedValueOnce({ ...loaded, hasQueuedExecution: false });
+    const second = renderOperations({ tasks: [queued] });
+    await act(async () => second.result.current.updateTask(7, { name: "saved", expectedRevision }));
+    expect(applyUpdate(second.setTasks, queued).hasQueuedExecution).toBe(false);
+    expect(apiClientMock.getTask).not.toHaveBeenCalled();
+
+    // Node change drops the previous node's queued fact when omitted.
+    const movedRead = createDeferred<TaskRecord>();
+    apiClientMock.getTask.mockReturnValueOnce(movedRead.promise);
+    apiClientMock.updateTask.mockResolvedValueOnce({ ...createTask(7), nodeId: 2, revision: "1772791200000000002" });
+    const third = renderOperations({ tasks: [queued] });
+    await act(async () => third.result.current.updateTask(7, { nodeId: 2, expectedRevision }));
+    const movedRow = (third.setTasks.mock.calls[0][0] as (rows: TaskRecord[]) => TaskRecord[])([queued])[0];
+    expect(movedRow.hasQueuedExecution).toBeUndefined();
+    await act(async () => { movedRead.resolve({ ...createTask(7), nodeId: 2, hasQueuedExecution: true }); await movedRead.promise; });
+    const hydratedMovedRow = (third.setTasks.mock.calls[1][0] as (rows: TaskRecord[]) => TaskRecord[])([movedRow])[0];
+    expect(hydratedMovedRow.hasQueuedExecution).toBe(true);
+
+    // Loaded false/undefined with completion present does not trigger an extra detail read.
+    apiClientMock.getTask.mockReset();
+    apiClientMock.updateTask.mockResolvedValueOnce({ ...createTask(7), name: "unchanged" });
+    const fourth = renderOperations({ tasks: [{ ...loaded, hasQueuedExecution: false }] });
+    await act(async () => fourth.result.current.updateTask(7, { name: "unchanged", expectedRevision }));
+    expect(applyUpdate(fourth.setTasks, { ...loaded, hasQueuedExecution: false }).hasQueuedExecution).toBe(false);
+    expect(apiClientMock.getTask).not.toHaveBeenCalled();
+  });
+
+  it("reconciles queued execution when PUT includes completion but omits hasQueuedExecution", async () => {
+    const queued = { ...loaded, hasQueuedExecution: true };
+    const savedWithCompletion = { ...loaded, revision: "1772791200000000001", name: "rescheduled" };
+    const read = createDeferred<TaskRecord>();
+    apiClientMock.updateTask.mockResolvedValueOnce(savedWithCompletion);
+    apiClientMock.getTask.mockReturnValueOnce(read.promise);
+
+    const ops = renderOperations({ tasks: [queued] });
+    await act(async () => ops.result.current.updateTask(7, { name: "rescheduled", expectedRevision }));
+    const savedRow = (ops.setTasks.mock.calls[0][0] as (rows: TaskRecord[]) => TaskRecord[])([queued])[0];
+    expect(savedRow.hasQueuedExecution).toBe(true);
+    expect(apiClientMock.getTask).toHaveBeenCalledTimes(1);
+
+    await act(async () => { read.resolve({ ...savedWithCompletion, hasQueuedExecution: false }); await read.promise; });
+    const hydrated = (ops.setTasks.mock.calls[1][0] as (rows: TaskRecord[]) => TaskRecord[])([savedRow])[0];
+    expect(hydrated.hasQueuedExecution).toBe(false);
   });
 
   it.each([

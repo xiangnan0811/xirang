@@ -46,6 +46,8 @@ export interface GuidedRecoveryFormProps {
   recoveryPointLabel: string;
   /** Same-point entry subset; undefined restores the whole exact recovery point. */
   entryIds?: readonly string[];
+  /** Names already on the viewer's screen, by entry id; kept in memory and shown for the selected entries only. */
+  entryNames?: ReadonlyMap<string, string>;
   /**
    * Called only after Start was sent, even if this form has unmounted meanwhile: `{ planId, jobId }` once
    * accepted, or `{ planId, jobId: null }` when the outcome could not be confirmed (reattach
@@ -130,6 +132,7 @@ function GuidedFields({
   generationId,
   recoveryPointLabel,
   entryIds,
+  entryNames,
   onRouteChange,
   onBeforeDispatch,
   onDispatchRejected,
@@ -285,6 +288,7 @@ function GuidedFields({
             <h3 id={`${fieldId}-review-title`} className="text-sm font-semibold">{t("guidedPreflight.review.title")}</h3>
           ) : null}
           <p className="break-words text-sm text-muted-foreground">{scope}</p>
+          {review === null ? <SelectedEntryNames entryIds={entryIds} names={entryNames} /> : null}
         </div>
         {!sourceValid ? <InlineAlert tone="critical">{t("backupAssets.guided.form.invalidSource")}</InlineAlert> : null}
         <StepUpPrerequisiteNotice />
@@ -498,7 +502,12 @@ function GuidedFields({
             <p className="text-xs text-muted-foreground">{t("guidedPreflight.review.intro")}</p>
             <GuidedReviewSummary
               review={review}
-              scope={scope}
+              scope={(
+                <>
+                  {scope}
+                  <SelectedEntryNames entryIds={entryIds} names={entryNames} />
+                </>
+              )}
               target={byPath
                 ? `${selectedNode.name} · ${absoluteDestination}`
                 : `${selectedNode.name} · ${selectedRoot?.label ?? ""} / ${destination}`}
@@ -602,8 +611,28 @@ function SummaryRow({ label, children }: { label: string; children: ReactNode })
   );
 }
 
+const MAX_LISTED_NAMES = 5;
+
+/** The first selected names, then how many more there are; an entry without a known name only counts. */
+function SelectedEntryNames({ entryIds, names }: Pick<GuidedRecoveryFormProps, "entryIds"> & { names?: ReadonlyMap<string, string> }) {
+  const { t } = useTranslation();
+  const listed = (entryIds ?? []).flatMap((id) => {
+    const name = names?.get(id);
+    return name === undefined ? [] : [{ id, name }];
+  }).slice(0, MAX_LISTED_NAMES);
+  if (entryIds === undefined || listed.length === 0) return null;
+  return (
+    <ul className="mt-1 grid min-w-0 gap-0.5 text-xs" aria-label={t("guidedPreflight.review.selectedNames")}>
+      {listed.map(({ id, name }) => <li key={id} className="min-w-0 [overflow-wrap:anywhere]">{name}</li>)}
+      {entryIds.length > listed.length ? (
+        <li className="text-muted-foreground">{t("guidedPreflight.review.moreNames", { count: entryIds.length - listed.length })}</li>
+      ) : null}
+    </ul>
+  );
+}
+
 /** Only facts the check established; anything without a basis says so instead of guessing. */
-function GuidedReviewSummary({ review, scope, target }: { review: GuidedReview; scope: string; target: string }) {
+function GuidedReviewSummary({ review, scope, target }: { review: GuidedReview; scope: ReactNode; target: string }) {
   const { t } = useTranslation();
   const unknown = <span className="text-muted-foreground">{t("guidedPreflight.review.unknown")}</span>;
   const available = review.preview.status === "ready" ? review.preview.preview.availableBytes : null;
@@ -616,6 +645,7 @@ function GuidedReviewSummary({ review, scope, target }: { review: GuidedReview; 
       </SummaryRow>
       <SummaryRow label={t("guidedPreflight.review.target")}>
         <span className="break-all font-mono">{target}</span>
+        <span className="block text-xs text-muted-foreground">{t("guidedPreflight.review.newFolderOnly")}</span>
       </SummaryRow>
       <SummaryRow label={t("guidedPreflight.review.space")}>
         {available === null ? unknown : available < review.estimatedBytes ? (

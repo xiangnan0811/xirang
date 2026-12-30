@@ -1,9 +1,10 @@
 import "@testing-library/jest-dom/vitest";
 import { StrictMode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, useLocation } from "react-router-dom";
+import { ApiError } from "@/lib/api/core";
 import { SSHKeysPage } from "./ssh-keys-page";
 
 const confirmMock = vi.fn().mockResolvedValue(true);
@@ -168,7 +169,6 @@ function createContext(overrides?: Record<string, unknown>) {
     deleteNode: vi.fn(),
     deleteNodes: vi.fn(),
     testNodeConnection: vi.fn(),
-    triggerNodeBackup: vi.fn(),
   };
   sshKeysRef.current = {
     sshKeys: [
@@ -198,7 +198,10 @@ function createContext(overrides?: Record<string, unknown>) {
     updateSSHKey: vi.fn().mockResolvedValue(undefined),
     deleteSSHKey: vi.fn().mockResolvedValue(true),
     refreshSSHKeys: refreshSSHKeysMock,
-    ...(overrides?.sshKeys !== undefined ? { sshKeys: overrides.sshKeys } : {}),
+    sshKeysLoaded: true,
+    sshKeysLoading: false,
+    sshKeysError: null,
+    ...overrides,
   };
 }
 
@@ -356,8 +359,44 @@ describe("SSHKeysPage", () => {
       </MemoryRouter>
     );
 
-    // 卡片视图 + 表格视图均渲染空态
-    expect(screen.getAllByText("当前还没有 SSH Key").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText("当前还没有 SSH Key")).toBeInTheDocument();
+    expect(screen.queryByRole("table")).not.toBeInTheDocument();
+    expect(screen.getAllByRole("button", { name: "新增 SSH Key" })).toHaveLength(2);
+  });
+
+  it("读取中和读取失败都不当作没有密钥，失败可重试", async () => {
+    const user = userEvent.setup();
+    createContext({ sshKeys: [], sshKeysLoaded: false, sshKeysLoading: true });
+    const view = render(<MemoryRouter><SSHKeysPage /></MemoryRouter>);
+    expect(screen.getByText("加载密钥中")).toBeInTheDocument();
+    expect(screen.queryByText("当前还没有 SSH Key")).not.toBeInTheDocument();
+
+    createContext({ sshKeys: [], sshKeysLoaded: false, sshKeysError: "SSH 密钥加载失败。" });
+    view.rerender(<MemoryRouter><SSHKeysPage /></MemoryRouter>);
+    expect(screen.queryByText("当前还没有 SSH Key")).not.toBeInTheDocument();
+    expect(screen.queryByText("0")).not.toBeInTheDocument();
+    refreshSSHKeysMock.mockClear();
+    await user.click(within(screen.getByRole("alert")).getByRole("button", { name: "重试" }));
+    expect(refreshSSHKeysMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("新增结果未知时重读密钥列表并把错误交回编辑器，明确拒绝时不重读", async () => {
+    createContext();
+    const createSSHKey = vi.fn().mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    sshKeysRef.current.createSSHKey = createSSHKey;
+    render(<MemoryRouter><SSHKeysPage /></MemoryRouter>);
+    fireEvent.click(screen.getByRole("button", { name: "新增 SSH Key" }));
+    const draft = { name: "k", username: "backup", keyType: "auto", privateKey: "secret" };
+    const options = { signal: new AbortController().signal, isCurrent: () => true, requestProof: vi.fn() };
+
+    refreshSSHKeysMock.mockClear();
+    await expect(editorPropsRef.current.onSave!(draft, options)).rejects.toThrow("Failed to fetch");
+    expect(refreshSSHKeysMock).toHaveBeenCalledTimes(1);
+
+    createSSHKey.mockRejectedValueOnce(new ApiError(400, "invalid private key"));
+    await expect(editorPropsRef.current.onSave!(draft, options)).rejects.toThrow("invalid private key");
+    expect(refreshSSHKeysMock).toHaveBeenCalledTimes(1);
+    expect(createSSHKey).toHaveBeenCalledTimes(2);
   });
 
   it("admin 可以触发新增、测试、轮换、删除等管理操作", async () => {
@@ -400,6 +439,7 @@ describe("SSHKeysPage", () => {
     // 点击删除并确认
     await user.click(screen.getByRole("menuitem", { name: "删除" }));
     expect(confirmMock).toHaveBeenCalledTimes(1);
+    expect(confirmMock).toHaveBeenCalledWith(expect.objectContaining({ tone: "destructive" }));
     expect(sshKeysRef.current.deleteSSHKey).toHaveBeenCalledWith("key-1");
     expect(toastSuccessMock).toHaveBeenCalled();
   });
@@ -560,6 +600,7 @@ describe("SSHKeysPage", () => {
 
     await user.click(batchDeleteBtn);
     expect(confirmMock).toHaveBeenCalledTimes(1);
+    expect(confirmMock).toHaveBeenCalledWith(expect.objectContaining({ tone: "destructive" }));
 
     // 降级为 viewer
     authRef.current = { token: "test-token", role: "viewer" };

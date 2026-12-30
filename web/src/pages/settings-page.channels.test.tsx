@@ -2,6 +2,7 @@ import "@testing-library/jest-dom/vitest";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { I18nextProvider } from "react-i18next";
+import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/i18n";
 import { AuthContext, type AuthContextValue, type AuthRole } from "@/context/auth-context.shared";
@@ -16,7 +17,7 @@ import {
   rememberAuthIdentity,
 } from "@/lib/api/core";
 import { toast } from "@/components/ui/toast-sonner";
-import type { IntegrationChannel } from "@/types/domain";
+import type { AlertDeliveryStats, IntegrationChannel } from "@/types/domain";
 import { ChannelsTab } from "./settings-page.channels";
 
 vi.mock("@/components/ui/toast-sonner", () => ({
@@ -25,6 +26,12 @@ vi.mock("@/components/ui/toast-sonner", () => ({
     error: vi.fn(),
   },
 }));
+
+const { contexts } = vi.hoisted(() => ({
+  contexts: { shared: { refreshVersion: 0 }, alerts: { fetchAlertDeliveryStats: vi.fn() } },
+}));
+vi.mock("@/context/shared-context.hooks", () => ({ useSharedContext: () => contexts.shared }));
+vi.mock("@/context/alerts-context.hooks", () => ({ useAlertsContext: () => contexts.alerts }));
 
 // Selectors use the zh copy the test setup installs, via the same i18n keys the components render.
 const ADD = i18n.t("notifications.addIntegration");
@@ -71,6 +78,10 @@ function createAuthContextValue(token = "test-token", role: AuthRole = "admin"):
   };
 }
 
+function deliveryStats(byIntegration: AlertDeliveryStats["byIntegration"] = []): AlertDeliveryStats {
+  return { windowHours: 24, totalSent: 0, totalFailed: 0, successRate: 0, byIntegration };
+}
+
 function renderChannelsTab(
   integrationsContextOverrides: Partial<IntegrationsContextValue> = {},
   authValue: AuthContextValue = createAuthContextValue()
@@ -90,19 +101,24 @@ function renderChannelsTab(
     ...integrationsContextOverrides,
   };
 
-  const view = render(
-    <AuthContext.Provider value={authValue}>
-      <IntegrationsContext.Provider value={integrationsContextValue}>
-        <I18nextProvider i18n={i18n}>
-          <ChannelsTab />
-        </I18nextProvider>
-      </IntegrationsContext.Provider>
-    </AuthContext.Provider>
+  const surface = (value: IntegrationsContextValue) => (
+    <MemoryRouter>
+      <AuthContext.Provider value={authValue}>
+        <IntegrationsContext.Provider value={value}>
+          <I18nextProvider i18n={i18n}>
+            <ChannelsTab />
+          </I18nextProvider>
+        </IntegrationsContext.Provider>
+      </AuthContext.Provider>
+    </MemoryRouter>
   );
+  const view = render(surface(integrationsContextValue));
 
   return {
     ...view,
     integrationsContextValue,
+    update: (overrides: Partial<IntegrationsContextValue> = {}) =>
+      view.rerender(surface({ ...integrationsContextValue, ...overrides })),
   };
 }
 
@@ -124,7 +140,7 @@ async function openCreate(user: ReturnType<typeof userEvent.setup>) {
 }
 
 async function openEdit(user: ReturnType<typeof userEvent.setup>) {
-  await user.click(screen.getByRole("button", { name: EDIT }));
+  await user.click(await screen.findByRole("button", { name: EDIT }));
   return screen.findByRole("dialog");
 }
 
@@ -134,6 +150,8 @@ describe("ChannelsTab integration and reopen boundaries", () => {
     if (isAuthTransitionActive()) clearAuthTransitionBarrier();
     bumpAuthSessionGeneration();
     rememberAuthIdentity("test-token", "admin");
+    contexts.shared.refreshVersion = 0;
+    contexts.alerts.fetchAlertDeliveryStats.mockReset().mockResolvedValue(deliveryStats());
   });
 
   it("submits a valid create once and closes the dialog", async () => {
@@ -219,7 +237,7 @@ describe("ChannelsTab integration and reopen boundaries", () => {
     const user = userEvent.setup();
     const { integrationsContextValue } = renderChannelsTab();
 
-    await user.click(screen.getByRole("button", { name: DELETE }));
+    await user.click(await screen.findByRole("button", { name: DELETE }));
     const confirmDialog = await screen.findByRole("alertdialog");
     await user.click(within(confirmDialog).getByRole("button", { name: CANCEL }));
 
@@ -307,7 +325,7 @@ describe("ChannelsTab integration and reopen boundaries", () => {
 
     renderChannelsTab({ toggleIntegration });
 
-    await user.click(screen.getByRole("switch"));
+    await user.click(await screen.findByRole("switch"));
     expect(toggleIntegration).toHaveBeenCalledTimes(1);
 
     // Stale identity occurs
@@ -333,7 +351,7 @@ describe("ChannelsTab integration and reopen boundaries", () => {
 
     renderChannelsTab({ testIntegration });
 
-    await user.click(screen.getByRole("button", { name: TEST_SEND }));
+    await user.click(await screen.findByRole("button", { name: TEST_SEND }));
     expect(testIntegration).toHaveBeenCalledTimes(1);
 
     // Stale identity occurs
@@ -359,7 +377,7 @@ describe("ChannelsTab integration and reopen boundaries", () => {
 
     renderChannelsTab({ removeIntegration });
 
-    await user.click(screen.getByRole("button", { name: DELETE }));
+    await user.click(await screen.findByRole("button", { name: DELETE }));
     const confirmDialog = await screen.findByRole("alertdialog");
     await user.click(within(confirmDialog).getByRole("button", { name: CONFIRM }));
     await waitFor(() => expect(removeIntegration).toHaveBeenCalledTimes(1));
@@ -381,7 +399,7 @@ describe("ChannelsTab integration and reopen boundaries", () => {
     const user = userEvent.setup();
     const { integrationsContextValue } = renderChannelsTab();
 
-    await user.click(screen.getByRole("button", { name: DELETE }));
+    await user.click(await screen.findByRole("button", { name: DELETE }));
     const confirmDialog = await screen.findByRole("alertdialog");
     act(() => {
       bumpAuthSessionGeneration();
@@ -391,5 +409,95 @@ describe("ChannelsTab integration and reopen boundaries", () => {
     await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument());
     expect(integrationsContextValue.removeIntegration).not.toHaveBeenCalled();
     expect(toast.success).not.toHaveBeenCalled();
+  });
+
+  it("does not report a failed channel read as empty, and recovers on retry", async () => {
+    const user = userEvent.setup();
+    const refreshIntegrations = vi.fn().mockRejectedValueOnce(new Error("503")).mockResolvedValue(undefined);
+    renderChannelsTab({ refreshIntegrations });
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("通知渠道加载失败");
+    expect(screen.queryByText(mockChannel.name)).not.toBeInTheDocument();
+    expect(screen.queryByText(i18n.t("notifications.noIntegrations"))).not.toBeInTheDocument();
+    await user.click(within(alert).getByRole("button", { name: "重试加载通知渠道" }));
+    expect(await screen.findByText(mockChannel.name)).toBeInTheDocument();
+  });
+
+  it("withdraws old rows when a refresh fails but keeps the open edit draft", async () => {
+    const user = userEvent.setup();
+    const refreshIntegrations = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValue(new Error("503"));
+    const view = renderChannelsTab({ refreshIntegrations });
+    const dialog = await openEdit(user);
+    const name = within(dialog).getByLabelText(NAME_FIELD);
+    await user.clear(name);
+    await user.type(name, "Unsaved draft");
+    contexts.shared.refreshVersion = 1;
+    view.update();
+    expect(await screen.findByText("通知渠道加载失败")).toBeInTheDocument();
+    expect(screen.queryByText(mockChannel.name)).not.toBeInTheDocument();
+    expect(within(screen.getByRole("dialog")).getByLabelText(NAME_FIELD)).toHaveValue("Unsaved draft");
+  });
+
+  it("warns beside the switch only while a single channel is enabled, and in its delete confirmation", async () => {
+    const user = userEvent.setup();
+    const second: IntegrationChannel = { ...mockChannel, id: "int-2", name: "Second", enabled: false };
+    const view = renderChannelsTab({ integrations: [mockChannel, second] });
+    const [first, other] = await screen.findAllByRole("switch");
+    expect(first).toHaveAccessibleDescription(/唯一启用的渠道.*不会补发.*已排队的投递可能继续发送/);
+    expect(other).not.toHaveAccessibleDescription();
+    await user.click(screen.getByRole("button", { name: DELETE }));
+    const confirmDialog = await screen.findByRole("alertdialog");
+    expect(confirmDialog).toHaveTextContent("这是唯一启用的渠道。删除后");
+    await user.click(within(confirmDialog).getByRole("button", { name: CANCEL }));
+
+    // Turning it off still takes a single action.
+    await user.click(first);
+    expect(view.integrationsContextValue.toggleIntegration).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+
+    view.update({ integrations: [mockChannel, { ...second, enabled: true }] });
+    expect(screen.queryByText(/这是唯一启用的渠道/)).not.toBeInTheDocument();
+  });
+
+  it("shows each channel's last 24 hours from one statistics read", async () => {
+    contexts.alerts.fetchAlertDeliveryStats.mockResolvedValue(deliveryStats([
+      { integrationId: "int-1", name: "A", type: "webhook", sent: 12, failed: 2, successRate: 85.7 },
+    ]));
+    renderChannelsTab({ integrations: [{ ...mockChannel, id: "int-1" }, { ...mockChannel, id: "int-2", name: "Quiet" }] });
+    expect(await screen.findByText("近 24 小时：送达 12，失败 2")).toBeInTheDocument();
+    expect(screen.getByText("近 24 小时没有送达或失败记录")).toBeInTheDocument();
+    const links = screen.getAllByRole("link");
+    expect(links).toHaveLength(1);
+    expect(links[0]).toHaveAttribute("href", "/app/notifications?delivery=failed&hours=24&integration_id=1");
+    expect(contexts.alerts.fetchAlertDeliveryStats).toHaveBeenCalledTimes(1);
+  });
+
+  it("marks delivery results unknown when statistics fail, without hiding channels", async () => {
+    const user = userEvent.setup();
+    contexts.alerts.fetchAlertDeliveryStats.mockRejectedValueOnce(new Error("503"));
+    renderChannelsTab({ integrations: [{ ...mockChannel, id: "int-1" }] });
+    expect(await screen.findByText("近 24 小时投递情况未知")).toBeInTheDocument();
+    expect(screen.getByText(mockChannel.name)).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: `查看失败：渠道 ${mockChannel.name}，近 24 小时` })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "重试投递统计" }));
+    expect(await screen.findByText("近 24 小时没有送达或失败记录")).toBeInTheDocument();
+  });
+
+  it("shows each channel's actual fail threshold prominently above its 24h delivery summary", async () => {
+    renderChannelsTab({
+      integrations: [
+        { ...mockChannel, id: "int-1", name: "Immediate", failThreshold: 1 },
+        { ...mockChannel, id: "int-2", name: "Default", failThreshold: 2 },
+        { ...mockChannel, id: "int-3", name: "Batched", failThreshold: 7 },
+      ],
+    });
+    const deliverySummary = (await screen.findAllByText("近 24 小时没有送达或失败记录"))[0];
+    const thresholdOne = screen.getByText("同一节点有 1 条待处理告警时才发送");
+    const thresholdTwo = screen.getByText("同一节点有 2 条待处理告警时才发送");
+    const thresholdSeven = screen.getByText("同一节点有 7 条待处理告警时才发送");
+    expect(thresholdOne).toHaveClass("text-foreground");
+    expect(thresholdTwo).toHaveClass("text-foreground");
+    expect(thresholdSeven).toHaveClass("text-foreground");
+    expect(thresholdOne.compareDocumentPosition(deliverySummary) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0);
   });
 });

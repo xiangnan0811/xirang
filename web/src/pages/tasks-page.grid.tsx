@@ -35,6 +35,7 @@ type TaskCardProps = {
   isExpanded: boolean;
   isIndentedChild: boolean;
   pendingAction?: TasksViewProps["pendingByTaskId"][number];
+  followers?: readonly string[];
   canWriteTasks: boolean;
   canTriggerTasks: boolean;
   canConnectTaskPreview: boolean;
@@ -70,6 +71,7 @@ const TaskCard = React.memo(function TaskCard({
   isExpanded,
   isIndentedChild,
   pendingAction,
+  followers,
   canWriteTasks,
   canTriggerTasks,
   canConnectTaskPreview,
@@ -178,6 +180,7 @@ const TaskCard = React.memo(function TaskCard({
           reviewStorage={backupRisk(assetIssues) === "mismatch"}
           task={task}
           pendingAction={pendingAction}
+          followers={followers}
           canWriteTasks={canWriteTasks}
           canTriggerTasks={canTriggerTasks}
           canConnectTaskPreview={canConnectTaskPreview}
@@ -209,10 +212,12 @@ const TaskCard = React.memo(function TaskCard({
 export const TasksGrid = React.memo(function TasksGrid({
   loading,
   requestFailed,
+  inventoryEmpty = false,
   tasks,
   visibleTasks,
   chainTasks,
   pendingByTaskId,
+  followers,
   resetFilters,
   setCreateDialogOpen,
   handleRetry,
@@ -281,6 +286,7 @@ export const TasksGrid = React.memo(function TasksGrid({
             isExpanded={!collapsedChains.has(task.id)}
             isIndentedChild={Boolean(task.dependsOnTaskId && pageTaskIdSet.has(task.dependsOnTaskId))}
             pendingAction={pendingByTaskId[task.id]}
+            followers={followers?.get(task.id)}
             canWriteTasks={canWriteTasks}
             canTriggerTasks={canTriggerTasks}
             canConnectTaskPreview={canConnectTaskPreview}
@@ -310,15 +316,26 @@ export const TasksGrid = React.memo(function TasksGrid({
           />
         ))}
         {!loading && !requestFailed && !visibleTasks.length ? (
-          <FilteredEmptyState
-            className="md:col-span-2 2xl:col-span-3"
-            title={t("tasks.emptyTitle")}
-            description={t("tasks.emptyDesc")}
-            onReset={resetFilters}
-            onCreate={canWriteTasks ? (event) => setCreateDialogOpen(true, event.currentTarget) : undefined}
-            createLabel={t("tasks.emptyCreateLabel")}
-            createIcon={Plus}
-          />
+          inventoryEmpty ? (
+            <FilteredEmptyState
+              className="md:col-span-2 2xl:col-span-3"
+              title={t("tasks.inventoryEmptyTitle")}
+              description={t("tasks.inventoryEmptyDesc")}
+              onCreate={canWriteTasks ? (event) => setCreateDialogOpen(true, event.currentTarget) : undefined}
+              createLabel={t("tasks.emptyCreateLabel")}
+              createIcon={Plus}
+            />
+          ) : (
+            <FilteredEmptyState
+              className="md:col-span-2 2xl:col-span-3"
+              title={t("tasks.noMatches")}
+              description={t("tasks.emptyDesc")}
+              onReset={resetFilters}
+              onCreate={canWriteTasks ? (event) => setCreateDialogOpen(true, event.currentTarget) : undefined}
+              createLabel={t("tasks.emptyCreateLabel")}
+              createIcon={Plus}
+            />
+          )
         ) : null}
       </div>
     </div>

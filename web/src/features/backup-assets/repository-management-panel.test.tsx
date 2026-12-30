@@ -1,4 +1,4 @@
-import { render, screen, within } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -702,5 +702,52 @@ describe("RepositoryManagementPanel", () => {
       expect.objectContaining({ cursor: pageCursor(8) }),
     );
     expect(screen.getByText(/Accepted 9|已接受 9/)).toBeInTheDocument();
+  });
+
+  it("differentiates browse, secondary, offline reconcile, and disconnect actions and returns focus", async () => {
+    const user = userEvent.setup();
+    const { rerender } = render(
+      <RepositoryManagementPanel
+        repositories={[available(repository)]}
+        selectedRepositoryId={repository.id}
+        viewport="desktop"
+        onBrowse={vi.fn()}
+        runtime={{ token: "admin-token", role: "admin", ensureStepUpProof: vi.fn() }}
+      />,
+    );
+
+    const browse = screen.getByRole("button", { name: /Browse .*Synthetic Primary Repository|浏览.*Synthetic Primary Repository/ });
+    const reconnect = screen.getByRole("button", { name: /Reconnect|重连/ });
+    const reconcile = screen.getByRole("button", { name: /Reconcile|重新探测/ });
+    const scan = screen.getByRole("button", { name: /Scan imports|扫描导入/ });
+    const rebuild = screen.getByRole("button", { name: /Rebuild|重建/ });
+    const disconnect = screen.getByRole("button", { name: /Disconnect|断开/ });
+
+    expect(browse).toHaveClass("bg-primary", "text-primary-foreground");
+    for (const button of [reconnect, reconcile, scan, rebuild, disconnect]) {
+      expect(button).not.toHaveClass("border");
+      expect(button).not.toHaveClass("bg-primary");
+    }
+    expect(disconnect).toHaveClass("text-destructive");
+
+    await user.click(reconnect);
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(reconnect).toHaveFocus());
+
+    await user.click(disconnect);
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(disconnect).toHaveFocus());
+
+    rerender(
+      <RepositoryManagementPanel
+        repositories={[available({ ...repository, status: "offline" })]}
+        selectedRepositoryId={repository.id}
+        viewport="desktop"
+        onBrowse={vi.fn()}
+        runtime={{ token: "admin-token", role: "admin", ensureStepUpProof: vi.fn() }}
+      />,
+    );
+    const offlineReconcile = screen.getByRole("button", { name: /Reconcile|重新探测/ });
+    expect(offlineReconcile).toHaveClass("border", "border-border");
   });
 });

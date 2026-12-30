@@ -115,4 +115,21 @@ describe("ViewModeToggle", () => {
 
     expect(onChange).toHaveBeenCalledWith("cards");
   });
+
+  it("uses accent active styling instead of solid primary button fill", () => {
+    render(
+      <ViewModeToggle
+        value="cards"
+        onChange={vi.fn()}
+        groupLabel="视图切换"
+      />
+    );
+
+    const cardsButton = screen.getByRole("radio", { name: "卡片" });
+    const listButton = screen.getByRole("radio", { name: "列表" });
+
+    expect(cardsButton).toHaveClass("bg-accent", "text-foreground");
+    expect(cardsButton).not.toHaveClass("bg-primary");
+    expect(listButton).not.toHaveClass("bg-accent");
+  });
 });

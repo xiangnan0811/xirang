@@ -18,6 +18,8 @@ import { Input } from "@/components/ui/input";
 import { LoadingState } from "@/components/ui/loading-state";
 import type { AuthContextValue } from "@/context/auth-context.shared";
 import { STEP_UP_ACTIONS } from "@/lib/step-up-storage";
+import { backupAssetsProviderKey } from "@/features/backup-assets/backup-assets-presenters";
+import { formatRetentionRules } from "@/lib/retention-rules";
 import {
   backupSensitiveCurrent,
   backupSensitiveDenialFromError,
@@ -117,6 +119,7 @@ export interface RetentionPolicyPanelProps {
   recoveryPoints: Array<CatalogProjection<BackupRecoveryPoint>>;
   selectedRepositoryId?: string;
   selectedRecoveryPointId?: string;
+  onSelectRepository?: (repositoryId: string | undefined) => void;
   runtime?: Pick<AuthContextValue, "token" | "role" | "ensureStepUpProof"> & Partial<Pick<AuthContextValue, "totpEnabled" | "authTransitioning">>;
   onRefresh?: () => void;
   api?: RetentionLifecycleApi;
@@ -127,6 +130,7 @@ export function RetentionPolicyPanel({
   recoveryPoints,
   selectedRepositoryId,
   selectedRecoveryPointId,
+  onSelectRepository,
   runtime,
   onRefresh,
   api,
@@ -167,12 +171,20 @@ export function RetentionPolicyPanel({
   const previewTriggerRef = useRef<HTMLButtonElement | null>(null);
   const holdTriggerRef = useRef<HTMLButtonElement | null>(null);
 
+  const availableRepositories = repositories.flatMap((item) => (item.status === "available" ? [item.value] : []));
+  const displayNameCounts = new Map<string, number>();
+  for (const repo of availableRepositories) {
+    displayNameCounts.set(repo.displayName, (displayNameCounts.get(repo.displayName) ?? 0) + 1);
+  }
   const scopedRepository = resolveSelected(repositories, selectedRepositoryId);
-  const scopedPoints = recoveryPoints.flatMap((item) => (
-    item.status === "available" && (!scopedRepository || item.value.repositoryId === scopedRepository.id)
-      ? [item.value]
-      : []
-  ));
+  const repoKey = scopedRepository?.id ?? "";
+  const scopedPoints = scopedRepository
+    ? recoveryPoints.flatMap((item) => (
+      item.status === "available" && item.value.repositoryId === scopedRepository.id
+        ? [item.value]
+        : []
+    ))
+    : [];
   const eligiblePurgePoints = scopedPoints.filter(explicitPurgeEligible);
   const eligibleHoldPoints = scopedPoints.filter(holdEligibleRecoveryPoint);
   const selectedRecoveryPoint = eligibleHoldPoints.find((point) => point.id === holdPointId)
@@ -204,6 +216,42 @@ export function RetentionPolicyPanel({
     return (await import("@/lib/api/client")).apiClient;
   }, [api]);
 
+  const repoGenRef = useRef(0);
+  const activeRepoAbortRef = useRef<AbortController | null>(null);
+  const [previousRepoKey, setPreviousRepoKey] = useState(repoKey);
+  if (previousRepoKey !== repoKey) {
+    setPreviousRepoKey(repoKey);
+    setImpact(null);
+    setPolicyImpact(null);
+    setPendingDelete(null);
+    setDeleteConfirm("");
+    setConfirmCount("");
+    setPurgeReason("");
+    setHoldOpen(false);
+    setHoldPointId("");
+    setHoldReason("");
+    setHoldExpiresAt("");
+    setHolds([]);
+    setReleaseReasonByHold({});
+    setSelectedPurgePointIds([]);
+    setKeepDaysDraft({});
+    setKeepLatestDraft({});
+    setCalendarDrafts({});
+    setCreateKeepDays("30");
+    setCreateKeepLatest("");
+    setCreateCalendarUnit("");
+    setCreateCalendarKeep("");
+    setCreateScope("repository");
+    setCreateTaskLinkId("");
+    setNotice(null);
+    setBusy(false);
+  }
+  useEffect(() => () => {
+    repoGenRef.current += 1;
+    activeRepoAbortRef.current?.abort();
+    activeRepoAbortRef.current = null;
+  }, [repoKey]);
+
   const [policyOwner, setPolicyOwner] = useState({ api, token: runtime?.token, isAdmin });
   if (policyOwner.api !== api || policyOwner.token !== runtime?.token || policyOwner.isAdmin !== isAdmin) {
     setPolicyOwner({ api, token: runtime?.token, isAdmin });
@@ -213,10 +261,10 @@ export function RetentionPolicyPanel({
   const [previousPointId, setPreviousPointId] = useState(selectedRecoveryPointId);
   if (previousPointId !== selectedRecoveryPointId) {
     setPreviousPointId(selectedRecoveryPointId);
-    if (selectedRecoveryPointId) setHoldPointId(selectedRecoveryPointId);
+    if (selectedRecoveryPointId && scopedRepository) setHoldPointId(selectedRecoveryPointId);
   }
-  const onlyHoldPointId = eligibleHoldPoints.length === 1 ? eligibleHoldPoints[0].id : null;
-  if (!holdPointId && onlyHoldPointId !== null) setHoldPointId(onlyHoldPointId);
+  const onlyHoldPointId = scopedRepository && eligibleHoldPoints.length === 1 ? eligibleHoldPoints[0].id : null;
+  if (scopedRepository && !holdPointId && onlyHoldPointId !== null) setHoldPointId(onlyHoldPointId);
 
   const activeTaskLinkKey = activeTaskLinkIds.join(",");
   const [previousTaskLinkKey, setPreviousTaskLinkKey] = useState<string | null>(null);
@@ -316,15 +364,22 @@ export function RetentionPolicyPanel({
     return { proof, generation };
   };
 
-  const run = async (action: (client: RetentionLifecycleApi) => Promise<void>) => {
+  const run = async (
+    action: (client: RetentionLifecycleApi, ctx: { signal: AbortSignal; isCurrent: () => boolean }) => Promise<void>,
+  ) => {
+    const gen = repoGenRef.current;
+    const controller = new AbortController();
+    activeRepoAbortRef.current = controller;
+    const isCurrent = () => !controller.signal.aborted && repoGenRef.current === gen;
     setBusy(true);
     setNotice(null);
     try {
-      await action(await resolveApi());
+      await action(await resolveApi(), { signal: controller.signal, isCurrent });
     } catch (error) {
-      setNotice(statusOf(error) === 409 ? "conflict" : "blocked");
+      if (isCurrent()) setNotice(statusOf(error) === 409 ? "conflict" : "blocked");
     } finally {
-      setBusy(false);
+      if (activeRepoAbortRef.current === controller) activeRepoAbortRef.current = null;
+      if (isCurrent()) setBusy(false);
     }
   };
 
@@ -365,8 +420,39 @@ export function RetentionPolicyPanel({
       {notice === "totp_required" ? <InlineAlert tone="warning">{t("stepUp.totpRequired")}</InlineAlert> : null}
       {notice === "auth_transitioning" ? <InlineAlert tone="warning">{t("stepUp.authTransitioning")}</InlineAlert> : null}
 
+      {availableRepositories.length > 1 ? (
+        <div className="max-w-md space-y-1">
+          <label className="block space-y-1 text-sm">
+            <span>{t("backupAssets.lifecycle.targetRepository")}</span>
+            <select
+              aria-label={t("backupAssets.lifecycle.targetRepository")}
+              className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
+              value={scopedRepository?.id ?? ""}
+              disabled={busy || !onSelectRepository}
+              onChange={(event) => onSelectRepository?.(event.target.value || undefined)}
+            >
+              <option value="">{t("backupAssets.lifecycle.selectTargetRepository")}</option>
+              {availableRepositories.map((repo) => {
+                const duplicate = (displayNameCounts.get(repo.displayName) ?? 0) > 1;
+                const provider = t(backupAssetsProviderKey(repo.providerKind));
+                const status = t(`backupAssets.codes.repositoryStatus.${repo.status}`);
+                const label = `${repo.displayName} · ${provider} · ${status}${duplicate ? ` · ${repo.id.slice(0, 8)}` : ""}`;
+                return (
+                  <option key={repo.id} value={repo.id}>
+                    {label}
+                  </option>
+                );
+              })}
+            </select>
+          </label>
+          {!scopedRepository ? (
+            <p className="text-xs text-muted-foreground">{t("backupAssets.lifecycle.selectRepositoryHint")}</p>
+          ) : null}
+        </div>
+      ) : null}
+
       {loading ? <LoadingState title={t("backupAssets.lifecycle.loading")} rows={3} /> : null}
-      {!loading && availablePolicies.length === 0 ? (
+      {!loading && scopedRepository && availablePolicies.length === 0 ? (
         <p className="text-sm text-muted-foreground">{t("backupAssets.lifecycle.policiesEmpty")}</p>
       ) : null}
 
@@ -447,9 +533,9 @@ export function RetentionPolicyPanel({
           disabled={busy || !scopedRepository || !canCreatePolicy(createKeepDays, createKeepLatest, createCalendarUnit, createCalendarKeep)}
           onClick={() => {
             if (!scopedRepository) return;
-            void run(async (client) => {
+            void run(async (client, { signal, isCurrent }) => {
               if (!client.createRetentionPolicy) {
-                setNotice("blocked");
+                if (isCurrent()) setNotice("blocked");
                 return;
               }
               const scopeKind = createScope === "task_link" && activeTaskLinkIds.length > 0 ? "task_link" : "repository";
@@ -468,8 +554,9 @@ export function RetentionPolicyPanel({
                     calendarKeep: createCalendarKeep,
                   }),
                 },
-                new AbortController().signal,
+                signal,
               );
+              if (!isCurrent()) return;
               if (result.status === "blocked") {
                 setNotice("blocked");
                 return;
@@ -491,14 +578,15 @@ export function RetentionPolicyPanel({
           size="sm"
           disabled={busy}
           onClick={() => {
-            void run(async (client) => {
+            void run(async (client, { signal, isCurrent }) => {
               if (!client.listRetentionPolicies || !policyCursor) {
                 return;
               }
               const page = await client.listRetentionPolicies(token, {
                 cursor: policyCursor,
-                signal: new AbortController().signal,
+                signal,
               });
+              if (!isCurrent()) return;
               setPolicies((current) => [...current, ...page.items]);
               setPolicyCursor(page.nextCursor);
             });
@@ -523,9 +611,9 @@ export function RetentionPolicyPanel({
                 ? t("backupAssets.lifecycle.taskLinkScope")
                 : t("backupAssets.lifecycle.repositoryScope")} {policy.scopeId.slice(0, 8)}
             </p>
-            {policy.rules.age ? (
-              <p>{t("backupAssets.lifecycle.keepDays", { days: policy.rules.age.keepDays })}</p>
-            ) : null}
+            <p className="text-sm text-foreground">
+              {formatRetentionRules(policy.rules, t, { includePrefix: true })}
+            </p>
             <label className="block space-y-1 text-sm">
               <span>{t("backupAssets.lifecycle.keepDaysInput")}</span>
               <Input
@@ -635,9 +723,9 @@ export function RetentionPolicyPanel({
                     )}
                 aria-label={`${t("backupAssets.lifecycle.updatePolicy")} ${policy.id}`}
                 onClick={() => {
-                  void run(async (client) => {
+                  void run(async (client, { signal, isCurrent }) => {
                     if (!client.updateRetentionPolicy) {
-                      setNotice("blocked");
+                      if (isCurrent()) setNotice("blocked");
                       return;
                     }
                     const result = await client.updateRetentionPolicy(
@@ -657,8 +745,9 @@ export function RetentionPolicyPanel({
                             calendarTouched: calendarDrafts[policy.id] !== undefined,
                           }),
                       },
-                      new AbortController().signal,
+                      signal,
                     );
+                    if (!isCurrent()) return;
                     if (result.status === "blocked") {
                       setNotice("blocked");
                       return;
@@ -693,17 +782,18 @@ export function RetentionPolicyPanel({
                 aria-label={`${t("backupAssets.lifecycle.previewImpact")} ${policy.id}`}
                 onClick={(event) => {
                   previewTriggerRef.current = event.currentTarget;
-                  void run(async (client) => {
+                  void run(async (client, { signal, isCurrent }) => {
                     if (!client.previewRetentionPolicyImpact) {
-                      setNotice("blocked");
+                      if (isCurrent()) setNotice("blocked");
                       return;
                     }
                     const result = await client.previewRetentionPolicyImpact(
                       token,
                       policy.id,
                       policy.revision,
-                      new AbortController().signal,
+                      signal,
                     );
+                    if (!isCurrent()) return;
                     if (result.status === "blocked") {
                       setNotice("blocked");
                       return;
@@ -743,18 +833,19 @@ export function RetentionPolicyPanel({
                 if (!cursor || !policy) {
                   return;
                 }
-                void run(async (client) => {
+                void run(async (client, { signal, isCurrent }) => {
                   if (!client.previewRetentionPolicyImpact) {
-                    setNotice("blocked");
+                    if (isCurrent()) setNotice("blocked");
                     return;
                   }
                   const result = await client.previewRetentionPolicyImpact(
                     token,
                     policy.id,
                     policy.revision,
-                    new AbortController().signal,
+                    signal,
                     { cursor, evaluatedAt: policyImpact.evaluatedAt },
                   );
+                  if (!isCurrent()) return;
                   if (result.status === "blocked") {
                     setNotice("blocked");
                     return;
@@ -806,17 +897,18 @@ export function RetentionPolicyPanel({
             aria-label={t("backupAssets.lifecycle.previewPurge")}
             onClick={(event) => {
               previewTriggerRef.current = event.currentTarget;
-              void run(async (client) => {
+              void run(async (client, { signal, isCurrent }) => {
                 if (!client.previewRepositoryPurge) {
-                  setNotice("blocked");
+                  if (isCurrent()) setNotice("blocked");
                   return;
                 }
                 const result = await client.previewRepositoryPurge(
                   token,
                   scopedRepository.id,
                   { recoveryPointIds: selectedPurgePointIds },
-                  new AbortController().signal,
+                  signal,
                 );
+                if (!isCurrent()) return;
                 if (result.status === "blocked") {
                   setNotice("blocked");
                   return;
@@ -832,6 +924,7 @@ export function RetentionPolicyPanel({
         </div>
       ) : null}
 
+      {scopedRepository ? (
       <div className="space-y-2">
         <label className="block space-y-1 text-sm">
           <span>{t("backupAssets.lifecycle.holdPoint")}</span>
@@ -895,13 +988,13 @@ export function RetentionPolicyPanel({
                         if (!selectedRecoveryPoint) return;
                         const reason = (releaseReasonByHold[hold.id] ?? "").trim();
                         if (reason === "") return;
-                        void run(async (client) => {
+                        void run(async (client, { signal, isCurrent }) => {
                           if (!client.releaseRecoveryPointHold) {
-                            setNotice("blocked");
+                            if (isCurrent()) setNotice("blocked");
                             return;
                           }
                           const secured = await requireSensitiveProof(STEP_UP_ACTIONS.retentionHoldRelease);
-                          if (!secured) return;
+                          if (!secured || !isCurrent()) return;
                           if (!backupSensitiveCurrent(secured.generation)) {
                             setNotice("auth_transitioning");
                             return;
@@ -911,8 +1004,9 @@ export function RetentionPolicyPanel({
                             selectedRecoveryPoint.id,
                             hold.id,
                             { reason, stepUpProof: secured.proof },
-                            new AbortController().signal,
+                            signal,
                           );
+                          if (!isCurrent()) return;
                           if (result.status === "blocked") {
                             setNotice("blocked");
                             return;
@@ -932,6 +1026,7 @@ export function RetentionPolicyPanel({
           </ul>
         ) : null}
       </div>
+      ) : null}
 
       <Dialog
         open={impact !== null}
@@ -1000,19 +1095,20 @@ export function RetentionPolicyPanel({
                   return;
                 }
                 const repositoryId = scopedRepository.id;
-                void run(async (client) => {
+                void run(async (client, { signal, isCurrent }) => {
                   if (!client.createRepositoryPurgePlan || !client.executeRepositoryPurge) {
-                    setNotice("blocked");
+                    if (isCurrent()) setNotice("blocked");
                     return;
                   }
                   const secured = await requireSensitiveProof(STEP_UP_ACTIONS.repositoryPurge);
-                  if (!secured) return;
+                  if (!secured || !isCurrent()) return;
                   const plan = await client.createRepositoryPurgePlan(
                     token,
                     repositoryId,
                     { expectedImpactRevision: impact.impactRevision, items: impact.points },
-                    new AbortController().signal,
+                    signal,
                   );
+                  if (!isCurrent()) return;
                   if (plan.status === "blocked") {
                     setNotice("blocked");
                     return;
@@ -1031,8 +1127,9 @@ export function RetentionPolicyPanel({
                       reason: purgeReason,
                       stepUpProof: secured.proof,
                     },
-                    new AbortController().signal,
+                    signal,
                   );
+                  if (!isCurrent()) return;
                   if (result.status === "blocked") {
                     setNotice("blocked");
                     return;
@@ -1072,8 +1169,10 @@ export function RetentionPolicyPanel({
             <DialogCloseButton />
           </DialogHeader>
           <DialogBody className="space-y-3">
-            {pendingDelete?.rules.age ? (
-              <p>{t("backupAssets.lifecycle.keepDays", { days: pendingDelete.rules.age.keepDays })}</p>
+            {pendingDelete ? (
+              <p className="text-sm text-foreground">
+                {formatRetentionRules(pendingDelete.rules, t, { includePrefix: true })}
+              </p>
             ) : null}
             <p>{pendingDelete?.id}</p>
             <label className="block space-y-1 text-sm">
@@ -1096,17 +1195,18 @@ export function RetentionPolicyPanel({
                 if (!pendingDelete || deleteConfirm !== pendingDelete.id) {
                   return;
                 }
-                void run(async (client) => {
+                void run(async (client, { signal, isCurrent }) => {
                   if (!client.deleteRetentionPolicy) {
-                    setNotice("blocked");
+                    if (isCurrent()) setNotice("blocked");
                     return;
                   }
                   const result = await client.deleteRetentionPolicy(
                     token,
                     pendingDelete.id,
                     pendingDelete.revision,
-                    new AbortController().signal,
+                    signal,
                   );
+                  if (!isCurrent()) return;
                   if (result.status === "blocked") {
                     setNotice("blocked");
                     return;
@@ -1200,9 +1300,9 @@ export function RetentionPolicyPanel({
                 if (holdTypeDraft === "operational" && expiresAt === undefined) {
                   return;
                 }
-                void run(async (client) => {
+                void run(async (client, { signal, isCurrent }) => {
                   if (!client.createRecoveryPointHold) {
-                    setNotice("blocked");
+                    if (isCurrent()) setNotice("blocked");
                     return;
                   }
                   const result = await client.createRecoveryPointHold(
@@ -1213,8 +1313,9 @@ export function RetentionPolicyPanel({
                       reason: holdReason,
                       ...(expiresAt ? { expiresAt } : {}),
                     },
-                    new AbortController().signal,
+                    signal,
                   );
+                  if (!isCurrent()) return;
                   if (result.status === "blocked") {
                     setNotice("blocked");
                     return;

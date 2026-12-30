@@ -98,7 +98,7 @@ vi.mock("@/components/web-terminal", () => ({
   default: () => null,
 }));
 vi.mock("@/components/ui/toast-sonner", () => ({
-  toast: { success: toastSuccessMock, error: toastErrorMock },
+  toast: { success: toastSuccessMock, error: toastErrorMock, info: vi.fn() },
 }));
 vi.mock("@/lib/api/client", () => ({
   apiClient: {
@@ -175,7 +175,6 @@ function installPageContext() {
     deleteNode: vi.fn(),
     deleteNodes: vi.fn(),
     testNodeConnection: vi.fn(),
-    triggerNodeBackup: vi.fn(),
     refreshNodes: vi.fn().mockResolvedValue(undefined),
     nodesLoading: false,
     nodesError: null,
@@ -200,7 +199,7 @@ function renderNodesPage() {
 
 async function clickEmergency(user: ReturnType<typeof userEvent.setup>) {
   const card = screen.getByLabelText("节点卡片 node-prod-1");
-  await user.click(within(card).getByRole("button", { name: "紧急备份" }));
+  await user.click(within(card).getByRole("button", { name: "紧急备份（批量触发）" }));
 }
 
 function expectNoStepUpPromptOrFollowUp() {
@@ -339,7 +338,7 @@ describe("emergency backup stale step-up", () => {
       requestedTtlSeconds: 600,
     }, PROOF);
     expect(emergencyBackupMock).toHaveBeenCalledWith("test-token", 1, PROOF);
-    expect(toastSuccessMock).toHaveBeenCalledWith("紧急备份已触发：1 个任务已启动。");
+    expect(toastSuccessMock).toHaveBeenCalledWith("紧急备份已触发 1 个策略备份任务。");
     expect(toastErrorMock).not.toHaveBeenCalled();
   });
 
@@ -534,6 +533,8 @@ describe("emergency backup stale step-up", () => {
     authRef.current.totpEnabled = false;
     const user = userEvent.setup();
     renderNodesPage();
+    // Other actions need no second factor, so nothing asks for it before one that does.
+    expect(screen.queryByRole("link", { name: /启用两步验证/ })).not.toBeInTheDocument();
 
     await clickEmergency(user);
 
@@ -542,9 +543,8 @@ describe("emergency backup stale step-up", () => {
     expect(grantMock).not.toHaveBeenCalled();
     expect(emergencyBackupMock).not.toHaveBeenCalled();
     expect(ensureStepUpProofMock).not.toHaveBeenCalled();
-    expect(screen.getByRole("link", { name: /stepUp.enableTOTP|启用两步验证|Enable two-factor/ })).toHaveAttribute(
-      "href",
-      "/app/settings?tab=account",
-    );
+    const enable = screen.getByRole("link", { name: /stepUp.enableTOTP|启用两步验证|Enable two-factor/ });
+    expect(enable).toHaveAttribute("href", "/app/settings?tab=account");
+    expect(document.activeElement).toContainElement(enable);
   });
 });

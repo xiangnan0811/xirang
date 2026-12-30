@@ -48,7 +48,8 @@ function retainLoadedCompletion(previous: TaskRecord, updated: TaskRecord): Task
   const keepCompletion = updated.lastFinishedAt === undefined && previous.lastFinishedAt !== undefined;
   const keepActive = updated.hasActiveRun === undefined
     && (previous.hasActiveRun !== undefined || previous.activeProgress !== undefined);
-  if (!keepCompletion && !keepActive) return updated;
+  const keepQueued = updated.hasQueuedExecution === undefined && previous.hasQueuedExecution !== undefined;
+  if (!keepCompletion && !keepActive && !keepQueued) return updated;
   return {
     ...updated,
     ...(keepCompletion ? {
@@ -63,6 +64,9 @@ function retainLoadedCompletion(previous: TaskRecord, updated: TaskRecord): Task
     ...(keepActive ? {
       hasActiveRun: previous.hasActiveRun, activeProgress: previous.activeProgress, activeRunStatus: previous.activeRunStatus,
       activeStartedAt: previous.activeStartedAt, activeStartedAtIso: previous.activeStartedAtIso,
+    } : {}),
+    ...(keepQueued ? {
+      hasQueuedExecution: previous.hasQueuedExecution,
     } : {}),
   };
 }
@@ -321,17 +325,20 @@ export function useTaskOperations({
           }),
           !loadedIsNewer,
         );
+        const needsCompletionRead = updated.lastFinishedAt === undefined
+          && (loaded?.lastFinishedAt === undefined || loaded.nodeId !== updated.nodeId);
+        const needsQueuedRead = loaded?.hasQueuedExecution === true
+          && updated.hasQueuedExecution === undefined;
         if (
           token
           && loaded
           && !loadedIsNewer
-          && updated.lastFinishedAt === undefined
-          && (loaded.lastFinishedAt === undefined || loaded.nodeId !== updated.nodeId)
+          && (needsCompletionRead || needsQueuedRead)
         ) {
-          // The PUT row carries no completion and the row had none to keep (never
-          // finished, moved, or still awaiting an earlier save's read). Read the
-          // task and hydrate only the row this save produced, so any later edit,
-          // list load, refresh, delete or session change wins.
+          // The PUT row either carries no completion with none to keep, or omits
+          // queued execution on a task previously queued (schedule edits can clear
+          // it). Read the task and hydrate only the row this save produced, so any
+          // later edit, list load, refresh, delete or session change wins.
           const savedPoint = state.appliedTaskPoint.get(taskID);
           const detailReadStart = ++state.clock;
           void apiClient.getTask(token, taskID).then((latest) => {
@@ -349,6 +356,7 @@ export function useTaskOperations({
                 ? {
                     ...task,
                     hasActiveRun: latest.hasActiveRun,
+                    hasQueuedExecution: latest.hasQueuedExecution,
                     activeProgress: latest.activeProgress,
                     activeRunStatus: latest.activeRunStatus,
                     activeStartedAt: latest.activeStartedAt,
@@ -477,7 +485,12 @@ export function useTaskOperations({
   // then the default-mode trigger. The Tasks-page Trigger is an ordinary backup with the session
   // alone; only a real protected challenge continues, once, with a fresh unpersisted proof, the
   // Task-ID grant and the default-mode trigger.
-  const runTrigger = useCallback(async (taskID: number, isCurrent: (() => boolean) | undefined, protectedFirst: boolean) => {
+  const runTrigger = useCallback(async (
+    taskID: number,
+    isCurrent: (() => boolean) | undefined,
+    protectedFirst: boolean,
+    expected?: { revision?: string; policyRevision?: string },
+  ) => {
     if (!attemptIsCurrent(isCurrent)) return;
     if (!mountedRef.current) return;
     const sessionGeneration = token && protectedFirst
@@ -493,7 +506,11 @@ export function useTaskOperations({
     const result = await exec(i18n.t("tasks.actions.triggerTask"), async (t) => {
       const submit = async (protectedRoute: boolean, proof?: string) => {
         try {
-          const receipt = protectedRoute ? await apiClient.triggerTask(t, taskID, proof) : await apiClient.triggerTaskBackup(t, taskID);
+          const receipt = protectedRoute
+            ? expected && (expected.revision !== undefined || expected.policyRevision !== undefined)
+              ? await apiClient.triggerTask(t, taskID, proof, expected.revision, expected.policyRevision)
+              : await apiClient.triggerTask(t, taskID, proof)
+            : await apiClient.triggerTaskBackup(t, taskID);
           admittedRunId = receipt?.runId;
         } catch (error) {
           const status = error instanceof ApiError ? error.httpStatus ?? error.status : 0;
@@ -510,6 +527,17 @@ export function useTaskOperations({
             reason: i18n.t("tasks.manualTriggerGrantReason", { id: taskID }),
             requestedTtlSeconds: 600,
           }, proof);
+          if (!producerCurrent()) return;
+          if (expected && (expected.revision !== undefined || expected.policyRevision !== undefined)) {
+            const latest = await apiClient.getTask(t, taskID);
+            if (!producerCurrent()) return;
+            if (
+              (expected.revision !== undefined && latest.revision !== expected.revision)
+              || (expected.policyRevision !== undefined && latest.policyRevision !== expected.policyRevision)
+            ) {
+              throw new Error(i18n.t("tasks.actionChanged"));
+            }
+          }
           if (producerCurrent()) await submit(true, proof);
         } catch (error) {
           if (producerCurrent()) throw error;
@@ -580,7 +608,8 @@ export function useTaskOperations({
   }, [applyAuthoritativeTaskRead, causalOrderRef, clearStepUpProof, commitTasksUpdate, ensureStepUpProof, exec, markTasksMutated, reconcileWrite, refreshTasks, sessionGuard, token, totpEnabled, withStepUp]);
 
   const triggerTask = useCallback(
-    (taskID: number, isCurrent?: () => boolean) => runTrigger(taskID, isCurrent, false),
+    (taskID: number, isCurrent?: () => boolean, expected?: { revision?: string; policyRevision?: string }) =>
+      runTrigger(taskID, isCurrent, false, expected),
     [runTrigger],
   );
 
@@ -618,9 +647,13 @@ export function useTaskOperations({
     );
   }, [applyAuthoritativeTaskRead, causalOrderRef, commitTasksUpdate, exec, markTasksMutated, refreshTasks, sessionGuard]);
 
-  const retryTask = useCallback(async (taskID: number, isCurrent?: () => boolean) => {
+  const retryTask = useCallback(async (
+    taskID: number,
+    isCurrent?: () => boolean,
+    expected?: { revision?: string; policyRevision?: string },
+  ) => {
     const sessionCurrent = sessionGuard();
-    const runId = await runTrigger(taskID, isCurrent, true);
+    const runId = await runTrigger(taskID, isCurrent, true, expected);
     if (!sessionCurrent() || !token || !attemptIsCurrent(isCurrent)) {
       return;
     }

@@ -513,7 +513,7 @@ describe("BatchResultDialog", () => {
     const { unmount } = renderDialog();
     await screen.findByText("派发尚未确认");
 
-    await user.click(screen.getByRole("button", { name: "Close" }));
+    await user.click(screen.getByRole("button", { name: "关闭" }));
     expect(deleteBatchMock).not.toHaveBeenCalled();
     expect(onOpenChangeMock).toHaveBeenCalledWith(false);
 
@@ -545,7 +545,7 @@ describe("BatchResultDialog", () => {
     const { unmount } = renderDialog();
     await screen.findByText("派发失败");
 
-    await user.click(screen.getByRole("button", { name: "Close" }));
+    await user.click(screen.getByRole("button", { name: "关闭" }));
     expect(deleteBatchMock).toHaveBeenCalledWith("auth-marker", "batch-1");
 
     unmount();
@@ -560,7 +560,7 @@ describe("BatchResultDialog", () => {
     expect(await screen.findByText("派发失败")).toBeInTheDocument();
     expect(getBatchStatusMock).toHaveBeenCalledWith("auth-marker", "batch-1");
 
-    await user.click(screen.getByRole("button", { name: "Close" }));
+    await user.click(screen.getByRole("button", { name: "关闭" }));
     expect(deleteBatchMock).not.toHaveBeenCalled();
     expect(onOpenChangeMock).toHaveBeenCalledWith(false);
 
@@ -574,7 +574,7 @@ describe("BatchResultDialog", () => {
     const { unmount } = renderDialog();
 
     await screen.findByText("派发失败");
-    await user.click(screen.getByRole("button", { name: "Close" }));
+    await user.click(screen.getByRole("button", { name: "关闭" }));
     expect(deleteBatchMock).toHaveBeenCalledWith("auth-marker", "batch-1");
     expect(onOpenChangeMock).toHaveBeenCalledWith(false);
 
@@ -589,7 +589,7 @@ describe("BatchResultDialog", () => {
     await screen.findByText("派发失败");
     publishAuth("viewer");
     view.rerender(resultElement());
-    await user.click(screen.getByRole("button", { name: "Close" }));
+    await user.click(screen.getByRole("button", { name: "关闭" }));
     expect(deleteBatchMock).not.toHaveBeenCalled();
     expect(onOpenChangeMock).toHaveBeenCalledWith(false);
 
@@ -616,7 +616,7 @@ describe("BatchResultDialog", () => {
     expect(screen.queryByText("派发失败")).not.toBeInTheDocument();
     expect(screen.queryByText("node unreachable")).not.toBeInTheDocument();
 
-    await user.click(screen.getByRole("button", { name: "Close" }));
+    await user.click(screen.getByRole("button", { name: "关闭" }));
     expect(deleteBatchMock).not.toHaveBeenCalled();
     expect(onOpenChangeMock).toHaveBeenCalledWith(false);
 
@@ -1049,7 +1049,7 @@ describe("BatchResultDialog", () => {
       getBatchStatusMock.mockResolvedValue(oneNode("node-a"));
       renderDialog();
       const clipboard = await clickDeferredCopy(user);
-      await user.click(screen.getByRole("button", { name: "Close" }));
+      await user.click(screen.getByRole("button", { name: "关闭" }));
       expect(onOpenChangeMock).toHaveBeenCalledWith(false);
       expect(deleteBatchMock).toHaveBeenCalledTimes(1);
       expect(deleteBatchMock).toHaveBeenCalledWith("auth-marker", "batch-1");
@@ -1312,7 +1312,7 @@ describe("BatchResultDialog", () => {
     expect(reloaded).not.toContain("admin-secret-log");
     expect(logCalls).toBe(2);
 
-    await user.click(screen.getByRole("button", { name: "Close" }));
+    await user.click(screen.getByRole("button", { name: "关闭" }));
     expect(deleteBatchMock).not.toHaveBeenCalled();
     expect(onOpenChangeMock).toHaveBeenCalledWith(false);
   });
@@ -1327,7 +1327,7 @@ describe("BatchResultDialog", () => {
     expect(text).toContain("已加载结果：1 / 1");
     expect(text).not.toContain("auth-marker");
     await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith(ZH_COPIED));
-    await user.click(screen.getByRole("button", { name: "Close" }));
+    await user.click(screen.getByRole("button", { name: "关闭" }));
     expect(deleteBatchMock).toHaveBeenCalledWith("auth-marker", "batch-1");
     expect(onOpenChangeMock).toHaveBeenCalledWith(false);
   });
@@ -1558,7 +1558,7 @@ describe("BatchResultDialog", () => {
     await waitFor(() => expect(retryBatchCommandMock).toHaveBeenCalledTimes(1));
 
     expect(screen.getAllByText("正在提交重试，请保持窗口打开。关闭不会取消已经发出的请求。").length).toBeGreaterThan(0);
-    const closeButtons = screen.getAllByRole("button", { name: "Close", hidden: true });
+    const closeButtons = screen.getAllByRole("button", { name: "关闭", hidden: true });
     expect(closeButtons.length).toBeGreaterThan(1);
     for (const button of closeButtons) fireEvent.click(button);
     fireEvent.click(screen.getByRole("button", { name: "取消" }));
@@ -1620,7 +1620,7 @@ describe("BatchResultDialog", () => {
     expect(screen.queryByRole("button", { name: "继续本次提交" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /child-node/ })).not.toBeInTheDocument();
     expect(retryBatchCommandMock).toHaveBeenCalledTimes(1);
-    await user.click(screen.getByRole("button", { name: "Close" }));
+    await user.click(screen.getByRole("button", { name: "关闭" }));
     expect(deleteBatchMock).not.toHaveBeenCalled();
     expect(onOpenChangeMock).toHaveBeenCalledWith(false);
   });
@@ -1745,7 +1745,7 @@ describe("BatchResultDialog", () => {
     expect(screen.queryByRole("button", { name: "继续本次提交" })).not.toBeInTheDocument();
     expect(retryBatchCommandMock).toHaveBeenCalledTimes(1);
     expect(reads).toBeGreaterThan(readsAtChange);
-    await user.click(screen.getByRole("button", { name: "Close" }));
+    await user.click(screen.getByRole("button", { name: "关闭" }));
     expect(deleteBatchMock).not.toHaveBeenCalled();
   });
 
@@ -1779,7 +1779,7 @@ describe("BatchResultDialog", () => {
     const text = await readCopy(user, writeText);
     expect(text).not.toContain("parent-log");
     expect(text).toContain("日志尚未加载");
-    await user.click(screen.getByRole("button", { name: "Close" }));
+    await user.click(screen.getByRole("button", { name: "关闭" }));
     expect(deleteBatchMock).not.toHaveBeenCalled();
   });
 
@@ -1815,7 +1815,7 @@ describe("BatchResultDialog", () => {
     expect(childCopy).toContain("child-log");
     expect(childCopy).not.toContain("parent-log");
 
-    fireEvent.click(within(parentDialog).getByRole("button", { name: "Close", hidden: true }));
+    fireEvent.click(within(parentDialog).getByRole("button", { name: "关闭", hidden: true }));
     expect(deleteBatchMock).toHaveBeenCalledTimes(1);
     expect(deleteBatchMock).toHaveBeenCalledWith("auth-marker", CHILD_BATCH_ID);
     expect(deleteBatchMock).not.toHaveBeenCalledWith("auth-marker", SOURCE_BATCH_ID);
@@ -1941,7 +1941,7 @@ describe("BatchResultDialog", () => {
     expect(screen.queryByRole("button", { name: /child-node/ })).not.toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "取消" }));
-    await user.click(screen.getByRole("button", { name: "Close" }));
+    await user.click(screen.getByRole("button", { name: "关闭" }));
     expect(onOpenChangeMock).toHaveBeenCalledWith(false);
     expect(deleteBatchMock).toHaveBeenCalledWith("auth-marker", SOURCE_BATCH_ID);
   });
@@ -2049,7 +2049,7 @@ describe("BatchResultDialog", () => {
       expect(screen.queryByRole("button", { name: /child-node/ })).not.toBeInTheDocument();
       expect(screen.queryByRole("button", { name: "重试选中的失败（1）" })).not.toBeInTheDocument();
 
-      await user.click(screen.getByRole("button", { name: "Close" }));
+      await user.click(screen.getByRole("button", { name: "关闭" }));
       expect(deleteBatchMock).not.toHaveBeenCalled();
       expect(onOpenChangeMock).toHaveBeenCalledWith(false);
     } finally {
@@ -2085,7 +2085,7 @@ describe("BatchResultDialog", () => {
       expect(screen.queryByRole("button", { name: /child-node/ })).not.toBeInTheDocument();
 
       await user.click(screen.getByRole("button", { name: "取消" }));
-      await user.click(screen.getByRole("button", { name: "Close" }));
+      await user.click(screen.getByRole("button", { name: "关闭" }));
       expect(onOpenChangeMock).toHaveBeenCalledWith(false);
       expect(deleteBatchMock).toHaveBeenCalledWith("auth-marker", SOURCE_BATCH_ID);
     } finally {

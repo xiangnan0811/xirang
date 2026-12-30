@@ -89,14 +89,10 @@ for (const scenario of [
       localStorage.setItem("xirang.language", language);
     }, { token: fixture.token, username: fixture.admin_username, userId: fixture.admin_id, language: scenario.language });
     await page.goto(`/app/backups/data?nodeId=${fixture.node_id}`);
-    const setup = page.getByRole("dialog").filter({
-      has: page.getByRole("button", { name: scenario.language === "en" ? "Start Setup" : "开始配置", exact: true }),
-    });
-    await expect(setup).toBeVisible();
-    await page.keyboard.press("Escape");
-    await expect(setup).toBeHidden();
     const entry = page.getByRole("button", { name: scenario.entry, exact: true });
     await expect(entry).toBeEnabled();
+    // First-time setup belongs to the overview and must not cover this page.
+    await expect(page.getByRole("dialog")).toHaveCount(0);
     expect(new URL(page.url()).searchParams.has("entryId")).toBe(false);
     await entry.focus();
     await page.keyboard.press("Enter");

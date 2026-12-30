@@ -79,6 +79,7 @@ func TestDrillAlertAndTimelineRequireProvenOwnership(t *testing.T) {
 		r.GET("/alerts/:id", h.Get)
 		r.GET("/alerts/:id/deliveries", h.Deliveries)
 		r.GET("/alerts/delivery-stats", h.DeliveryStats)
+		r.GET("/alerts/failed-deliveries", h.FailedDeliveries)
 		r.POST("/alerts/:id/ack", h.Ack)
 		r.POST("/alerts/bulk-resolve", h.BulkResolve)
 		r.GET("/nodes/:id/summary", NewNodeSummaryHandler(db).Get)
@@ -125,6 +126,15 @@ func TestDrillAlertAndTimelineRequireProvenOwnership(t *testing.T) {
 	}
 	get(both, fmt.Sprintf("/alerts/%d", linked.ID), http.StatusOK)
 	get(both, fmt.Sprintf("/alerts/%d/deliveries", linked.ID), http.StatusOK)
+	for _, tc := range []struct {
+		router *gin.Engine
+		want   int
+	}{{sourceOnly, 0}, {sandboxOnly, 1}, {both, 2}, {admin, 3}} {
+		body := get(tc.router, "/alerts/failed-deliveries", http.StatusOK)
+		if strings.Count(body, `"alert_id":`) != tc.want {
+			t.Fatalf("unexpected drill delivery visibility: %s", body)
+		}
+	}
 	get(both, fmt.Sprintf("/alerts/%d", legacy.ID), http.StatusForbidden)
 	if body := get(both, "/overview/health-incident-timeline", http.StatusOK); !strings.Contains(body, "linked drill alert") || strings.Contains(body, "legacy drill alert") {
 		t.Fatalf("both-owned timeline: %s", body)
@@ -138,6 +148,9 @@ func TestDrillAlertAndTimelineRequireProvenOwnership(t *testing.T) {
 		t.Fatal(err)
 	}
 	get(both, fmt.Sprintf("/alerts/%d", linked.ID), http.StatusForbidden)
+	if body := get(both, "/alerts/failed-deliveries", http.StatusOK); strings.Count(body, `"alert_id":`) != 1 {
+		t.Fatalf("moved task still visible in failed deliveries: %s", body)
+	}
 	if body := get(both, "/overview/health-incident-timeline", http.StatusOK); strings.Contains(body, "linked drill alert") || strings.Contains(body, "sensitive drill run") {
 		t.Fatalf("migrated task leaked: %s", body)
 	}

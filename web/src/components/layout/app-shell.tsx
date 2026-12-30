@@ -9,12 +9,7 @@ import { ScrollToTop } from "@/components/scroll-to-top";
 import { ThemeToggle } from "@/components/theme-toggle";
 import { DisplayPreferencesToggle } from "@/components/display-preferences-toggle";
 import { LanguageSwitcher } from "@/components/language-switcher";
-const SetupWizard = React.lazy(() =>
-  import("@/components/setup-wizard").then(m => ({ default: m.SetupWizard }))
-);
-const AccessDeniedNavigationNotice = React.lazy(() =>
-  import("@/components/access-denied-navigation").then(m => ({ default: m.AccessDeniedNavigationNotice }))
-);
+import { AccessDeniedNavigationNotice } from "@/components/access-denied-navigation";
 const NotificationBell = React.lazy(() =>
   import("@/components/notification-bell").then(m => ({ default: m.NotificationBell }))
 );
@@ -40,6 +35,7 @@ import { apiClient } from "@/lib/api/client";
 import { endAuthenticatedSession } from "@/lib/end-authenticated-session";
 import { CommandPaletteProvider } from "@/context/command-palette-context";
 import { useCommandPalette } from "@/context/command-palette-context.hooks";
+import { commandPaletteShortcut } from "@/context/command-palette-context.shared";
 import { LazyCommandPalette } from "@/components/ui/lazy-command-palette";
 
 function AnimatedOutlet() {
@@ -115,8 +111,7 @@ function AppShellInner() {
     deleteNode: consoleData.deleteNode,
     deleteNodes: consoleData.deleteNodes,
     testNodeConnection: consoleData.testNodeConnection,
-    triggerNodeBackup: consoleData.triggerNodeBackup,
-  }), [consoleData.nodes, consoleData.nodesLoading, consoleData.nodesError, consoleData.nodesLoaded, consoleData.refreshNodes, consoleData.createNode, consoleData.updateNode, consoleData.deleteNode, consoleData.deleteNodes, consoleData.testNodeConnection, consoleData.triggerNodeBackup]);
+  }), [consoleData.nodes, consoleData.nodesLoading, consoleData.nodesError, consoleData.nodesLoaded, consoleData.refreshNodes, consoleData.createNode, consoleData.updateNode, consoleData.deleteNode, consoleData.deleteNodes, consoleData.testNodeConnection]);
 
   const tasksContextValue = useMemo(() => ({
     tasks: consoleData.tasks,
@@ -176,11 +171,14 @@ function AppShellInner() {
 
   const sshKeysContextValue = useMemo(() => ({
     sshKeys: consoleData.sshKeys,
+    sshKeysLoaded: consoleData.sshKeysLoaded,
+    sshKeysLoading: consoleData.sshKeysLoading,
+    sshKeysError: consoleData.sshKeysError,
     refreshSSHKeys: consoleData.refreshSSHKeys,
     createSSHKey: consoleData.createSSHKey,
     updateSSHKey: consoleData.updateSSHKey,
     deleteSSHKey: consoleData.deleteSSHKey,
-  }), [consoleData.sshKeys, consoleData.refreshSSHKeys, consoleData.createSSHKey, consoleData.updateSSHKey, consoleData.deleteSSHKey]);
+  }), [consoleData.sshKeys, consoleData.sshKeysLoaded, consoleData.sshKeysLoading, consoleData.sshKeysError, consoleData.refreshSSHKeys, consoleData.createSSHKey, consoleData.updateSSHKey, consoleData.deleteSSHKey]);
 
   return (
     <div className="min-h-screen app-shell-bg overflow-x-hidden">
@@ -236,17 +234,17 @@ function AppShellInner() {
                 <Search className="size-3.5 shrink-0" aria-hidden />
                 <span className="flex-1 text-left">{t('search.placeholder')}</span>
                 <kbd className="rounded border border-border bg-background px-1.5 py-[2px] font-mono text-micro">
-                  {t('search.kbd')}
+                  {commandPaletteShortcut()}
                 </kbd>
               </button>
             </div>
 
-            <div className="flex items-center gap-1.5 sm:gap-2">
+            <div className="flex items-center gap-0 md:gap-2">
               {/* 移动端搜索图标按钮 */}
               <Button
                 variant="ghost"
                 size="icon"
-                className="md:hidden size-8"
+                className="size-11 md:hidden"
                 onClick={cmdPalette.toggle}
                 aria-label={t('search.openLabel')}
               >
@@ -257,7 +255,7 @@ function AppShellInner() {
                 variant="ghost"
                 size="icon"
                 onClick={consoleData.refresh}
-                className="size-8 text-muted-foreground hover:text-foreground"
+                className="size-11 md:size-8 text-muted-foreground hover:text-foreground"
                 disabled={consoleData.loading}
                 aria-busy={consoleData.loading}
                 title={t('appShell.refreshData')}
@@ -266,14 +264,15 @@ function AppShellInner() {
                 <RefreshCw className={`size-4 ${consoleData.loading ? "animate-spin" : ""}`} aria-hidden />
               </Button>
 
-              <Suspense fallback={<span aria-hidden className="size-8" />}>
+              <Suspense fallback={<span aria-hidden className="size-11 shrink-0 md:size-8" />}>
                 <NotificationBell token={token} />
               </Suspense>
               <DisplayPreferencesToggle className="hidden md:flex items-center h-8 [&>button]:size-8 [&_svg]:size-4" />
-              <div className="flex items-center h-8 [&>button]:size-8 [&_svg]:size-4">
+              {/* The narrowest phones have no room for this one; the More menu has it too. */}
+              <div className="flex items-center h-11 md:h-8 max-[359px]:hidden [&>button]:size-11 md:[&>button]:size-8 [&_svg]:size-4">
                 <ThemeToggle />
               </div>
-              <LanguageSwitcher className="size-8" />
+              <LanguageSwitcher className="size-11 md:size-8" />
 
               <div className="hidden md:flex items-center pl-1">
                 <UserDropdown />
@@ -339,6 +338,8 @@ function AppShellInner() {
               <ErrorBoundary>
                 <AnimatedOutlet />
               </ErrorBoundary>
+              {/* Beside the outlet: it reads nodes and tasks, and page transitions must not remount it. */}
+              <LazyCommandPalette />
             </SSHKeysContextProvider>
             </IntegrationsContextProvider>
             </AlertsContextProvider>
@@ -357,16 +358,9 @@ function AppShellInner() {
         onRefresh={consoleData.refresh}
       />
 
-      {/* Outside AnimatedOutlet so route transitions never remount the one-shot notice consumer. */}
-      <Suspense fallback={null}>
-        <AccessDeniedNavigationNotice />
-      </Suspense>
-
-      <Suspense fallback={null}>
-        <SetupWizard />
-      </Suspense>
-
-      <LazyCommandPalette />
+      {/* Outside AnimatedOutlet so route transitions never remount the one-shot notice consumer. Not lazy: it has
+          to see the backup files page before that page replaces itself for a viewer. */}
+      <AccessDeniedNavigationNotice />
     </div>
   );
 }

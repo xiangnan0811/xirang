@@ -132,6 +132,7 @@ export function LogsViewer({
       ) : (
         <div className="px-2 py-10">
           <EmptyState
+            as="h2"
             className="terminal-empty"
             title={t("logs.emptyTitle")}
             description={t(mode === "run" ? "logs.runEmptyDesc" : "logs.emptyDesc")}

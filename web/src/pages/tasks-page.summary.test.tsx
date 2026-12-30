@@ -1,11 +1,12 @@
 import "@testing-library/jest-dom/vitest";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { cleanup, render, screen } from "@testing-library/react";
 import i18n, { getLanguage, setLanguage, type SupportedLanguage } from "@/i18n";
 import type { TaskRecord } from "@/types/domain";
 import { formatUtcOffset } from "@/lib/date-utils";
 import {
   TaskActiveProgress,
+  TaskIdentity,
   TaskLatestRun,
   TaskScheduleSummary,
   TaskStatusNote,
@@ -145,16 +146,86 @@ describe("task summary", () => {
     expect(screen.queryByText(i18n.t("taskErrors.writeProtected"))).not.toBeInTheDocument();
   });
 
-  it.each(["0 2 1 * 1", "CRON_TZ=Asia/Shanghai 0 2 * * *"])("shows an unexplained expression exactly once: %s", (cronSpec) => {
+  it("shows a queued-only scheduled occurrence without inventing progress or start time and keeps the schedule", () => {
+    renderTask({
+      hasActiveRun: false,
+      hasQueuedExecution: true,
+      verifyStatus: "failed",
+      startedAt: "2026-12-24 19:59:00",
+      lastRunAtIso: "2026-12-24T11:59:00Z",
+      cronSpec: "0 2 * * *",
+      nextRunAt: "2026-12-27 10:00:00",
+    });
+    expect(screen.getByText(i18n.t("tasks.stateQueued"))).toBeInTheDocument();
+    expect(screen.queryByText(i18n.t("taskErrors.writeProtected"))).not.toBeInTheDocument();
+    expect(screen.queryByText(i18n.t("tasks.verifyFailed"))).not.toBeInTheDocument();
+    expect(screen.queryByText("2026-12-24 19:59:00")).not.toBeInTheDocument();
+    expect(screen.queryByRole("progressbar")).not.toBeInTheDocument();
+    expect(screen.getByText(i18n.t("tasks.previousRun"))).toBeInTheDocument();
+    expect(screen.getByText("#24")).toBeInTheDocument();
+    expect(screen.getByText(failedLabel()).className).not.toContain("destructive");
+    expect(screen.getByText("2026-12-27 10:00:00")).toBeInTheDocument();
+  });
+
+  it("keeps active running display ahead of hasQueuedExecution and does not infer queued from idle pending", () => {
+    renderTask({
+      hasActiveRun: true,
+      activeRunStatus: "running",
+      hasQueuedExecution: true,
+      activeProgress: 40,
+      activeStartedAt: "2026-12-26 10:00:00",
+      activeStartedAtIso: "2026-12-26T02:00:00Z",
+    });
+    expect(screen.getByText(i18n.t("tasks.statusRunning"))).toBeInTheDocument();
+    expect(screen.queryByText(i18n.t("tasks.stateQueued"))).not.toBeInTheDocument();
+    expect(screen.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "40");
+    cleanup();
+
+    renderTask({ status: "pending", hasActiveRun: false, hasQueuedExecution: false, lastFinishedAt: undefined, lastFinishedRunId: undefined, lastFinishedStatus: undefined });
+    expect(screen.getByText(i18n.t("tasks.statusPending"))).toBeInTheDocument();
+    expect(screen.queryByText(i18n.t("tasks.stateQueued"))).not.toBeInTheDocument();
+  });
+
+  it.each(["0 2 1 * 1", "CRON_TZ=Asia/Shanghai 0 2 * * *"])("shows the expression exactly once: %s", (cronSpec) => {
     renderTask({ cronSpec });
     expect(screen.getAllByText((text) => text.includes(cronSpec))).toHaveLength(1);
+  });
+
+  it("explains a schedule in the time zone it sets, and names UTC for one it cannot explain", () => {
+    renderTask({ cronSpec: "CRON_TZ=Asia/Shanghai 0 2 * * *" });
+    expect(screen.getByText(`${i18n.t("cron.dailyAtTime", { time: "02:00" })}（Asia/Shanghai）`)).toBeInTheDocument();
+    expect(screen.queryByText("UTC")).not.toBeInTheDocument();
+    cleanup();
+
+    renderTask({ cronSpec: "0 2 1 * 1" });
+    expect(screen.getByText("UTC")).toBeInTheDocument();
+    cleanup();
+
+    // A zone this browser does not know stays visible in the expression and is never replaced by UTC.
+    renderTask({ cronSpec: "CRON_TZ=Mars/Base 0 2 * * *" });
+    expect(screen.getByText("CRON_TZ=Mars/Base 0 2 * * *")).toBeInTheDocument();
+    expect(screen.queryByText("UTC")).not.toBeInTheDocument();
+  });
+
+  it.each<[string, Partial<TaskRecord>, "copiesLatest" | "copiesVersions" | null]>([
+    ["a mutable copy", { rsyncPublication: linked }, "copiesLatest"],
+    ["versioned publication", { rsyncPublication: { ...linked!, mode: "versioned_hardlink", state: "ready", reasonCode: "ready" } }, "copiesVersions"],
+    ["Restic", { executorType: "restic" }, "copiesVersions"],
+    ["an activated composed task", { executorType: "composed", rsyncPublication: { ...linked!, mode: "versioned_full_copy", state: "ready", reasonCode: "ready" } }, "copiesVersions"],
+    ["a composed task still being set up", { executorType: "composed" }, null],
+    ["a command", { executorType: "command" }, null],
+    ["an unknown publication", {}, null],
+  ])("states how many copies are kept only when known: %s", (_name, overrides, expected) => {
+    render(<TaskIdentity task={{ ...failedTask, ...overrides }} title="pgdb" executorLabel="x" />);
+    for (const key of ["copiesLatest", "copiesVersions"] as const) {
+      expect(screen.queryAllByText(i18n.t(`tasks.${key}`))).toHaveLength(key === expected ? 1 : 0);
+    }
   });
 
   it("separates the UTC schedule from the local time of the next run", () => {
     const nextRunAtIso = "2026-12-27T02:00:00Z";
     renderTask({ cronSpec: "0 2 * * *", nextRunAt: "2026-12-27 10:00:00", nextRunAtIso });
-    expect(screen.getByText(i18n.t("cron.dailyAtTime", { time: "02:00" }))).toBeInTheDocument();
-    expect(screen.getByText(i18n.t("tasks.scheduleTimezoneUtc"))).toBeInTheDocument();
+    expect(screen.getByText(`${i18n.t("cron.dailyAtTime", { time: "02:00" })}（UTC）`)).toBeInTheDocument();
     const next = screen.getByText("2026-12-27 10:00:00");
     expect(next).toHaveAttribute("datetime", nextRunAtIso);
     expect(next.nextElementSibling).toHaveTextContent(formatUtcOffset(new Date(nextRunAtIso)));
@@ -164,5 +235,21 @@ describe("task summary", () => {
     renderTask({ enabled: false, cronSpec: "0 2 * * *", nextRunAt: "2026-12-27 10:00:00" });
     expect(screen.getByText(i18n.t("tasks.pausedScheduleHint"))).toBeInTheDocument();
     expect(screen.queryByText("2026-12-27 10:00:00")).not.toBeInTheDocument();
+  });
+
+  it("shows only never-run text without empty completion and duration placeholders when a task has never run", () => {
+    renderTask({
+      status: "pending",
+      startedAt: "-",
+      lastError: "",
+      lastFinishedAt: undefined,
+      lastFinishedAtIso: undefined,
+      lastFinishedRunId: undefined,
+      lastFinishedStatus: undefined,
+      lastDurationMs: undefined,
+    });
+    expect(screen.getByText(i18n.t("tasks.neverRun"))).toBeInTheDocument();
+    expect(screen.queryByText(/最近完成/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/最近耗时/)).not.toBeInTheDocument();
   });
 });

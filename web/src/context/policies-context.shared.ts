@@ -7,7 +7,8 @@ export interface PoliciesContextValue {
   policiesError: string | null;
   policiesLoaded: boolean;
   refreshPolicies: () => Promise<void>;
-  createPolicy: (input: NewPolicyInput) => Promise<void>;
+  /** Resolves to the ID of the created policy. */
+  createPolicy: (input: NewPolicyInput) => Promise<number>;
   updatePolicy: (policyId: number, input: NewPolicyInput) => Promise<void>;
   deletePolicy: (policyId: number) => Promise<void>;
   togglePolicy: (policyId: number) => Promise<void>;

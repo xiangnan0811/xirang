@@ -125,27 +125,6 @@ export function buildDemoIntegration(input: NewIntegrationInput): IntegrationCha
   };
 }
 
-export function buildDemoBackupTask(
-  node: NodeRecord,
-  tasks: TaskRecord[],
-  policies: PolicyRecord[]
-): TaskRecord {
-  const nextTaskID = tasks.length > 0 ? Math.max(...tasks.map((task) => task.id)) + 1 : 5000;
-  const targetPolicy = policies.find((policy) => policy.enabled) ?? policies[0];
-  return {
-    id: nextTaskID,
-    policyName: targetPolicy?.name ?? "手动备份",
-    nodeName: node.name,
-    nodeId: node.id,
-    status: "running",
-    progress: 6,
-    startedAt: formatTime(new Date().toISOString()),
-    revision: String(Date.now()),
-    speedMbps: 96,
-    enabled: true
-  };
-}
-
 export function simulateDemoConnection(nodeID: number): {
   result: { ok: boolean; message: string };
   nodeUpdate: (node: NodeRecord) => NodeRecord;

@@ -1,8 +1,9 @@
 import "@testing-library/jest-dom/vitest";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
-import { setLanguage } from "@/i18n";
+import i18n, { setLanguage } from "@/i18n";
 import { formatTime } from "@/lib/date-utils";
 import { runAxe } from "@/test/a11y-helpers";
 import type { BackupHealthData } from "@/types/domain";
@@ -121,7 +122,7 @@ describe("BackupHealthPanel", () => {
     renderPanel();
 
     expect(await screen.findByText("超24h未备份")).toBeInTheDocument();
-    expect(screen.getByText(/固定为 24 小时，不参考策略的执行计划/)).toBeInTheDocument();
+    expect(screen.getByText(i18n.t("backupHealth.staleRule", { hours: 24 }))).toBeInTheDocument();
     expect(screen.getByText("nightly-db").parentElement).toHaveTextContent(
       `连续失败 5 次 · 最近失败 ${formatTime("2026-05-17T00:10:00Z")}`,
     );
@@ -157,6 +158,43 @@ describe("BackupHealthPanel", () => {
     expect(failed).toHaveTextContent("定时");
     expect(within(failed).getAllByRole("cell").at(-1)).toHaveTextContent("1m 5s");
 
+    const healthHeading = screen.getByRole("heading", { name: i18n.t("backupHealth.title") });
+    const problemsHeading = screen.getByRole("heading", { name: /问题节点与策略/ });
+    const recentRunsHeading = screen.getByRole("heading", { name: /最近备份执行/ });
+    const trendHeading = screen.getByRole("heading", { name: /近 7 天备份趋势/ });
+    expect(healthHeading.compareDocumentPosition(problemsHeading) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(problemsHeading.compareDocumentPosition(recentRunsHeading) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(recentRunsHeading.compareDocumentPosition(trendHeading) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(screen.getByText(i18n.t("backupHealth.scopeLabel"))).toBeInTheDocument();
+    expect(screen.getByText(i18n.t("backupHealth.scopeNote"))).toBeInTheDocument();
+
     expect(await runAxe(container)).toHaveNoViolations();
+  });
+
+  it("retries health loading independently and guards duplicate clicks while pending", async () => {
+    const user = userEvent.setup();
+    let resolveRetry!: (value: BackupHealthData) => void;
+    getBackupHealthMock
+      .mockRejectedValueOnce(new Error("health offline"))
+      .mockImplementationOnce(() => new Promise<BackupHealthData>((resolve) => {
+        resolveRetry = resolve;
+      }));
+
+    const { container } = renderPanel();
+
+    expect(await screen.findByText("health offline")).toBeInTheDocument();
+    expect(screen.getByText(i18n.t("backupHealth.scopeLabel"))).toBeInTheDocument();
+    const retryButton = screen.getByRole("button", { name: i18n.t("backupHealth.retry") });
+    expect(await runAxe(container)).toHaveNoViolations();
+
+    await user.click(retryButton);
+    expect(retryButton).toHaveAttribute("aria-busy", "true");
+    expect(retryButton).toHaveAttribute("aria-disabled", "true");
+    await user.click(retryButton);
+    expect(getBackupHealthMock).toHaveBeenCalledTimes(2);
+
+    resolveRetry(healthData);
+    expect(await screen.findByText("7日成功率")).toBeInTheDocument();
+    expect(screen.queryByText("health offline")).not.toBeInTheDocument();
   });
 });

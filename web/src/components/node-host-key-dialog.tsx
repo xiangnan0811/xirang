@@ -27,7 +27,8 @@ export type NodeHostKeyDialogProps = {
   trusting: boolean;
   error: string | null;
   onTrust: () => void;
-  onOpenSettings: () => void;
+  /** Omitted where leaving the page would drop another form's draft. */
+  onOpenSettings?: () => void;
   onOpenChange: (open: boolean) => void;
 };
 
@@ -139,9 +140,11 @@ export function NodeHostKeyDialog({
         <DialogFooter className="flex-wrap">
           {canTrust ? (
             <>
-              <Button type="button" variant="outline" onClick={onOpenSettings} disabled={trusting}>
-                {t("nodes.hostKeyOpenSettings")}
-              </Button>
+              {onOpenSettings ? (
+                <Button type="button" variant="outline" onClick={onOpenSettings} disabled={trusting}>
+                  {t("nodes.hostKeyOpenSettings")}
+                </Button>
+              ) : null}
               <Button type="button" onClick={onTrust} loading={trusting} aria-busy={trusting}>
                 {t("nodes.hostKeyTrustAndRetry")}
               </Button>

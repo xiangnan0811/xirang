@@ -1,5 +1,5 @@
 import { useCallback, useState } from "react";
-import { Link, Navigate, useLocation, useNavigate } from "react-router-dom";
+import { Link, Navigate, useLocation, useNavigate, useOutletContext } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import { ArrowLeft, CircleCheck, CircleDashed, ClipboardList, FolderSearch, History, LayoutDashboard } from "lucide-react";
 
@@ -127,7 +127,7 @@ function BackupsRecoveryContent({ route }: { route: BackupAssetsRouteState }) {
     onDownloadTicket: handleTicket,
   });
 
-  if (route.planId !== undefined && (token === null || role !== "admin")) {
+  if (route.planId !== undefined && (token === null || role !== "admin" || authTransitioning)) {
     return (
       <Stagger>
         <Reveal>
@@ -137,8 +137,12 @@ function BackupsRecoveryContent({ route }: { route: BackupAssetsRouteState }) {
               headingLevel="h2"
             />
             <DataSurfaceContent>
-              <InlineAlert tone="critical" live={false} title={t("backupAssets.recovery.unavailable.title")}>
-                {t("backupAssets.recovery.unavailable.body")}
+              <InlineAlert
+                tone={authTransitioning ? "warning" : "critical"}
+                live={false}
+                title={t("backupAssets.recovery.unavailable.title")}
+              >
+                {t(authTransitioning ? "stepUp.authTransitioning" : "backupAssets.recovery.unavailable.body")}
               </InlineAlert>
             </DataSurfaceContent>
           </DataSurface>
@@ -151,7 +155,6 @@ function BackupsRecoveryContent({ route }: { route: BackupAssetsRouteState }) {
     return (
       <div className="min-h-[24rem]" aria-labelledby="backup-assets-recovery-title">
         <h2 id="backup-assets-recovery-title" className="sr-only">{t("backups.recoveryTitle")}</h2>
-        {role === "admin" ? <StepUpPrerequisiteNotice className="mb-3" /> : null}
         {!wizardOpen ? <Button type="button" onClick={() => setWizardOpen(true)}>{t("backupAssets.recovery.replan.viewRequest")}</Button> : null}
         <RecoveryPlanWizard
           open={wizardOpen}
@@ -192,9 +195,11 @@ interface RecoveryDefaultViewProps {
  */
 function RecoveryDefaultView({ token, role, authTransitioning, taskId, recoveryPointId }: RecoveryDefaultViewProps) {
   const { t } = useTranslation();
+  const outletFilesHref = useOutletContext<string | null>() ?? null;
   const dataRole = canAccessBackupData(role);
   const canBrowse = dataRole && !authTransitioning;
   const hasPoint = recoveryPointId !== undefined;
+  const filesHref = recoveryFilesHref(taskId, recoveryPointId, outletFilesHref);
   const historyToken = role === "admin" && !authTransitioning ? token : null;
   // Task context is a separate destination only once an exact point is the primary target.
   const taskDataHref = canBrowse && hasPoint && taskId !== undefined ? backupAssetsTaskContextHref(taskId) : null;
@@ -210,29 +215,26 @@ function RecoveryDefaultView({ token, role, authTransitioning, taskId, recoveryP
     </Reveal>
   ) : null;
 
-  // An admin without a chosen point or task gets one entry to the points and their restores right below it.
+  // An admin without a chosen point or task gets Browse recovery points merged into the restore history header.
   if (historyToken !== null && canBrowse && !hasPoint && taskId === undefined) {
     return (
       <Stagger className="space-y-5">
+        <StepUpPrerequisiteNotice />
         <Reveal>
-          <DataSurface aria-labelledby="backup-assets-recovery-title">
-            <DataSurfaceHeader
-              className="border-b-0"
-              title={<span id="backup-assets-recovery-title">{t("backups.recoveryTitle")}</span>}
-              headingLevel="h2"
-              actions={(
-                <Button size="sm" className={ACTION_CLASS} asChild>
-                  <Link to={BACKUP_FILES_PATH}>
-                    <FolderSearch className="size-4" aria-hidden />
-                    {t("backups.recovery.browsePoints")}
-                  </Link>
-                </Button>
-              )}
-            />
-            <StepUpPrerequisiteNotice className="mx-4 mb-3" />
-          </DataSurface>
+          <RecoveryHistoryPanel
+            key={JSON.stringify([taskId ?? null, recoveryPointId ?? null])}
+            token={historyToken}
+            headingLevel="h2"
+            headerAction={(
+              <Button size="sm" className={ACTION_CLASS} asChild>
+                <Link to={filesHref}>
+                  <FolderSearch className="size-4" aria-hidden />
+                  {t("backups.recovery.browsePoints")}
+                </Link>
+              </Button>
+            )}
+          />
         </Reveal>
-        {historyPanel}
       </Stagger>
     );
   }
@@ -277,7 +279,7 @@ function RecoveryDefaultView({ token, role, authTransitioning, taskId, recoveryP
               <div className="flex flex-wrap items-center gap-2">
                 {canBrowse ? (
                   <Button className={ACTION_CLASS} asChild>
-                    <Link to={recoveryFilesHref(taskId, recoveryPointId)}>
+                    <Link to={filesHref}>
                       <FolderSearch className="size-4" aria-hidden />
                       {t(hasPoint
                         ? "backups.recovery.browsePoint"
@@ -333,7 +335,7 @@ function RecoveryDefaultView({ token, role, authTransitioning, taskId, recoveryP
                     <div className="grid gap-0.5">
                       <dt className="text-muted-foreground">{t("backups.recoveryPointLabel")}</dt>
                       <dd>
-                        <code className="font-mono text-foreground" title={recoveryPointId}>
+                        <code className="break-all font-mono text-foreground" title={recoveryPointId}>
                           {shortOpaqueId(recoveryPointId)}
                         </code>
                       </dd>
@@ -378,14 +380,53 @@ function RecoveryDefaultView({ token, role, authTransitioning, taskId, recoveryP
   );
 }
 
-/** Files destination that keeps whichever exact task/point context the recovery route carries. */
-function recoveryFilesHref(taskId: number | undefined, recoveryPointId: string | undefined): string {
+/** Files destination that keeps whichever exact task/point/source context the recovery route or tab state carries. */
+function recoveryFilesHref(
+  taskId: number | undefined,
+  recoveryPointId: string | undefined,
+  outletFilesHref: string | null,
+): string {
+  const matchedOutletHref = matchOutletFilesHref(outletFilesHref, taskId, recoveryPointId);
+  if (matchedOutletHref !== null) return matchedOutletHref;
   if (recoveryPointId !== undefined) {
     return taskId !== undefined
       ? backupAssetsRecoveryPointHref(taskId, recoveryPointId)
       : serializeBackupAssetsRoute({ ...defaultBackupAssetsRouteState("data"), recoveryPointId });
   }
   return taskId !== undefined ? backupAssetsTaskContextHref(taskId) : BACKUP_FILES_PATH;
+}
+
+function matchOutletFilesHref(
+  outletFilesHref: string | null,
+  taskId: number | undefined,
+  recoveryPointId: string | undefined,
+): string | null {
+  if (typeof outletFilesHref !== "string") return null;
+  const isBareFiles = outletFilesHref === BACKUP_FILES_PATH;
+  const hasQuery = outletFilesHref.startsWith(`${BACKUP_FILES_PATH}?`);
+  if (!isBareFiles && !hasQuery) return null;
+  const parsed = parseBackupAssetsRoute(
+    BACKUP_FILES_PATH,
+    hasQuery ? outletFilesHref.slice(BACKUP_FILES_PATH.length) : "",
+  );
+  if (parsed.status !== "valid" || parsed.state.page !== "data") return null;
+  if (parsed.state.view === "repositories") return null;
+  const sanitized = serializeBackupAssetsRoute({
+    ...parsed.state,
+    exportJobId: undefined,
+    planId: undefined,
+    jobId: undefined,
+    guided: undefined,
+  });
+  if (taskId === undefined && recoveryPointId === undefined) return sanitized;
+  if (recoveryPointId !== undefined) {
+    return parsed.state.view === "browse" &&
+      parsed.state.recoveryPointId === recoveryPointId &&
+      (taskId === undefined || parsed.state.taskId === taskId)
+      ? sanitized
+      : null;
+  }
+  return parsed.state.taskId === taskId ? sanitized : null;
 }
 
 function shortOpaqueId(value: string): string {

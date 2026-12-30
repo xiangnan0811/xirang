@@ -30,7 +30,11 @@ func recordPromMetrics(def *model.SLODefinition, c *Compliance) {
 	idStr := strconv.FormatUint(uint64(def.ID), 10)
 	sloObserved.WithLabelValues(idStr, def.MetricType).Set(c.Observed)
 	sloBudgetRemaining.WithLabelValues(idStr).Set(c.ErrorBudgetRemainingPct / 100)
-	sloBurnRate.WithLabelValues(idStr).Set(c.BurnRate1h)
+	if c.BurnRate1h == nil {
+		sloBurnRate.DeleteLabelValues(idStr)
+		return
+	}
+	sloBurnRate.WithLabelValues(idStr).Set(*c.BurnRate1h)
 }
 
 // ClearPromMetricsForSLO removes all Prometheus series for the given SLO id.

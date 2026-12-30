@@ -9,8 +9,11 @@ import { Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { useDialogDraft } from "@/hooks/use-dialog-draft";
+import { useDiscardGuard } from "@/hooks/use-discard-guard";
 import { formatUtcOffset, parseDatetimeLocalValue, toDatetimeLocalValue } from "@/lib/date-utils";
 import { isNodeRevisionConflictError } from "@/lib/api/nodes-api";
+import { nodeHostErrorKey, suggestBackupDir } from "@/lib/node-form";
+import { InlineKeyOutcomeUnknownError, isWriteOutcomeUnknown } from "@/lib/write-outcome";
 import { getErrorMessage } from "@/lib/utils";
 import { keyAccessLink } from "@/lib/access-links";
 import {
@@ -62,13 +65,17 @@ type ActionError = { kind: "save" | "test"; message: string };
 // until the saved node is explicitly reloaded; a failed reload keeps the draft and offers the reload again.
 type RevisionConflict = { phase: "pending" | "reloading" | "failed" };
 
+// The new node may already be stored. The form can never be submitted again; only the saved nodes are read, and
+// `matches` holds the ones carrying the submitted name.
+type UnknownCreate = { name: string; phase: "pending" | "reading" | "failed" | "read"; matches: NodeRecord[] };
+
 const NEW_KEY_OPTION = "__new__";
 
 const emptyDraft: NodeEditorDraft = {
   name: "",
   host: "",
   port: "22",
-  username: "root",
+  username: "",
   authType: "key",
   keyId: "",
   password: "",
@@ -122,14 +129,6 @@ function toDraft(node: NodeRecord): NodeEditorDraft {
     maintenanceStart: toDatetimeLocalValue(node.maintenanceStart),
     maintenanceEnd: toDatetimeLocalValue(node.maintenanceEnd),
   };
-}
-
-function sanitizeForBackupDir(name: string): string {
-  let s = name.toLowerCase();
-  s = s.replace(/[^a-z0-9\-_.]/g, "-");
-  s = s.replace(/-{2,}/g, "-");
-  s = s.replace(/^-+|-+$/g, "");
-  return s.length < 2 ? "" : s;
 }
 
 function hasReservedPathChars(value: string): boolean {
@@ -227,8 +226,9 @@ function validateDraft({ draft, baseline, editingNode }: EditorContext, t: TFunc
     errors.name = t("nodeEditor.validation.nameInvalid");
   }
 
-  if (!draft.host.trim()) {
-    errors.host = t("nodeEditor.validation.hostRequired");
+  if (changed("host") || !draft.host.trim()) {
+    const hostError = nodeHostErrorKey(draft.host);
+    if (hostError) errors.host = t(hostError);
   }
 
   if (changed("port") && parsePort(draft.port) === null) {
@@ -274,8 +274,6 @@ function validateDraft({ draft, baseline, editingNode }: EditorContext, t: TFunc
     if (baseline.backupDir === "") {
       errors.backupDir = t("nodeEditor.validation.backupDirMissing");
     }
-  } else if (sanitizeForBackupDir(draft.name) === "") {
-    errors.backupDir = t("nodeEditor.validation.backupDirRequired");
   }
 
   if (changed("maintenanceStart") || changed("maintenanceEnd")) {
@@ -327,7 +325,8 @@ function buildNodeInput({ draft, baseline, editingNode }: EditorContext): NewNod
       : draft.basePath,
     // The revision this form was opened (or explicitly reloaded) from, never the live inventory's.
     ...(editingNode?.revision ? { expectedRevision: editingNode.revision } : {}),
-    backupDir: draft.backupDir,
+    // The service derives an ID only from ASCII names, so a new node always states the one shown in the form.
+    backupDir: !isEditing && isGoBlank(draft.backupDir) ? suggestBackupDir(draft.name) : draft.backupDir,
     useSudo: draft.useSudo,
     inlineKeyName: useInlineKey ? draft.inlineKeyName : undefined,
     inlineKeyType: useInlineKey ? draft.inlineKeyType : undefined,
@@ -359,6 +358,7 @@ const FIELD_IDS: Record<FieldKey, string> = {
   maintenanceEnd: "node-edit-maint-end",
 };
 const FIELD_ORDER = Object.keys(FIELD_IDS) as FieldKey[];
+const MORE_FIELDS: readonly FieldKey[] = ["basePath", "backupDir", "maintenanceStart", "maintenanceEnd"];
 
 const labelClass = "mb-1 block text-sm font-medium";
 const hintClass = "mt-1 text-xs text-muted-foreground";
@@ -390,6 +390,22 @@ type NodeEditorDialogProps = {
   editingNode?: NodeRecord | null;
   returnTask?: number | null;
   sshKeys: SSHKeyRecord[];
+  /** The key list was read, so an empty one means there are no keys. */
+  sshKeysLoaded?: boolean;
+  sshKeysLoading?: boolean;
+  sshKeysError?: string | null;
+  onReloadKeys?: () => void;
+  /** Shown above the fields, for example why this saved node is open again. */
+  notice?: ReactNode;
+  /**
+   * Set while the node is being connected for another form: nothing here may navigate away, and only the settings
+   * exactly as saved can be tested, because a passed test closes the editor.
+   */
+  connecting?: { testing: boolean };
+  /** Reads the saved nodes after a create without a usable answer. With it, such a form is never submitted again. */
+  onListNodes?: () => Promise<NodeRecord[]>;
+  /** The user recognised a saved node as the one they were creating; continue by editing it. */
+  onAdoptNode?: (node: NodeRecord) => void;
   /**
    * onSave 在节点写入落定时结算（成功后的连接测试由页面另行发起）。
    * 内联新建密钥成功后、写节点之前，页面调用 onKeyCreated；若随后写节点失败，
@@ -411,6 +427,14 @@ export function NodeEditorDialog({
   editingNode,
   returnTask,
   sshKeys,
+  sshKeysLoaded = false,
+  sshKeysLoading = false,
+  sshKeysError = null,
+  onReloadKeys,
+  notice,
+  connecting,
+  onListNodes,
+  onAdoptNode,
   onSave,
   onReloadNode,
   onTestConnection,
@@ -422,8 +446,14 @@ export function NodeEditorDialog({
   const sourceNode = reloadedNode ?? editingNode ?? null;
   const [draft, setDraft] = useDialogDraft<NodeEditorDraft, NodeRecord>(open, emptyDraft, sourceNode, toDraft);
   const [saving, setSaving] = useState(false);
-  const [testing, setTesting] = useState(false);
+  const [ownTesting, setTesting] = useState(false);
   const [backupDirManuallyEdited, setBackupDirManuallyEdited] = useState(false);
+  // How a new node signs in by default; settled once per opening, when it is known whether a key could be selected.
+  const [defaultAuth, setDefaultAuth] = useState<NodeEditorDraft["authType"] | null>(null);
+  const [moreOpen, setMoreOpen] = useState(false);
+  const [unknownCreate, setUnknownCreate] = useState<UnknownCreate | null>(null);
+  // Set once an inline key was sent without a usable answer: this session only offers saved keys afterwards.
+  const [keyOutcomeUnknown, setKeyOutcomeUnknown] = useState(false);
   const [fieldErrors, setFieldErrors] = useState<FieldErrors>({});
   const [actionError, setActionError] = useState<ActionError | null>(null);
   const [conflict, setConflict] = useState<RevisionConflict | null>(null);
@@ -432,10 +462,15 @@ export function NodeEditorDialog({
 
   // 每次打开（含关闭、鉴权重置导致的关闭、切换编辑对象）都是新的会话编号。
   // 异步保存/测试只在自己的会话仍有效时回写状态，旧会话的结果、锁与密钥回调都不会落到下一次打开。
-  const editingNodeId = editingNode?.id ?? null;
-  const [editorSession, setEditorSession] = useState({ id: 0, open, nodeId: editingNodeId });
-  if (editorSession.open !== open || editorSession.nodeId !== editingNodeId) {
-    setEditorSession({ id: editorSession.id + 1, open, nodeId: editingNodeId });
+  const openedNode = editingNode ?? null;
+  const [editorSession, setEditorSession] = useState({ id: 0, open, node: openedNode });
+  if (editorSession.open !== open || editorSession.node !== openedNode) {
+    setEditorSession({ id: editorSession.id + 1, open, node: openedNode });
+    setBackupDirManuallyEdited(false);
+    setDefaultAuth(null);
+    setMoreOpen(false);
+    setUnknownCreate(null);
+    setKeyOutcomeUnknown(false);
     setFieldErrors({});
     setActionError(null);
     setSaving(false);
@@ -453,6 +488,10 @@ export function NodeEditorDialog({
   const savingLockRef = useRef<number | null>(null);
   const testingLockRef = useRef<number | null>(null);
   const reloadingLockRef = useRef<number | null>(null);
+  // Session whose create has an unknown outcome; it never submits again.
+  const unknownCreateLockRef = useRef<number | null>(null);
+  const unknownCreateRef = useRef<HTMLDivElement>(null);
+  const focusFieldRef = useRef<FieldKey | null>(null);
   // Session holding an unresolved revision conflict; it blocks saving until the reload succeeds.
   const conflictLockRef = useRef<number | null>(null);
   const actionErrorRef = useRef<HTMLDivElement>(null);
@@ -464,10 +503,35 @@ export function NodeEditorDialog({
   const conflictFocusRef = useRef<"reload" | "notice" | "form" | null>(null);
 
   useEffect(() => {
+    if (!open || sourceNode || defaultAuth || !sshKeysLoaded || sshKeysLoading || sshKeysError) return;
+    const now = Date.now();
+    const settled = sshKeys.some((key) => !key.disabled && !isSSHKeyExpired(key, now)) ? "key" : "password";
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- follows the draft reset of this opening
+    setDefaultAuth(settled);
+    // A key already being chosen or entered stays.
+    setDraft((prev) => (prev.authType === "key" && prev.keyId === "" ? { ...prev, authType: settled } : prev));
+  }, [open, sourceNode, defaultAuth, sshKeys, sshKeysLoaded, sshKeysLoading, sshKeysError, setDraft]);
+
+  useEffect(() => {
     if (actionError) {
       actionErrorRef.current?.scrollIntoView?.({ block: "nearest" });
     }
   }, [actionError]);
+
+  // Runs after the collapsed settings holding the field have opened.
+  useEffect(() => {
+    const field = focusFieldRef.current;
+    if (!field) return;
+    focusFieldRef.current = null;
+    const element = document.getElementById(FIELD_IDS[field]);
+    element?.focus();
+    element?.scrollIntoView?.({ block: "center" });
+  }, [fieldErrors]);
+
+  const createIsUnknown = unknownCreate !== null;
+  useEffect(() => {
+    if (createIsUnknown) unknownCreateRef.current?.focus();
+  }, [createIsUnknown]);
 
   useEffect(() => {
     if (conflict?.phase === "pending") {
@@ -485,18 +549,22 @@ export function NodeEditorDialog({
     }
   }, [conflict]);
 
-  const baseline = useMemo(() => (sourceNode ? toDraft(sourceNode) : emptyDraft), [sourceNode]);
+  const baseline = useMemo(
+    () => (sourceNode ? toDraft(sourceNode) : { ...emptyDraft, authType: defaultAuth ?? emptyDraft.authType }),
+    [sourceNode, defaultAuth],
+  );
   const context: EditorContext = { draft, baseline, editingNode: sourceNode };
   const isEditing = Boolean(draft.id);
 
-  // 对话框关闭后重置标记
-  if (!open && backupDirManuallyEdited) {
-    setBackupDirManuallyEdited(false);
-  }
+  const dirty = open && (Object.keys(baseline) as (keyof NodeEditorDraft)[]).some((key) => draft[key] !== baseline[key]);
+  const { requestLeave, dialog: discardDialog, cancelPending: cancelDiscard } = useDiscardGuard(dirty);
+  useEffect(() => cancelDiscard, [cancelDiscard, editorSession.id]);
 
+  const testing = ownTesting || connecting?.testing === true;
   const reloading = conflict?.phase === "reloading";
+  const locked = saving || reloading || connecting?.testing === true || createIsUnknown;
   const busy = saving || testing || reloading;
-  const connectionDirty = isEditing && hasConnectionChanges(draft, baseline);
+  const showTestDirtyHint = isEditing && (connecting ? dirty : hasConnectionChanges(draft, baseline));
   const storedInlineKey = isEditing && baseline.authType === "key" && baseline.keyId === "";
   const storedPassword = isEditing && baseline.authType === "password";
   const boundKeyMissing =
@@ -561,14 +629,18 @@ export function NodeEditorDialog({
 
   const handleSave = async () => {
     const session = sessionRef.current;
-    if (sessionLocked(session) || conflictLockRef.current === session) {
+    if (
+      connecting?.testing || sessionLocked(session)
+      || conflictLockRef.current === session || unknownCreateLockRef.current === session
+    ) {
       return;
     }
     const errors = validateDraft(context, t);
-    setFieldErrors(errors);
     const firstInvalid = FIELD_ORDER.find((key) => errors[key]);
+    focusFieldRef.current = firstInvalid ?? null;
+    setFieldErrors(errors);
     if (firstInvalid) {
-      document.getElementById(FIELD_IDS[firstInvalid])?.focus();
+      if (MORE_FIELDS.some((key) => errors[key])) setMoreOpen(true);
       return;
     }
 
@@ -599,6 +671,15 @@ export function NodeEditorDialog({
           conflictLockRef.current = session;
           conflictFocusRef.current = "reload";
           setConflict({ phase: "pending" });
+        } else if (error instanceof InlineKeyOutcomeUnknownError) {
+          setKeyOutcomeUnknown(true);
+          setDraft((prev) => ({ ...prev, keyId: baseline.keyId, inlineKeyName: "", inlineKeyType: "auto", inlinePrivateKey: "" }));
+          focusFieldRef.current = "keyId";
+          setFieldErrors({ keyId: t("nodeEditor.keyUnknown") });
+        } else if (!draft.id && onListNodes && isWriteOutcomeUnknown(error)) {
+          unknownCreateLockRef.current = session;
+          setDraft((prev) => ({ ...prev, password: "", inlinePrivateKey: "" }));
+          setUnknownCreate({ name: input.name, phase: "pending", matches: [] });
         } else {
           setActionError({ kind: "save", message: getErrorMessage(error) });
         }
@@ -611,6 +692,22 @@ export function NodeEditorDialog({
         setSaving(false);
       }
     }
+  };
+
+  // Reads only: a node carrying the submitted name is offered for editing, never assumed to be this submission.
+  const handleCheckUnknownCreate = async () => {
+    if (!unknownCreate || unknownCreate.phase === "reading" || !onListNodes) return;
+    const session = sessionRef.current;
+    const { name } = unknownCreate;
+    setUnknownCreate({ name, phase: "reading", matches: [] });
+    let next: UnknownCreate;
+    try {
+      const saved = await onListNodes();
+      next = { name, phase: "read", matches: saved.filter((node) => node.name === name) };
+    } catch {
+      next = { name, phase: "failed", matches: [] };
+    }
+    if (sessionRef.current === session) setUnknownCreate(next);
   };
 
   // 显式重新加载已保存的节点：成功后以其替换草稿与基线（含修订号），失败时保留草稿并可重试。
@@ -656,7 +753,10 @@ export function NodeEditorDialog({
   // 修订冲突未解决时不测试：已保存的设置此表单尚未见过，须先显式重新加载。
   const handleTestConnection = async () => {
     const session = sessionRef.current;
-    if (!draft.id || !onTestConnection || sessionLocked(session) || conflictLockRef.current === session) {
+    if (
+      !draft.id || !onTestConnection || sessionLocked(session) || conflictLockRef.current === session
+      || (connecting && (connecting.testing || dirty))
+    ) {
       return;
     }
     testingLockRef.current = session;
@@ -679,9 +779,13 @@ export function NodeEditorDialog({
   };
 
   return (
+    <>
     <FormDialog
       open={open}
-      onOpenChange={onOpenChange}
+      onOpenChange={(next) => {
+        if (next) onOpenChange(true);
+        else void requestLeave(() => onOpenChange(false));
+      }}
       onCloseAutoFocus={onCloseAutoFocus}
       size="lg"
       icon={<ServerCog className="size-5 text-primary" />}
@@ -691,7 +795,7 @@ export function NodeEditorDialog({
         : t('nodeEditor.descCreate')}
       saving={saving}
       lockWhileSaving
-      submitDisabled={testing || conflict !== null}
+      submitDisabled={testing || conflict !== null || createIsUnknown}
       onSubmit={handleSave}
       submitLabel={t('nodeEditor.submitLabel')}
       extraFooter={isEditing ? (
@@ -701,12 +805,12 @@ export function NodeEditorDialog({
             variant="outline"
             loading={testing}
             onClick={() => void handleTestConnection()}
-            disabled={busy || conflict !== null}
-            aria-describedby={connectionDirty ? "node-edit-test-dirty-hint" : undefined}
+            disabled={busy || conflict !== null || (connecting !== undefined && dirty)}
+            aria-describedby={showTestDirtyHint ? "node-edit-test-dirty-hint" : undefined}
           >
             {testing ? t('nodeEditor.testingConnection') : t('nodeEditor.testConnection')}
           </Button>
-          {connectionDirty ? (
+          {showTestDirtyHint ? (
             <p id="node-edit-test-dirty-hint" className="order-first basis-full text-xs text-muted-foreground sm:text-right">
               {t('nodeEditor.testConnectionDirtyHint')}
             </p>
@@ -714,6 +818,43 @@ export function NodeEditorDialog({
         </>
       ) : null}
     >
+      {notice}
+
+      {unknownCreate ? (
+        <div ref={unknownCreateRef} tabIndex={-1} className="outline-none">
+          <InlineAlert tone="warning">
+            <div className="space-y-2">
+              <p>{t('nodeEditor.createUnknown')}</p>
+              {unknownCreate.phase === "failed" ? <p className="font-medium">{t('nodeEditor.createUnknownFailed')}</p> : null}
+              {unknownCreate.phase === "read" ? (
+                <p className="font-medium">
+                  {unknownCreate.matches.length > 0
+                    ? t('nodeEditor.createUnknownFound')
+                    : t('nodeEditor.createUnknownMissing', { name: unknownCreate.name })}
+                </p>
+              ) : null}
+              {unknownCreate.matches.map((node) => (
+                <div key={node.id} className="flex flex-wrap items-center gap-2">
+                  <span className="[overflow-wrap:anywhere]">#{node.id} · {node.username}@{node.host} · {node.port}</span>
+                  <Button type="button" size="sm" onClick={() => onAdoptNode?.(node)}>
+                    {t('nodeEditor.createUnknownAdopt', { name: node.name })}
+                  </Button>
+                </div>
+              ))}
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                loading={unknownCreate.phase === "reading"}
+                onClick={() => void handleCheckUnknownCreate()}
+              >
+                {unknownCreate.phase === "reading" ? t('nodeEditor.createUnknownChecking') : t('nodeEditor.createUnknownCheck')}
+              </Button>
+            </div>
+          </InlineAlert>
+        </div>
+      ) : null}
+
       {conflict ? (
         <div ref={conflictRef} tabIndex={-1} className="outline-none">
           <InlineAlert tone="warning">
@@ -752,7 +893,7 @@ export function NodeEditorDialog({
         </div>
       ) : null}
 
-      <EditorSection legend={t('nodeEditor.sectionConnection')} disabled={saving || reloading}>
+      <EditorSection legend={t('nodeEditor.sectionConnection')} disabled={locked}>
         <div>
           <label htmlFor="node-edit-name" className={labelClass}>{t('nodeEditor.nodeName')}</label>
           <Input id="node-edit-name" placeholder={t('nodeEditor.namePlaceholder')}
@@ -762,7 +903,7 @@ export function NodeEditorDialog({
             onChange={(event) => {
               const newName = event.target.value;
               if (!isEditing && !backupDirManuallyEdited) {
-                updateDraft({ name: newName, backupDir: sanitizeForBackupDir(newName) }, "name", "backupDir");
+                updateDraft({ name: newName, backupDir: suggestBackupDir(newName) }, "name", "backupDir");
               } else {
                 updateDraft({ name: newName }, "name");
               }
@@ -777,10 +918,11 @@ export function NodeEditorDialog({
             <Input id="node-edit-host" placeholder="10.10.0.11"
               value={draft.host}
               aria-invalid={Boolean(fieldErrors.host)}
-              aria-describedby={describedBy(fieldErrors.host && "node-edit-host-error")}
+              aria-describedby={describedBy(fieldErrors.host && "node-edit-host-error", "node-edit-host-hint")}
               onChange={(event) => updateDraft({ host: event.target.value }, "host")}
             />
             <FieldError id="node-edit-host-error" message={fieldErrors.host} />
+            <p id="node-edit-host-hint" className={hintClass}>{t('nodeEditor.hostHint')}</p>
           </div>
           <div>
             <label htmlFor="node-edit-port" className={labelClass}>{t('nodeEditor.port')}</label>
@@ -797,10 +939,10 @@ export function NodeEditorDialog({
 
         <div>
           <label htmlFor="node-edit-username" className={labelClass}>{t('nodeEditor.sshUsername')}</label>
-          <Input id="node-edit-username" placeholder="root"
+          <Input id="node-edit-username" placeholder={t('nodeEditor.usernamePlaceholder')} autoComplete="off"
             value={draft.username}
             aria-invalid={Boolean(fieldErrors.username)}
-            aria-describedby={describedBy(fieldErrors.username && "node-edit-username-error")}
+            aria-describedby={describedBy(fieldErrors.username && "node-edit-username-error", "node-edit-username-hint")}
             onChange={(event) => {
               const newUsername = event.target.value;
               const isRoot = newUsername.trim() === "" || newUsername.trim() === "root";
@@ -808,29 +950,11 @@ export function NodeEditorDialog({
             }}
           />
           <FieldError id="node-edit-username-error" message={fieldErrors.username} />
+          <p id="node-edit-username-hint" className={hintClass}>{t('nodeEditor.usernameHint')}</p>
         </div>
-
-        {draft.username.trim() !== "" && draft.username.trim() !== "root" && (
-          <div className="flex items-start gap-2 text-sm">
-            <input
-              id="node-edit-use-sudo"
-              type="checkbox"
-              className="mt-0.5 size-4 shrink-0 accent-[hsl(var(--primary))]"
-              checked={draft.useSudo}
-              aria-describedby="node-edit-use-sudo-hint"
-              onChange={(event) =>
-                setDraft((prev) => ({ ...prev, useSudo: event.target.checked }))
-              }
-            />
-            <div className="min-w-0">
-              <label htmlFor="node-edit-use-sudo" className="font-medium">{t('nodeEditor.useSudo')}</label>
-              <p id="node-edit-use-sudo-hint" className="text-xs text-muted-foreground">{t('nodeEditor.useSudoHint')}</p>
-            </div>
-          </div>
-        )}
       </EditorSection>
 
-      <EditorSection legend={t('nodeEditor.sectionAuth')} disabled={saving || reloading}>
+      <EditorSection legend={t('nodeEditor.sectionAuth')} disabled={locked}>
         <div>
           <label htmlFor="node-edit-auth" className={labelClass}>{t('nodeEditor.authMethod')}</label>
           <Select id="node-edit-auth" containerClassName="w-full"
@@ -846,6 +970,16 @@ export function NodeEditorDialog({
 
         {draft.authType === "key" ? (
           <div>
+            {sshKeysError ? (
+              <InlineAlert tone="warning" className="mb-2">
+                <p>{t('nodeEditor.keysError')}</p>
+                {onReloadKeys ? (
+                  <Button type="button" size="sm" variant="outline" className="mt-2" loading={sshKeysLoading} onClick={onReloadKeys}>
+                    {t('nodeEditor.reloadKeys')}
+                  </Button>
+                ) : null}
+              </InlineAlert>
+            ) : null}
             <label htmlFor="node-edit-ssh-key" className={labelClass}>{t('nodeEditor.sshKey')}</label>
             <Select id="node-edit-ssh-key" containerClassName="w-full"
               value={draft.keyId}
@@ -857,7 +991,9 @@ export function NodeEditorDialog({
               onChange={(event) => updateDraft({ keyId: event.target.value }, "keyId", "inlinePrivateKey")}
             >
               <option value="">
-                {storedInlineKey ? t('nodeEditor.keepCurrentInlineKey') : t('nodeEditor.selectExistingKey')}
+                {storedInlineKey
+                  ? t('nodeEditor.keepCurrentInlineKey')
+                  : t(sshKeysLoading ? 'nodeEditor.keysLoading' : 'nodeEditor.selectExistingKey')}
               </option>
               {boundKeyMissing ? (
                 <option value={baseline.keyId}>{t('nodeEditor.boundKeyUnavailable')}</option>
@@ -877,13 +1013,22 @@ export function NodeEditorDialog({
                   </option>
                 );
               })}
-              <option value={NEW_KEY_OPTION}>{t('nodeEditor.newSshKey')}</option>
+              {keyOutcomeUnknown ? null : <option value={NEW_KEY_OPTION}>{t('nodeEditor.newSshKey')}</option>}
             </Select>
             <FieldError id="node-edit-ssh-key-error" message={fieldErrors.keyId} />
+            {keyOutcomeUnknown && !sshKeysError && onReloadKeys ? (
+              <Button type="button" size="sm" variant="outline" className="mt-2" loading={sshKeysLoading} onClick={onReloadKeys}>
+                {t('nodeEditor.reloadKeys')}
+              </Button>
+            ) : null}
+            {sshKeysLoaded && sshKeys.length === 0 && !sshKeysLoading && !sshKeysError && !keyOutcomeUnknown ? (
+              <p className={hintClass}>{t('nodeEditor.keysEmpty')}</p>
+            ) : null}
+            <p className={hintClass}>{t('nodeEditor.deployKeyHint')}</p>
             {selectedKeyWarning ? (
               <div id="node-edit-ssh-key-warning" className={warningClass}>
                 {selectedKeyWarning} {t("accessRecovery.keyImpact")}
-                {keyLink && !busy && <a className="ml-1 underline" href={keyLink}>{t("accessRecovery.leaveForKey")}</a>}
+                {keyLink && !busy && !connecting && <a className="ml-1 underline" href={keyLink}>{t("accessRecovery.leaveForKey")}</a>}
               </div>
             ) : null}
           </div>
@@ -949,7 +1094,36 @@ export function NodeEditorDialog({
         ) : null}
       </EditorSection>
 
-      <EditorSection legend={t('nodeEditor.sectionPaths')} disabled={saving || reloading}>
+      <details
+        open={moreOpen}
+        onToggle={(event) => setMoreOpen(event.currentTarget.open)}
+        className="border-t border-border/70 pt-3"
+      >
+        <summary className="cursor-pointer rounded-sm py-1 text-sm font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+          {t('nodeEditor.moreSettings')}
+          <span className="ml-2 text-xs font-normal text-muted-foreground">{t('nodeEditor.moreSettingsHint')}</span>
+        </summary>
+        <div className="mt-3 space-y-3">
+      {draft.username.trim() !== "" && draft.username.trim() !== "root" && (
+        <fieldset disabled={locked} className="flex min-w-0 items-start gap-2 text-sm">
+          <input
+            id="node-edit-use-sudo"
+            type="checkbox"
+            className="mt-0.5 size-4 shrink-0 accent-[hsl(var(--primary))]"
+            checked={draft.useSudo}
+            aria-describedby="node-edit-use-sudo-hint"
+            onChange={(event) =>
+              setDraft((prev) => ({ ...prev, useSudo: event.target.checked }))
+            }
+          />
+          <div className="min-w-0">
+            <label htmlFor="node-edit-use-sudo" className="font-medium">{t('nodeEditor.useSudo')}</label>
+            <p id="node-edit-use-sudo-hint" className="text-xs text-muted-foreground">{t('nodeEditor.useSudoHint')}</p>
+          </div>
+        </fieldset>
+      )}
+
+      <EditorSection legend={t('nodeEditor.sectionPaths')} disabled={locked}>
         <div>
           <label htmlFor="node-edit-base-path" className={labelClass}>{t('nodeEditor.basePath')}</label>
           <Input id="node-edit-base-path" placeholder="/"
@@ -1012,7 +1186,7 @@ export function NodeEditorDialog({
         </div>
       </EditorSection>
 
-      <EditorSection legend={t('nodeEditor.sectionSchedule')} disabled={saving || reloading}>
+      <EditorSection legend={t('nodeEditor.sectionSchedule')} disabled={locked}>
         <div>
           <label htmlFor="node-edit-tags" className={labelClass}>{t('nodeEditor.tags')}</label>
           <Input id="node-edit-tags" placeholder={t('nodeEditor.tagsPlaceholder')}
@@ -1058,7 +1232,11 @@ export function NodeEditorDialog({
           </Button>
         </div>
       </EditorSection>
+        </div>
+      </details>
     </FormDialog>
+    {discardDialog}
+    </>
   );
 }
 

@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import AnomalyTab from "./anomaly-tab";
 import type { AnomalyEvent } from "@/types/domain";
@@ -24,18 +24,8 @@ vi.mock("react-i18next", () => ({
   useTranslation: () => ({
     t: (key: string) => {
       const map: Record<string, string> = {
+        "anomaly.tab.title": "异常事件",
         "anomaly.tab.empty": "该节点尚无异常记录",
-        "anomaly.table.firedAt": "时间",
-        "anomaly.table.detector": "检测器",
-        "anomaly.table.metric": "指标",
-        "anomaly.table.severity": "严重度",
-        "anomaly.table.baselineObserved": "基线 → 观测",
-        "anomaly.table.extra": "附加",
-        "anomaly.table.alert": "告警",
-        "anomaly.detector.snapshot_diff": "快照差异",
-        "anomaly.severity.warning": "告警",
-        "anomaly.severity.critical": "严重",
-        "anomaly.extra.sigmaSuffix": "σ",
         "anomaly.errors.loadFailed": "加载异常事件失败",
         "common.loading": "加载中...",
       };
@@ -124,7 +114,7 @@ describe("AnomalyTab", () => {
     });
     expect(screen.getByText("snapshot_churn")).toBeInTheDocument();
     expect(screen.getByText("ransomware_pattern")).toBeInTheDocument();
-    expect(screen.getByText("3.14σ")).toBeInTheDocument();
+    expect(within(screen.getByRole("list", { name: "异常事件" })).getAllByRole("listitem")).toHaveLength(2);
   });
 
   it("skips loading when token is missing", () => {

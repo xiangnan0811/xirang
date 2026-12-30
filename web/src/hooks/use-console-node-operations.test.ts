@@ -2,6 +2,7 @@ import { act, renderHook } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { NewNodeInput, NewSSHKeyInput, NodeConnectionProbeOutcome, NodeRecord, NodeSaveResult, SSHKeyRecord } from "@/types/domain";
 import { ApiError, bumpAuthSessionGeneration } from "@/lib/api/core";
+import { InlineKeyOutcomeUnknownError } from "@/lib/write-outcome";
 import { useNodeOperations } from "./use-console-node-operations";
 import { toast } from "@/components/ui/toast-sonner";
 
@@ -133,8 +134,6 @@ function renderOperations() {
     token: "token-1",
     demoModeEnabled: false,
     nodes: [],
-    policies: [],
-    tasks: [],
     setNodes,
     setTasks,
     setAlerts,
@@ -295,6 +294,27 @@ describe("useNodeOperations inline key lifetime", () => {
     expect(setSSHKeys).toHaveBeenCalledTimes(1);
     expect(markInventoryMutated).toHaveBeenCalledTimes(2);
     expect(setNodes).toHaveBeenCalledTimes(1);
+  });
+
+  it("内联私钥只随密钥创建发送一次，节点请求只带引用", async () => {
+    apiClientMock.createSSHKey.mockResolvedValue(createdKey);
+    apiClientMock.createNode.mockResolvedValue(nodeRecord);
+    const { result } = renderOperations();
+    await act(async () => { await result.current.createNode(inlineInput, () => true); });
+    expect(apiClientMock.createSSHKey).toHaveBeenCalledExactlyOnceWith("token-1", expect.objectContaining({
+      privateKey: inlineInput.inlinePrivateKey,
+    }));
+    expect(JSON.stringify(apiClientMock.createNode.mock.calls[0])).not.toMatch(/PRIVATE KEY|inline/);
+  });
+
+  it("内联密钥的创建结果未知时以专用错误结束，明确拒绝时保留原错误", async () => {
+    const { result } = renderOperations();
+    apiClientMock.createSSHKey.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    await expect(act(() => result.current.createNode(inlineInput, () => true))).rejects.toBeInstanceOf(InlineKeyOutcomeUnknownError);
+    const refusal = new ApiError(400, "invalid private key");
+    apiClientMock.createSSHKey.mockRejectedValueOnce(refusal);
+    await expect(act(() => result.current.createNode(inlineInput, () => true))).rejects.toBe(refusal);
+    expect(apiClientMock.createNode).not.toHaveBeenCalled();
   });
 
   it("节点写入失败后可以用已创建的密钥重试", async () => {
@@ -1353,15 +1373,70 @@ describe("useNodeOperations connection test reconciliation", () => {
     expect(setWarning).not.toHaveBeenCalled();
   });
 
-  it("reports a failure that still owns the node through the shared write error", async () => {
-    apiClientMock.testNodeConnection.mockRejectedValue(new Error("probe failed"));
-    const { result, handleWriteApiError, refreshNodes } = renderOperations();
+  it("rejects an active probe failure without publishing it to the shared warning", async () => {
+    const failure = new ApiError(500, "probe failed");
+    apiClientMock.testNodeConnection
+      .mockRejectedValueOnce(failure)
+      .mockResolvedValueOnce({ ok: true, message: "连接成功", probeToken: TOKEN_A });
+    apiClientMock.getNode.mockResolvedValue({ ...nodeRecord, status: "online", probeToken: TOKEN_A });
+    const { result, handleWriteApiError, setWarning, refreshNodes } = renderOperations();
 
-    await expect(act(async () => {
-      await result.current.testNodeConnection(9);
-    })).rejects.toThrow("probe failed");
+    let caught: unknown;
+    await act(async () => {
+      caught = await result.current.testNodeConnection(9).catch((error: unknown) => error);
+    });
 
-    expect(handleWriteApiError).toHaveBeenCalledTimes(1);
+    expect(caught).toBe(failure);
+    expect(handleWriteApiError).not.toHaveBeenCalled();
+    expect(setWarning).not.toHaveBeenCalled();
     expect(refreshNodes).not.toHaveBeenCalled();
+
+    let retest: NodeConnectionProbeOutcome | undefined;
+    await act(async () => {
+      retest = await result.current.testNodeConnection(9);
+    });
+
+    expect(retest).toEqual({ ok: true, message: "连接成功", probeToken: TOKEN_A });
+    expect(handleWriteApiError).not.toHaveBeenCalled();
+    expect(setWarning).not.toHaveBeenCalled();
+    expect(refreshNodes).toHaveBeenCalledTimes(1);
+  });
+
+  it("isolates a late 500 failure after retest and keeps separate nodes independent without warning", async () => {
+    const olderNode9 = createDeferred<unknown>();
+    const node10Failure = new ApiError(500, "node 10 failed");
+    apiClientMock.testNodeConnection
+      .mockReturnValueOnce(olderNode9.promise)
+      .mockResolvedValueOnce({ ok: true, message: "连接成功", probeToken: TOKEN_B })
+      .mockRejectedValueOnce(node10Failure);
+    apiClientMock.getNode.mockResolvedValue({ ...nodeRecord, probeToken: TOKEN_B });
+    const { result, handleWriteApiError, setWarning, refreshNodes } = renderOperations();
+
+    let pendingOld!: Promise<NodeConnectionProbeOutcome>;
+    act(() => {
+      pendingOld = result.current.testNodeConnection(9);
+    });
+
+    let newer: NodeConnectionProbeOutcome | undefined;
+    await act(async () => {
+      newer = await result.current.testNodeConnection(9);
+    });
+    let late: NodeConnectionProbeOutcome | undefined;
+    await act(async () => {
+      olderNode9.reject(new ApiError(500, "late node 9 failed"));
+      late = await pendingOld;
+    });
+
+    let node10Error: unknown;
+    await act(async () => {
+      node10Error = await result.current.testNodeConnection(10).catch((error: unknown) => error);
+    });
+
+    expect(newer).toEqual({ ok: true, message: "连接成功", probeToken: TOKEN_B });
+    expect(late).toEqual(superseded);
+    expect(node10Error).toBe(node10Failure);
+    expect(handleWriteApiError).not.toHaveBeenCalled();
+    expect(setWarning).not.toHaveBeenCalled();
+    expect(refreshNodes).toHaveBeenCalledTimes(1);
   });
 });

@@ -15,9 +15,12 @@ import {
 import { Button } from "@/components/ui/button";
 import { DataSurface, DataSurfaceContent, DataSurfaceHeader } from "@/components/ui/data-surface";
 import { EmptyState } from "@/components/ui/empty-state";
+import { HorizontalScrollRegion } from "@/components/ui/horizontal-scroll-region";
 import { InventoryRetryAlert } from "@/components/ui/inventory-retry-alert";
 import { LoadingState } from "@/components/ui/loading-state";
 import { formatTaskDuration, formatTime } from "@/lib/date-utils";
+import { currentFailureLogsHref } from "@/pages/overview-page.failures.utils";
+import { currentTaskStatus, linkedWriteRefusal } from "@/pages/tasks-page.utils";
 import type { TaskRecord, TaskStatus } from "@/types/domain";
 
 export type OverviewRecentTasksProps = {
@@ -26,12 +29,6 @@ export type OverviewRecentTasksProps = {
   loading: boolean;
   error?: string | null;
   onRetry?: () => void;
-  /**
-   * Side-by-side with Health Events. Compact column styling applies only from the
-   * xl breakpoint, where the overview grid places both panels in one row; below xl
-   * the stacked table keeps the full six-column layout.
-   */
-  compact?: boolean;
 };
 
 type TaskStatusVisual = {
@@ -70,7 +67,7 @@ const TASK_STATUS_VISUALS: Record<TaskStatus, TaskStatusVisual> = {
     Icon: Clock,
     iconClass: "text-muted-foreground",
     textClass: "text-muted-foreground",
-    labelKey: "overview.taskStatusQueued",
+    labelKey: "overview.taskStatusPending",
   },
   canceled: {
     Icon: Ban,
@@ -98,17 +95,10 @@ export function OverviewRecentTasks({
   loading,
   error,
   onRetry,
-  compact = false,
 }: OverviewRecentTasksProps) {
   const { t } = useTranslation();
   const isInitialLoading = loading && tasks.length === 0 && !error;
   const isRefreshing = loading && tasks.length > 0;
-  // xl-only compact geometry; must match the overview grid breakpoint.
-  const firstPad = compact ? "px-4 xl:pr-2.5" : "px-4";
-  const middlePad = compact ? "px-4 xl:px-2.5" : "px-4";
-  // The hidden Next Run cell stays in the DOM, so `last:` never matches; keep pr-4 directly.
-  const completedCell = compact ? "px-4 xl:pl-2.5 xl:pr-4 xl:text-right" : "px-4";
-  const nextRunVisibility = compact ? "xl:hidden" : "";
 
   return (
     <DataSurface className="flex h-full flex-col">
@@ -158,35 +148,31 @@ export function OverviewRecentTasks({
             className="rounded-none border-0 bg-transparent py-8 shadow-none dark:border-0"
           />
         ) : tasks.length > 0 ? (
-          <div
-            role="region"
-            // Keyboard focus enables native horizontal scrolling.
-            // eslint-disable-next-line jsx-a11y/no-noninteractive-tabindex
-            tabIndex={0}
+          <HorizontalScrollRegion
             aria-label={t("overview.recentTasks")}
-            className="overflow-x-auto focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+            hintClassName="mb-0 border-b border-border/50 px-4 py-1.5"
           >
             <table className="w-full text-left text-sm">
               <thead className="border-b border-border bg-secondary/40 text-mini uppercase tracking-wide text-muted-foreground">
                 <tr>
-                  <th scope="col" className={`${firstPad} py-2 font-medium whitespace-nowrap`}>
+                  <th scope="col" className="px-4 py-2 font-medium whitespace-nowrap">
                     {t("overview.tableSyncStatus")}
                   </th>
-                  <th scope="col" className={`${middlePad} py-2 font-medium whitespace-nowrap`}>
+                  <th scope="col" className="px-4 py-2 font-medium whitespace-nowrap">
                     {t("overview.tableTaskName")}
                   </th>
-                  <th scope="col" className={`${middlePad} py-2 font-medium whitespace-nowrap`}>
+                  <th scope="col" className="px-4 py-2 font-medium whitespace-nowrap">
                     {t("overview.tableNodeName")}
                   </th>
-                  <th scope="col" className={`${middlePad} py-2 font-medium whitespace-nowrap`}>
+                  <th scope="col" className="px-4 py-2 font-medium whitespace-nowrap">
                     {t("overview.tableDuration")}
                   </th>
-                  <th scope="col" className={`${completedCell} py-2 font-medium whitespace-nowrap`}>
+                  <th scope="col" className="px-4 py-2 font-medium whitespace-nowrap">
                     {t("overview.tableCompletedAt")}
                   </th>
                   <th
                     scope="col"
-                    className={`${nextRunVisibility} px-4 py-2 font-medium text-right whitespace-nowrap`}
+                    className="px-4 py-2 font-medium text-right whitespace-nowrap"
                   >
                     {t("overview.tableNextRun")}
                   </th>
@@ -194,7 +180,10 @@ export function OverviewRecentTasks({
               </thead>
               <tbody className="divide-y divide-border">
                 {recentTasks.map((task) => {
-                  const visual = TASK_STATUS_VISUALS[task.status] ?? TASK_STATUS_VISUALS.pending;
+                  const isActiveQueued = task.hasActiveRun === true && task.activeRunStatus === "pending";
+                  const visual = isActiveQueued
+                    ? { ...TASK_STATUS_VISUALS.pending, labelKey: "overview.taskStatusQueued" }
+                    : (TASK_STATUS_VISUALS[task.status] ?? TASK_STATUS_VISUALS.pending);
                   const StatusIcon = visual.Icon;
                   const statusLabel = t(visual.labelKey);
                   const finishedDisplay =
@@ -207,16 +196,35 @@ export function OverviewRecentTasks({
                       : "—";
                   const durationDisplay = formatTaskDuration(task.lastDurationMs);
                   const taskTitle = task.name || task.policyName;
+                  const isCurrentFailure =
+                    task.status === "failed"
+                    && task.archived !== true
+                    && currentTaskStatus(task) === "failed"
+                    && !linkedWriteRefusal(task);
 
                   return (
                     <tr key={task.id} className="hover:bg-muted/30 transition-colors">
-                      <td className={`${firstPad} py-2.5 whitespace-nowrap`}>
-                        <span className={`inline-flex items-center gap-1.5 whitespace-nowrap ${visual.iconClass}`}>
-                          <StatusIcon className="size-3.5 shrink-0" aria-hidden />
-                          <span className={visual.textClass}>{statusLabel}</span>
-                        </span>
+                      <td className="px-4 py-2.5 whitespace-nowrap">
+                        {isCurrentFailure ? (
+                          <Link
+                            to={currentFailureLogsHref(task)}
+                            title={t("overview.failures.viewLogs")}
+                            className={`inline-flex items-center gap-1.5 rounded-sm whitespace-nowrap hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 ${visual.iconClass}`}
+                          >
+                            <StatusIcon className="size-3.5 shrink-0" aria-hidden />
+                            <span className={visual.textClass}>{statusLabel}</span>
+                            <span className="sr-only">
+                              {t("overview.failures.statusViewLogsSuffix", { id: task.id, name: taskTitle })}
+                            </span>
+                          </Link>
+                        ) : (
+                          <span className={`inline-flex items-center gap-1.5 whitespace-nowrap ${visual.iconClass}`}>
+                            <StatusIcon className="size-3.5 shrink-0" aria-hidden />
+                            <span className={visual.textClass}>{statusLabel}</span>
+                          </span>
+                        )}
                       </td>
-                      <td className={`${middlePad} py-2.5 max-w-[240px] ${compact ? "xl:max-w-[164px]" : ""}`}>
+                      <td className="max-w-[240px] px-4 py-2.5">
                         <Link
                           to={`/app/logs?task=${task.id}`}
                           title={taskTitle}
@@ -226,21 +234,21 @@ export function OverviewRecentTasks({
                         </Link>
                       </td>
                       <td
-                        className={`${middlePad} ${compact ? "xl:max-w-[116px]" : ""} py-2.5 font-medium text-foreground whitespace-nowrap`}
+                        className="px-4 py-2.5 font-medium text-foreground whitespace-nowrap"
                         title={task.nodeName}
                       >
-                        <span className={compact ? "xl:block xl:truncate" : undefined}>{task.nodeName}</span>
+                        <span>{task.nodeName}</span>
                       </td>
-                      <td className={`${middlePad} py-2.5 font-mono text-xs tabular-nums text-muted-foreground whitespace-nowrap`}>
+                      <td className="px-4 py-2.5 font-mono text-xs tabular-nums text-muted-foreground whitespace-nowrap">
                         {durationDisplay}
                       </td>
                       <td
-                        className={`${completedCell} py-2.5 text-xs tabular-nums text-muted-foreground whitespace-nowrap`}
+                        className="px-4 py-2.5 text-xs tabular-nums text-muted-foreground whitespace-nowrap"
                       >
                         {finishedDisplay}
                       </td>
                       <td
-                        className={`${nextRunVisibility} px-4 py-2.5 text-right text-xs tabular-nums text-muted-foreground whitespace-nowrap`}
+                        className="px-4 py-2.5 text-right text-xs tabular-nums text-muted-foreground whitespace-nowrap"
                       >
                         {nextRunDisplay}
                       </td>
@@ -249,7 +257,7 @@ export function OverviewRecentTasks({
                 })}
               </tbody>
             </table>
-          </div>
+          </HorizontalScrollRegion>
         ) : null}
       </DataSurfaceContent>
     </DataSurface>

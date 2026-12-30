@@ -87,13 +87,15 @@ describe("ReportsPage", () => {
   it("renders workbench header and defaults to the SLA tab panel", async () => {
     renderReportsPage();
 
-    expect(
-      screen.getByRole("heading", { name: "报告工作台" })
-    ).toBeInTheDocument();
+    const heading = screen.getByRole("heading", { level: 1, name: "报告" });
+    expect(heading).toBeInTheDocument();
     expect(screen.getAllByRole("heading", { level: 1 })).toHaveLength(1);
-    expect(
-      screen.getByRole("tablist", { name: "报告视图" })
-    ).toBeInTheDocument();
+    const tablist = screen.getByRole("tablist", { name: "报告视图" });
+    expect(tablist).toBeInTheDocument();
+    expect(heading.closest("header")?.contains(tablist)).toBe(false);
+    expect(heading.compareDocumentPosition(tablist) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0);
+    expect(screen.getAllByText("SLA 报告")).toHaveLength(1);
+    expect(screen.getAllByText("SLO 目标")).toHaveLength(1);
     expect(screen.getByRole("tab", { name: "SLA 报告" })).toHaveAttribute(
       "aria-selected",
       "true"
@@ -103,6 +105,83 @@ describe("ReportsPage", () => {
     ).toBeInTheDocument();
     expect(await screen.findByText("暂无报告配置")).toBeInTheDocument();
     expect(screen.getByText("SLA 报告配置")).toBeInTheDocument();
+  });
+
+  it("uses destructive tone for report config delete confirmation", async () => {
+    listConfigs.mockResolvedValue([{ id: 1, name: "Daily backup", scopeType: "all", scopeValue: "", period: "weekly", cron: "0 8 * * 1", integrationIds: [], enabled: true }]);
+    const user = userEvent.setup();
+    renderReportsPage();
+    await screen.findByText("Daily backup");
+    await user.click(screen.getByRole("button", { name: i18n.t("reports.deleteConfig") }));
+    expect(confirm).toHaveBeenCalledWith(expect.objectContaining({
+      title: i18n.t("reports.deleteConfirm"),
+      description: i18n.t("reports.deleteConfirmDesc"),
+      tone: "destructive",
+    }));
+  });
+
+  it("moves focus to the add-config fallback after an awaited delete removes the card", async () => {
+    listConfigs.mockResolvedValue([{ id: 1, name: "Daily backup", scopeType: "all", scopeValue: "", period: "weekly", cron: "0 8 * * 1", integrationIds: [], enabled: true }]);
+    let resolveDelete!: () => void;
+    deleteConfig.mockImplementationOnce(() => new Promise<void>((resolve) => { resolveDelete = resolve; }));
+    const user = userEvent.setup();
+    renderReportsPage();
+
+    await screen.findByText("Daily backup");
+    const deleteButton = screen.getByRole("button", { name: i18n.t("reports.deleteConfig") });
+    await user.click(deleteButton);
+    await waitFor(() => expect(deleteConfig).toHaveBeenCalledWith("test-token", 1));
+
+    // Simulate useConfirm having already restored focus to the delete button before the HTTP reply arrives.
+    deleteButton.focus();
+    await act(async () => {
+      resolveDelete();
+    });
+
+    await waitFor(() => expect(screen.queryByText("Daily backup")).not.toBeInTheDocument());
+    await waitFor(() => expect(screen.getByRole("button", { name: i18n.t("reports.addConfig") })).toHaveFocus());
+  });
+
+  it("moves focus to the add-config fallback when a failed delete hides the card actions", async () => {
+    listConfigs.mockResolvedValue([{ id: 1, name: "Daily backup", scopeType: "all", scopeValue: "", period: "weekly", cron: "0 8 * * 1", integrationIds: [], enabled: true }]);
+    let rejectDelete!: (error: Error) => void;
+    deleteConfig.mockImplementationOnce(() => new Promise<void>((_, reject) => { rejectDelete = reject; }));
+    const user = userEvent.setup();
+    renderReportsPage();
+
+    await screen.findByText("Daily backup");
+    const deleteButton = screen.getByRole("button", { name: i18n.t("reports.deleteConfig") });
+    await user.click(deleteButton);
+    await waitFor(() => expect(deleteConfig).toHaveBeenCalledWith("test-token", 1));
+
+    deleteButton.focus();
+    await act(async () => {
+      rejectDelete(new Error("unknown"));
+    });
+
+    await waitFor(() => expect(screen.queryByRole("button", { name: i18n.t("reports.deleteConfig") })).not.toBeInTheDocument());
+    await waitFor(() => expect(screen.getByRole("button", { name: i18n.t("reports.addConfig") })).toHaveFocus());
+  });
+
+  it("does not steal focus after delete completes if the user already focused another control", async () => {
+    listConfigs.mockResolvedValue([{ id: 1, name: "Daily backup", scopeType: "all", scopeValue: "", period: "weekly", cron: "0 8 * * 1", integrationIds: [], enabled: true }]);
+    let resolveDelete!: () => void;
+    deleteConfig.mockImplementationOnce(() => new Promise<void>((resolve) => { resolveDelete = resolve; }));
+    const user = userEvent.setup();
+    renderReportsPage();
+
+    await screen.findByText("Daily backup");
+    await user.click(screen.getByRole("button", { name: i18n.t("reports.deleteConfig") }));
+    await waitFor(() => expect(deleteConfig).toHaveBeenCalledWith("test-token", 1));
+
+    const refreshButton = screen.getByRole("button", { name: i18n.t("common.refresh") });
+    refreshButton.focus();
+    await act(async () => {
+      resolveDelete();
+    });
+
+    await waitFor(() => expect(screen.queryByText("Daily backup")).not.toBeInTheDocument());
+    expect(refreshButton).toHaveFocus();
   });
 
   it("retries a failed configuration read without showing an empty state", async () => {
@@ -437,6 +516,55 @@ describe("ReportsPage", () => {
       expect(within(rtoGroup).getByText(i18n.t("reports.recoveryObjectives.notAssessed"))).toBeInTheDocument();
       expect(within(rtoGroup).queryByText(i18n.t("reports.recoveryObjectives.compliant"))).not.toBeInTheDocument();
       expect(within(rtoGroup).queryByText(i18n.t("reports.recoveryObjectives.insufficientEvidence"))).not.toBeInTheDocument();
+    });
+
+    async function openHistory(report: Partial<Report>, config: Partial<ReportConfig> = {}) {
+      listConfigs.mockResolvedValueOnce([{ ...mockConfig, ...config }]);
+      listReports.mockResolvedValueOnce([createMockReport(report)]);
+      const user = userEvent.setup();
+      renderReportsPage();
+      await screen.findByText(mockConfig.name);
+      await user.click(screen.getByRole("button", { name: i18n.t("reports.historyReports") }));
+      const row = await screen.findByRole("button", { name: /2026-03/ });
+      await user.click(row);
+      return row;
+    }
+
+    it.each([
+      ["zh", "成功 19/20", "平均耗时 1200 ms", "成功率 95.0%", "标签：prod"],
+      ["en", "19/20 succeeded", "Avg duration 1200 ms", "95.0% success", "Tag: prod"],
+    ])("fills run counts, duration and tag into the %s copy", async (language, runs, duration, rate, tag) => {
+      await i18n.changeLanguage(language);
+      const row = await openHistory({}, { scopeType: "tag", scopeValue: "prod" });
+      for (const text of [runs, duration, rate]) expect(row).toHaveTextContent(text);
+      expect(screen.getByText(new RegExp(tag))).toBeInTheDocument();
+      // One failed run without details is not "no failures".
+      expect(screen.queryByText(i18n.t("reports.noFailures"))).not.toBeInTheDocument();
+      expect(screen.getByText(i18n.t("reports.failuresNotListed", { count: 1 }))).toBeInTheDocument();
+    });
+
+    it("reports no sample for zero runs instead of a rate or duration", async () => {
+      const row = await openHistory({ totalRuns: 0, successRuns: 0, failedRuns: 0, successRate: 0, avgDurationMs: 0 });
+      expect(row).toHaveTextContent("成功 0/0");
+      expect(row).toHaveTextContent("成功率无样本");
+      expect(row).toHaveTextContent("平均耗时无样本");
+      expect(row).not.toHaveTextContent("0 ms");
+      expect(screen.getByText("暂无失败记录")).toBeInTheDocument();
+    });
+
+    it("keeps a measured 0 ms average when there were runs", async () => {
+      const row = await openHistory({ totalRuns: 2, successRuns: 2, failedRuns: 0, successRate: 100, avgDurationMs: 0 });
+      expect(row).toHaveTextContent("平均耗时 0 ms");
+    });
+
+    it("shows missing or contradictory figures as unknown, not as zero or no failures", async () => {
+      const row = await openHistory({ totalRuns: null, successRuns: null, failedRuns: null, successRate: null, avgDurationMs: null, topFailures: null });
+      expect(row).toHaveTextContent("成功 未知/未知");
+      expect(row).toHaveTextContent("成功率未知");
+      expect(row).toHaveTextContent("平均耗时未知");
+      expect(screen.getByText("失败明细未知，不能据此判断没有失败。")).toBeInTheDocument();
+      cleanup();
+      expect(await openHistory({ totalRuns: 2, successRuns: 5, topFailures: [] })).toHaveTextContent("成功 未知/未知");
     });
   });
 });

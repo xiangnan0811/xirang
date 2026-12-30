@@ -1,12 +1,14 @@
 import { useRef, useState, type KeyboardEvent } from "react";
-import { Link, NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
+import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 
-import { Button } from "@/components/ui/button";
 import { PageHero } from "@/components/ui/page-hero";
+import { pageTabClass } from "@/components/ui/page-tab";
 import { useAuth } from "@/context/auth-context.hooks";
+import { isAuthTransitionActive } from "@/lib/api/core";
 import { canAccessBackupData, getBackupActivePage } from "@/lib/backup-navigation";
 import { cn } from "@/lib/utils";
+import { NewBackupTaskLink } from "@/pages/tasks-page.hero";
 
 import "./backups-page.css";
 
@@ -20,12 +22,16 @@ export function BackupsPage() {
   const { t } = useTranslation();
   const location = useLocation();
   const navigate = useNavigate();
-  const { role } = useAuth();
+  const { token, role, authTransitioning } = useAuth();
   const tabRefs = useRef<Array<HTMLAnchorElement | null>>([]);
   const routeActivePage = getBackupActivePage(location.pathname);
   const [lastDataSearch, setLastDataSearch] = useState(() =>
     routeActivePage === "data" ? location.search : "",
   );
+  const canConfigureTasks = Boolean(token)
+    && !authTransitioning
+    && !isAuthTransitionActive()
+    && (role === "admin" || role === "operator");
   const visibleTabs = canAccessBackupData(role)
     ? routeTabs
     : routeTabs.filter((tab) => tab.page !== "data");
@@ -57,22 +63,31 @@ export function BackupsPage() {
   };
 
   return (
-    <div className="animate-fade-in flex min-h-0 flex-col gap-5">
+    <div className={cn("animate-fade-in flex min-h-0 flex-col gap-5", activePage === "data" && "max-sm:gap-1")}>
+      {/* On a phone the Files tab gives this height to file rows; Overview still offers a new task. */}
       <PageHero
+        className={activePage === "data" ? "max-sm:sr-only" : undefined}
         title={t("backups.pageTitle")}
         subtitle={t("backups.pageDesc")}
         actions={
-          <Button variant="outline" className="touch-target h-auto min-h-11 max-w-full whitespace-normal text-left lg:min-h-9" asChild>
-            <Link to="/app/tasks">{t("backups.newBackup")}</Link>
-          </Button>
+          canConfigureTasks ? (
+            <NewBackupTaskLink
+              variant="outline"
+              size="default"
+              className={cn(
+                "touch-target h-auto min-h-11 max-w-full whitespace-normal text-left lg:min-h-9",
+                activePage === "data" && "max-sm:hidden",
+              )}
+            />
+          ) : undefined
         }
       />
 
-      <div className="overflow-x-auto">
+      <div className="overflow-x-auto border-b border-border">
         <div
           role="tablist"
           aria-label={t("backups.tabsAriaLabel")}
-          className="inline-flex min-h-11 min-w-max items-center gap-1 rounded-lg border border-border bg-background/70 p-1"
+          className="inline-flex min-h-11 min-w-max items-center gap-1"
         >
           {visibleTabs.map((tab, index) => {
             const selected = activePage === tab.page;
@@ -89,14 +104,9 @@ export function BackupsPage() {
                 aria-controls={`backups-${tab.page}-panel`}
                 tabIndex={selected ? 0 : -1}
                 onKeyDown={(event) => handleTabKeyDown(event, index)}
-                className={cn(
-                  "inline-flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-md px-3 text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2",
-                  selected
-                    ? "bg-primary text-primary-foreground shadow-sm"
-                    : "text-muted-foreground hover:bg-muted hover:text-foreground",
-                )}
+                className={cn(pageTabClass(selected), "min-h-11 min-w-11 shrink-0")}
               >
-                {t(tab.labelKey)}
+                {t(tab.page === "recovery" && role === "admin" ? "backups.tabs.recoveryAdmin" : tab.labelKey)}
               </NavLink>
             );
           })}

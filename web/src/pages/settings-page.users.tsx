@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Shield, UserPlus, Users } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -10,6 +10,11 @@ import { toast } from "@/components/ui/toast-sonner";
 import { useConfirm } from "@/hooks/use-confirm";
 import { useAuth } from "@/context/auth-context.hooks";
 import { apiClient } from "@/lib/api/client";
+import {
+  getAuthIdentitySnapshot,
+  getAuthSessionGeneration,
+  isAuthTransitionActive,
+} from "@/lib/api/core";
 import { getErrorMessage } from "@/lib/utils";
 import type { UserRecord } from "@/types/domain";
 
@@ -47,21 +52,49 @@ function UsersTabContent() {
   const [passwordDrafts, setPasswordDrafts] = useState<Record<number, string>>({});
   const [savingUserMap, setSavingUserMap] = useState<Record<number, boolean>>({});
   const [deletingUserMap, setDeletingUserMap] = useState<Record<number, boolean>>({});
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const captureSession = () => {
+    if (!token || isAuthTransitionActive()) return null;
+    const snapshot = getAuthIdentitySnapshot();
+    if (snapshot.token !== token || snapshot.role !== "admin") return null;
+    const generation = getAuthSessionGeneration();
+    return () => {
+      if (!mountedRef.current || isAuthTransitionActive() || getAuthSessionGeneration() !== generation) {
+        return false;
+      }
+      const current = getAuthIdentitySnapshot();
+      return current.token === token && current.role === "admin";
+    };
+  };
 
   useEffect(() => {
     if (!token) return;
+    const generation = getAuthSessionGeneration();
+    const isCurrent = () => {
+      if (isAuthTransitionActive() || getAuthSessionGeneration() !== generation) return false;
+      const current = getAuthIdentitySnapshot();
+      return current.token === token && current.role === "admin";
+    };
     let cancelled = false;
     apiClient.getUsers(token)
       .then((rows) => {
-        if (cancelled) return;
+        if (cancelled || !isCurrent()) return;
         setUsers(rows);
         setRoleDrafts(Object.fromEntries(rows.map((item) => [item.id, item.role])));
       })
       .catch((error: unknown) => {
-        if (!cancelled) toast.error(t("users.loadFailed", { error: getErrorMessage(error) }));
+        if (!cancelled && isCurrent()) toast.error(t("users.loadFailed", { error: getErrorMessage(error) }));
       })
       .finally(() => {
-        if (!cancelled) setLoadingUsers(false);
+        if (!cancelled && isCurrent()) setLoadingUsers(false);
       });
     return () => { cancelled = true; };
   }, [t, token]);
@@ -84,6 +117,9 @@ function UsersTabContent() {
       return;
     }
 
+    const isCurrent = captureSession();
+    if (!isCurrent) return;
+
     setCreatingUser(true);
     try {
       const created = await apiClient.createUser(token, {
@@ -91,6 +127,7 @@ function UsersTabContent() {
         password: newUserPassword,
         role: newUserRole,
       });
+      if (!isCurrent()) return;
       setUsers((prev) => [...prev, created]);
       setRoleDrafts((prev) => ({ ...prev, [created.id]: created.role }));
       setPasswordDrafts((prev) => ({ ...prev, [created.id]: "" }));
@@ -99,9 +136,9 @@ function UsersTabContent() {
       setNewUserRole("operator");
       toast.success(t("users.createSuccess"));
     } catch (error) {
-      toast.error(t("users.createFailed", { error: getErrorMessage(error) }));
+      if (isCurrent()) toast.error(t("users.createFailed", { error: getErrorMessage(error) }));
     } finally {
-      setCreatingUser(false);
+      if (isCurrent()) setCreatingUser(false);
     }
   };
 
@@ -110,8 +147,33 @@ function UsersTabContent() {
       toast.error(t("users.errorNotLoggedIn"));
       return;
     }
-    const roleValue = roleDrafts[target.id] ?? target.role;
+    const isCurrent = captureSession();
+    if (!isCurrent) return;
+
+    const isSelf = userId === target.id;
+    const roleValue = isSelf ? target.role : (roleDrafts[target.id] ?? target.role);
     const passwordValue = (passwordDrafts[target.id] ?? "").trim();
+
+    if (roleValue !== target.role) {
+      const confirmed = await confirm({
+        title: t("settings.users.confirmRoleChangeTitle"),
+        description: t(
+          passwordValue
+            ? "settings.users.confirmRoleChangeWithPasswordDesc"
+            : "settings.users.confirmRoleChangeDesc",
+          {
+            username: target.username,
+            id: target.id,
+            fromRole: roleLabel(target.role),
+            toRole: roleLabel(roleValue),
+          },
+        ),
+        confirmText: t("settings.users.confirmRoleChangeAction"),
+        cancelText: t("common.cancel"),
+        tone: roleValue === "admin" || target.role === "admin" ? "destructive" : undefined,
+      });
+      if (!confirmed || !isCurrent()) return;
+    }
 
     setSavingUserMap((prev) => ({ ...prev, [target.id]: true }));
     try {
@@ -119,6 +181,7 @@ function UsersTabContent() {
         role: roleValue,
         password: passwordValue || undefined,
       });
+      if (!isCurrent()) return;
       setUsers((prev) =>
         prev.map((item) => (item.id === target.id ? updated : item)),
       );
@@ -126,9 +189,9 @@ function UsersTabContent() {
       setPasswordDrafts((prev) => ({ ...prev, [target.id]: "" }));
       toast.success(t("users.updateSuccess"));
     } catch (error) {
-      toast.error(t("users.updateFailed", { error: getErrorMessage(error) }));
+      if (isCurrent()) toast.error(t("users.updateFailed", { error: getErrorMessage(error) }));
     } finally {
-      setSavingUserMap((prev) => ({ ...prev, [target.id]: false }));
+      if (isCurrent()) setSavingUserMap((prev) => ({ ...prev, [target.id]: false }));
     }
   };
 
@@ -137,38 +200,41 @@ function UsersTabContent() {
       toast.error(t("users.errorNotLoggedIn"));
       return;
     }
+    const isCurrent = captureSession();
+    if (!isCurrent) return;
 
     const confirmed = await confirm({
       title: t("users.confirmDeleteTitle"),
       description: t("users.confirmDeleteDesc", { username: target.username }),
       confirmText: t("common.delete"),
       cancelText: t("common.cancel"),
+      tone: "destructive",
     });
-    if (!confirmed) return;
+    if (!confirmed || !isCurrent()) return;
 
     setDeletingUserMap((prev) => ({ ...prev, [target.id]: true }));
     try {
       await apiClient.deleteUser(token, target.id);
+      if (!isCurrent()) return;
       setUsers((prev) => prev.filter((item) => item.id !== target.id));
       toast.success(t("users.deleteSuccess"));
     } catch (error) {
-      toast.error(t("users.deleteFailed", { error: getErrorMessage(error) }));
+      if (isCurrent()) toast.error(t("users.deleteFailed", { error: getErrorMessage(error) }));
     } finally {
-      setDeletingUserMap((prev) => ({ ...prev, [target.id]: false }));
+      if (isCurrent()) setDeletingUserMap((prev) => ({ ...prev, [target.id]: false }));
     }
   };
 
   return (
     <div className="space-y-6 max-w-4xl">
       <h2 className="text-lg font-semibold flex items-center gap-2">
-        <Users className="size-5" />
+        <Users className="size-5" aria-hidden="true" />
         {t("users.userManagement")}
       </h2>
 
-      <div className="rounded-lg border border-border bg-card shadow-sm relative overflow-hidden p-5 space-y-4">
-        <div className="absolute top-0 left-0 w-1 h-full bg-primary/50" />
+      <div className="rounded-lg border border-border bg-card shadow-sm p-5 space-y-4">
         <h3 className="text-sm font-medium flex items-center gap-2">
-          <UserPlus className="size-4" />
+          <UserPlus className="size-4" aria-hidden="true" />
           {t("users.createUser")}
         </h3>
         <div className="grid gap-2 md:grid-cols-4">
@@ -194,8 +260,8 @@ function UsersTabContent() {
               <option key={item.value} value={item.value}>{item.label}</option>
             ))}
           </Select>
-          <Button loading={creatingUser} onClick={handleCreateUser}>
-            <UserPlus className="mr-2 size-4" />
+          <Button className="h-11 md:h-9" loading={creatingUser} onClick={handleCreateUser}>
+            <UserPlus className="mr-2 size-4" aria-hidden="true" />
             {t("users.createUser")}
           </Button>
         </div>
@@ -218,7 +284,7 @@ function UsersTabContent() {
                       ID: {item.id} · {roleLabel(item.role)}
                       {item.totpEnabled ? (
                         <span className="ml-1.5 inline-flex items-center gap-0.5 rounded bg-success/15 px-1.5 py-0.5 text-micro font-medium">
-                          <Shield className="size-2.5 text-success" />
+                          <Shield className="size-2.5 text-success" aria-hidden="true" />
                           <span className="text-[hsl(var(--success-text))]">2FA</span>
                         </span>
                       ) : null}
@@ -255,6 +321,7 @@ function UsersTabContent() {
                     <Button
                       size="sm"
                       variant="outline"
+                      className="h-11 md:h-8"
                       loading={Boolean(savingUserMap[item.id])}
                       onClick={() => void handleUpdateUser(item)}
                     >
@@ -263,6 +330,7 @@ function UsersTabContent() {
                     <Button
                       size="sm"
                       variant="destructive"
+                      className="h-11 md:h-8"
                       disabled={isSelf}
                       loading={Boolean(deletingUserMap[item.id])}
                       onClick={() => void handleDeleteUser(item)}

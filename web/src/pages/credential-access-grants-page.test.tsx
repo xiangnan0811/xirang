@@ -259,20 +259,28 @@ describe("CredentialAccessGrantsPage", () => {
     const user = userEvent.setup();
     renderPage();
     await screen.findByText("本页 1 条");
+    expect(screen.queryByRole("button", { name: "查询" })).not.toBeInTheDocument();
 
     mocks.list.mockClear();
     const username = screen.getByPlaceholderText("按申请人过滤");
     await user.type(username, "  admin  ");
     expect(username).toHaveFocus();
     expect(username).toHaveValue("  admin  ");
+    await user.selectOptions(screen.getByLabelText("按授权动作过滤"), "batch_command.create");
+    await user.selectOptions(statusSelect(), "revoked");
+
+    const moreButton = screen.getByRole("button", { name: new RegExp(i18n.t("common.moreFilters")) });
+    expect(moreButton).toHaveAttribute("aria-expanded", "false");
+    await user.click(moreButton);
+    expect(moreButton).toHaveAttribute("aria-expanded", "true");
+
     await user.selectOptions(screen.getByLabelText("按申请人角色过滤凭据临时授权"), "admin");
     await user.type(screen.getByPlaceholderText("申请人用户 ID"), "7");
-    await user.selectOptions(screen.getByLabelText("按授权动作过滤"), "batch_command.create");
     await user.selectOptions(screen.getByLabelText("按授权用途过滤"), "batch_command");
-    await user.selectOptions(statusSelect(), "revoked");
     await user.type(screen.getByPlaceholderText("节点 ID"), "10");
     await user.type(screen.getByPlaceholderText("任务 ID"), "102");
     await user.type(screen.getByPlaceholderText("策略 ID"), "50");
+    expect(moreButton).toHaveTextContent("6");
 
     await screen.findByText("本页 1 条");
     expect(mocks.list).toHaveBeenLastCalledWith(
@@ -309,7 +317,7 @@ describe("CredentialAccessGrantsPage", () => {
     expect(screen.getByRole("status")).toHaveTextContent("加载中...");
     expect(screen.queryAllByText("user-1")).toHaveLength(0);
     expect(screen.queryAllByText(/第 \d+ 页/)).toHaveLength(0);
-    expect(screen.getByRole("button", { name: "查询" })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: "查询" })).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "刷新" })).toBeDisabled();
 
     await act(async () => {
@@ -318,7 +326,7 @@ describe("CredentialAccessGrantsPage", () => {
     expect(screen.getByText("第 2 页 · 共 60 条")).toBeInTheDocument();
     expect(screen.getByText("本页 1 条")).toBeInTheDocument();
     expect(screen.getByText("筛选结果 60 条")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "查询" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "刷新" })).toBeEnabled();
   });
 
   it("详情只展示安全只读字段且不提供变更操作", async () => {
@@ -329,10 +337,10 @@ describe("CredentialAccessGrantsPage", () => {
     await screen.findByText("本页 1 条");
     const dialog = await openDetail(user, "user-1");
 
-    expect(within(dialog).getByText("凭据临时授权详情")).toBeInTheDocument();
+    expect(within(dialog).getByText("临时授权详情")).toBeInTheDocument();
     expect(within(dialog).getByText("授权 ID")).toBeInTheDocument();
     expect(within(dialog).getByText("例行恢复")).toBeInTheDocument();
-    expect(within(dialog).getByText(/自批准/)).toBeInTheDocument();
+    expect(within(dialog).getByText(/二次验证/)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /批准|拒绝|撤销|刷新|重试/ })).not.toBeInTheDocument();
     expect(screen.queryAllByText(/step-up-marker|auth-marker|credential-material-marker|path-marker/)).toHaveLength(0);
   });
@@ -382,6 +390,151 @@ describe("CredentialAccessGrantsPage", () => {
     expect(lastOptions().action).not.toBe("batch_command.create");
   });
 
+  it("ID 筛选只接受安全正整数，无效时不请求、不清空、不退回全部并隐藏旧记录", async () => {
+    const user = userEvent.setup();
+    renderPage();
+    await screen.findByText("user-1", { selector: "td" });
+    const moreButton = screen.getByRole("button", { name: new RegExp(i18n.t("common.moreFilters")) });
+    await user.click(moreButton);
+    const nodeInput = screen.getByPlaceholderText("节点 ID");
+
+    mocks.list.mockClear();
+    for (const text of ["0", "-3", "1.5", "1e3", "0x10", "9007199254740993", "abc"]) {
+      fireEvent.change(nodeInput, { target: { value: text } });
+      expect(nodeInput).toHaveValue(text);
+      expect(nodeInput).toBeInvalid();
+      expect(nodeInput).toHaveAccessibleDescription("请输入正整数 ID。");
+      expect(screen.queryAllByText("user-1")).toHaveLength(0);
+      expect(screen.queryByText(/筛选结果/)).not.toBeInTheDocument();
+      expect(screen.getByText("ID 筛选无效，没有进行查询。请修正或清除后查看记录。")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "刷新" })).toBeDisabled();
+    }
+    expect(mocks.list).not.toHaveBeenCalled();
+
+    await user.click(moreButton);
+    expect(screen.getByText("节点 ID：abc（无效）")).toBeInTheDocument();
+    await user.click(moreButton);
+
+    fireEvent.change(screen.getByPlaceholderText("节点 ID"), { target: { value: " 10 " } });
+    await screen.findByText("user-1", { selector: "td" });
+    expect(mocks.list).toHaveBeenCalledTimes(1);
+    expect(lastOptions()).toMatchObject({ nodeId: 10 });
+    expect(screen.getByRole("button", { name: "刷新" })).toBeEnabled();
+  });
+
+  it("收起更多筛选后仍显示已应用的条件，并可一次清除", async () => {
+    const user = userEvent.setup();
+    renderPage();
+    await screen.findByText("本页 1 条");
+    const moreButton = screen.getByRole("button", { name: new RegExp(i18n.t("common.moreFilters")) });
+    await user.click(moreButton);
+    await user.selectOptions(screen.getByLabelText("按申请人角色过滤凭据临时授权"), "operator");
+    await user.type(screen.getByPlaceholderText("任务 ID"), "102");
+    await user.click(moreButton);
+
+    const applied = screen.getByRole("list", { name: "已应用的更多筛选" });
+    expect(within(applied).getByText("角色：操作员")).toBeInTheDocument();
+    expect(within(applied).getByText("任务 ID：102")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "清除这些筛选" }));
+    expect(screen.queryByRole("list", { name: "已应用的更多筛选" })).not.toBeInTheDocument();
+    await screen.findByText("本页 1 条");
+    expect(lastOptions().requesterRole).toBeUndefined();
+    expect(lastOptions().taskId).toBeUndefined();
+  });
+
+  it("重置筛选清空全部条件并回到近 24 小时第 1 页，清除更多筛选只清除收起的条件", async () => {
+    const user = userEvent.setup();
+    mocks.list.mockImplementation(async (_token, options) => page([grant(1)], options?.page ?? 1, 60));
+    renderPage();
+    await screen.findByText("第 1 页 · 共 60 条");
+    const initial = { ...lastOptions(), from: undefined, to: undefined };
+    const moreButton = screen.getByRole("button", { name: new RegExp(i18n.t("common.moreFilters")) });
+    await user.type(screen.getByPlaceholderText("按申请人过滤"), "ops");
+    await user.selectOptions(screen.getByLabelText("按授权动作过滤"), "terminal.open");
+    await user.selectOptions(statusSelect(), "active");
+    await user.click(screen.getByRole("button", { name: "全部" }));
+    await user.click(moreButton);
+    await user.selectOptions(screen.getByLabelText("按申请人角色过滤凭据临时授权"), "operator");
+    await user.selectOptions(screen.getByLabelText("按授权用途过滤"), "terminal");
+    for (const label of ["申请人用户 ID", "节点 ID", "任务 ID", "策略 ID"]) {
+      await user.type(screen.getByPlaceholderText(label), "7");
+    }
+    await user.click(moreButton);
+    await user.click(screen.getByRole("button", { name: "清除这些筛选" }));
+    await screen.findByText("第 1 页 · 共 60 条");
+    expect(lastOptions()).toMatchObject({ requesterUsername: "ops", action: "terminal.open", status: "active", purpose: undefined, policyId: undefined });
+
+    await user.click(moreButton);
+    await user.type(screen.getByPlaceholderText("任务 ID"), "7");
+    await user.click(await screen.findByRole("button", { name: "下一页" }));
+    await screen.findByText("第 2 页 · 共 60 条");
+    fireEvent.change(screen.getByPlaceholderText("节点 ID"), { target: { value: "abc" } });
+    await user.click(screen.getByRole("button", { name: "重置筛选" }));
+    await screen.findByText("第 1 页 · 共 60 条");
+    expect({ ...lastOptions(), from: undefined, to: undefined }).toEqual(initial);
+    expect(lastOptions().from).toEqual(expect.any(String));
+    expect(screen.getByRole("button", { name: "近 24 小时" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByPlaceholderText("节点 ID")).toHaveValue("");
+  });
+
+  it("手机先只显示申请人搜索和时间，收起的条件与无效 ID 仍可见且不请求", async () => {
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: query === "(max-width: 767px)",
+      media: query,
+      addEventListener: () => undefined,
+      removeEventListener: () => undefined,
+    }));
+    try {
+      const user = userEvent.setup();
+      renderPage();
+      await screen.findByText("本页 1 条");
+      expect(screen.getByLabelText("按申请人过滤凭据临时授权")).toBeInTheDocument();
+      expect(screen.getAllByRole("combobox")).toHaveLength(1);
+      expect(screen.queryByRole("list", { name: "已应用的更多筛选" })).not.toBeInTheDocument();
+      const toggle = screen.getByRole("button", { expanded: false });
+
+      await user.click(toggle);
+      await user.selectOptions(statusSelect(), "active");
+      await user.click(screen.getByRole("button", { name: new RegExp(i18n.t("common.moreFilters")) }));
+      await screen.findByText("本页 1 条");
+      mocks.list.mockClear();
+      fireEvent.change(screen.getByPlaceholderText("节点 ID"), { target: { value: "abc" } });
+      await user.click(toggle);
+
+      expect(toggle).toHaveTextContent("2");
+      const applied = screen.getByRole("list", { name: "已应用的更多筛选" });
+      expect(within(applied).getByText("记录状态：已激活（记录）")).toBeInTheDocument();
+      expect(within(applied).getByText("节点 ID：abc（无效）")).toBeInTheDocument();
+      expect(screen.getByText("ID 筛选无效，没有进行查询。请修正或清除后查看记录。")).toBeInTheDocument();
+      expect(screen.queryAllByText("user-1")).toHaveLength(0);
+      expect(mocks.list).not.toHaveBeenCalled();
+
+      await user.click(screen.getByRole("button", { name: "清除这些筛选" }));
+      await screen.findByText("本页 1 条");
+      expect(lastOptions()).toMatchObject({ status: undefined, nodeId: undefined });
+    } finally {
+      cleanup();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("记录显示可读动作、申请人身份和资源，并保留动作代码", async () => {
+    mocks.list.mockResolvedValue(page([grant(1, { requester_role: "operator", node_id: 10, action: "future.action" }), grant(2)]));
+    renderPage();
+    await screen.findByText("本页 2 条");
+    for (const scope of [desktopRow("user-2"), mobileCard("user-2")]) {
+      expect(scope).toHaveTextContent("管理员 · 用户 #7");
+      expect(scope).toHaveTextContent("执行任务恢复");
+      expect(within(scope).getByText("task.restore_trigger")).toBeInTheDocument();
+    }
+    for (const scope of [desktopRow("user-1"), mobileCard("user-1")]) {
+      expect(scope).toHaveTextContent("操作员 · 用户 #7");
+      expect(scope).toHaveTextContent("节点 #10 · 任务 #102");
+      expect(scope).toHaveTextContent("未识别的动作");
+    }
+  });
+
   it("系统数据库备份下载动作和用途以精确值筛选且动作显示本地化名称", async () => {
     const user = userEvent.setup();
     renderPage();
@@ -390,6 +543,7 @@ describe("CredentialAccessGrantsPage", () => {
     const actionFilter = screen.getByLabelText("按授权动作过滤") as HTMLSelectElement;
     const download = Array.from(actionFilter.options).find((option) => option.value === "system.backup_download");
     expect(download?.label).toBe("系统数据库备份下载");
+    await user.click(screen.getByRole("button", { name: new RegExp(i18n.t("common.moreFilters")) }));
     const purposeFilter = screen.getByLabelText("按授权用途过滤") as HTMLSelectElement;
     expect(Array.from(purposeFilter.options).some((option) => option.value === "system_backup_download")).toBe(true);
 
@@ -538,6 +692,34 @@ describe("CredentialAccessGrantsPage", () => {
   });
 
   describe("时间变化", () => {
+    it("到期后先显示已到期，原状态留作记录；拒绝和撤销仍以原状态为主", async () => {
+      const user = userEvent.setup();
+      mocks.list.mockResolvedValue(page([
+        grant(71, { status: "approved", expires_at: PAST }),
+        grant(72, { status: "revoked", expires_at: PAST }),
+        grant(73, { status: "approved", expires_at: FUTURE }),
+      ]));
+      renderPage();
+      await screen.findByText("本页 3 条");
+
+      for (const scope of [desktopRow("user-71"), mobileCard("user-71")]) {
+        const elapsed = within(scope).getByText("已到期");
+        expect(elapsed).toHaveAttribute("data-tone", "neutral");
+        expect(elapsed.compareDocumentPosition(within(scope).getByText("已批准（记录）")) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      }
+      expect(within(desktopRow("user-72")).getByText("已撤销")).toHaveAttribute("data-tone", "destructive");
+      expect(within(desktopRow("user-72")).getByText("已到期")).not.toHaveAttribute("data-tone");
+      expect(within(desktopRow("user-73")).getByText("已批准（记录）")).toHaveAttribute("data-tone");
+
+      const notice = "按到期时间，这条授权已经失效。原来的状态和审批信息保留在下方。";
+      await openDetail(user, "user-71");
+      expect(screen.getByText(notice)).toBeInTheDocument();
+      expect(detailValue("批准人")).toHaveTextContent(/^approver-7$/);
+      await user.keyboard("{Escape}");
+      await openDetail(user, "user-73");
+      expect(screen.queryByText(notice)).not.toBeInTheDocument();
+    });
+
     it("可见时每秒推进本地时钟，隐藏时暂停、恢复立即修正，不重新请求，卸载后无计时器", async () => {
       vi.useRealTimers();
       vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
@@ -648,7 +830,7 @@ describe("CredentialAccessGrantsPage", () => {
         "全部记录状态", "已激活（记录）", "已过期", "已申请", "已批准（记录）", "已拒绝", "已撤销",
       ]);
       expect(Array.from(select.options).some((option) => option.value === "unknown")).toBe(false);
-      expect(select).toHaveAccessibleDescription("筛选按记录状态匹配，到期提示按浏览器时间计算。未到期不代表操作已获准，实际操作仍由服务器校验。");
+      expect(select).toHaveAccessibleDescription("未到期不代表已获准，操作时仍由服务器校验。");
       expect(screen.getByText("时间范围按创建时间过滤；查看旧记录请选择“全部”。")).toBeInTheDocument();
     });
 
@@ -775,7 +957,6 @@ describe("CredentialAccessGrantsPage", () => {
       expect(screen.getByRole("status")).toHaveTextContent("加载中...");
       expect(screen.queryAllByText("user-5")).toHaveLength(0);
       expect(screen.getByRole("button", { name: "刷新" })).toBeDisabled();
-      expect(screen.getByRole("button", { name: "查询" })).toBeDisabled();
 
       await act(async () => {
         filtered.resolve(page([grant(7, { status: "expired" })], 1, 1));
@@ -785,12 +966,13 @@ describe("CredentialAccessGrantsPage", () => {
       expect(screen.getByRole("button", { name: "刷新" })).toBeEnabled();
     });
 
-    it("查询按钮回到第一页重新读取，刷新保留当前页", async () => {
+    it("不显示多余查询按钮，刷新保留当前页，变更筛选回到第一页", async () => {
       const user = userEvent.setup();
       mocks.list.mockImplementation(async (_token, options) => page([grant(options?.page === 2 ? 31 : 1)], options?.page ?? 1, 60));
 
       renderPage();
       await screen.findByText("第 1 页 · 共 60 条");
+      expect(screen.queryByRole("button", { name: "查询" })).not.toBeInTheDocument();
       await user.click(screen.getByRole("button", { name: "下一页" }));
       await screen.findByText("第 2 页 · 共 60 条");
 
@@ -799,10 +981,40 @@ describe("CredentialAccessGrantsPage", () => {
       expect(mocks.list).toHaveBeenCalledTimes(3);
       expect(lastOptions()).toMatchObject({ page: 2 });
 
-      await user.click(screen.getByRole("button", { name: "查询" }));
+      await user.selectOptions(statusSelect(), "active");
       await screen.findByText("第 1 页 · 共 60 条");
       expect(mocks.list).toHaveBeenCalledTimes(4);
-      expect(lastOptions()).toMatchObject({ page: 1 });
+      expect(lastOptions()).toMatchObject({ status: "active", page: 1 });
+    });
+
+    it("第 2 页起提供首页操作，保留当前筛选且不改变刷新语义", async () => {
+      const user = userEvent.setup();
+      mocks.list.mockImplementation(async (_token, options) => page([grant((options?.page ?? 1) * 10)], options?.page ?? 1, 90));
+
+      renderPage();
+      await screen.findByText("第 1 页 · 共 90 条");
+      expect(screen.queryByRole("button", { name: "首页" })).not.toBeInTheDocument();
+
+      await user.selectOptions(statusSelect(), "active");
+      await screen.findByText("第 1 页 · 共 90 条");
+      expect(lastOptions()).toMatchObject({ status: "active", page: 1 });
+      expect(screen.queryByRole("button", { name: "首页" })).not.toBeInTheDocument();
+
+      await user.click(screen.getByRole("button", { name: "下一页" }));
+      await screen.findByText("第 2 页 · 共 90 条");
+      expect(screen.getByRole("button", { name: "首页" })).toBeEnabled();
+
+      await user.click(screen.getByRole("button", { name: "下一页" }));
+      await screen.findByText("第 3 页 · 共 90 条");
+
+      await user.click(screen.getByRole("button", { name: "刷新" }));
+      await screen.findByText("第 3 页 · 共 90 条");
+      expect(lastOptions()).toMatchObject({ status: "active", page: 3 });
+
+      await user.click(screen.getByRole("button", { name: "首页" }));
+      await screen.findByText("第 1 页 · 共 90 条");
+      expect(lastOptions()).toMatchObject({ status: "active", page: 1 });
+      expect(screen.queryByRole("button", { name: "首页" })).not.toBeInTheDocument();
     });
 
     it.each([
@@ -821,7 +1033,6 @@ describe("CredentialAccessGrantsPage", () => {
       expect(screen.queryAllByText(/本页 \d+ 条|筛选结果 \d+ 条/)).toHaveLength(0);
       expect(screen.queryAllByText("当前筛选条件下没有凭据临时授权。")).toHaveLength(0);
       expect(screen.queryAllByText(/第 \d+ 页/)).toHaveLength(0);
-      expect(screen.getByRole("button", { name: "查询" })).toBeEnabled();
       expect(screen.getByRole("button", { name: "刷新" })).toBeEnabled();
       expectNoFeedback();
 
@@ -860,7 +1071,7 @@ describe("CredentialAccessGrantsPage", () => {
       renderPage();
 
       expect(await screen.findByText("Overview destination")).toBeInTheDocument();
-      expect(screen.queryAllByText("凭据临时授权")).toHaveLength(0);
+      expect(screen.queryAllByText("临时授权")).toHaveLength(0);
       expect(mocks.list).not.toHaveBeenCalled();
     });
 
@@ -1019,9 +1230,9 @@ describe("CredentialAccessGrantsPage", () => {
       expectRecord("user-52", "Approved (stored)", "Not yet expired");
       expectRecord("user-53", "Unknown status", "Expiry time unknown");
       expect(statusSelect()).toHaveAccessibleName("Filter by stored status");
-      expect(statusSelect()).toHaveAccessibleDescription("Filters match stored states. Expiry indications use the browser clock. An unelapsed expiry does not authorize an operation; the server still checks access.");
+      expect(statusSelect()).toHaveAccessibleDescription("Unexpired does not mean authorized; the server still verifies access at execution time.");
       expect(screen.getByText("Time ranges filter creation time. Choose All to inspect older records.")).toBeInTheDocument();
-      expect(screen.getByText(/self-approved after the acting user completes additional verification/)).toBeInTheDocument();
+      expect(screen.getByText("Read-only view. Grants are obtained by operators via additional verification.")).toBeInTheDocument();
       expect(statusSelect().querySelector("optgroup")).toHaveAttribute("label", "Other / historical stored statuses");
 
       await openDetail(user, "user-53");
@@ -1052,7 +1263,7 @@ describe("CredentialAccessGrantsPage", () => {
 
       renderPage();
       expect(screen.getByRole("status")).toHaveTextContent("加载中...");
-      expect(screen.getByText("短期授权由发起操作的用户通过二次验证后自批准；此页仅供管理员只读查看，不提供批准、拒绝或撤销操作。")).toBeInTheDocument();
+      expect(screen.getByText("仅供查看。授权由操作者通过二次验证取得。")).toBeInTheDocument();
       await act(async () => {
         pending.resolve(page([grant(61, { expires_at: FUTURE })], 1, 1));
       });
@@ -1065,7 +1276,7 @@ describe("CredentialAccessGrantsPage", () => {
 
       const trigger = within(desktopRow("user-61")).getByRole("button", { name: "查看详情" });
       await user.click(trigger);
-      expect(await screen.findByRole("dialog")).toHaveAccessibleDescription(/自批准/);
+      expect(await screen.findByRole("dialog")).toHaveAccessibleDescription(/二次验证/);
       await user.keyboard("{Escape}");
       expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
       expect(trigger).toHaveFocus();

@@ -15,6 +15,7 @@ import type {
 } from "@/types/domain";
 
 import { BackupFileSourceCompare, type BackupFileSourceCompareProps } from "./backup-file-source-compare";
+import { formatBackupTime } from "./backup-time";
 
 const mocks = vi.hoisted(() => ({ compare: vi.fn() }));
 vi.mock("@/lib/api/client", () => ({ apiClient: { compareBackupFileSourceVersions: mocks.compare } }));
@@ -134,11 +135,10 @@ describe("BackupFileSourceCompare", () => {
 
     const indexingOption = within(baseSelect).getByRole("option", { name: /Indexing/ });
     expect(indexingOption).toBeDisabled();
-    // Eligible options omit the redundant state, use a short time and keep offline for selection.
-    const shortTime = new Intl.DateTimeFormat("en", { dateStyle: "short", timeStyle: "medium" });
-    const offlineOption = within(baseSelect).getByRole("option", { name: `${shortTime.format(new Date("2026-08-29T00:00:00.000Z"))} · Content offline` });
+    // Eligible options omit the redundant state, name their time zone and keep offline for selection.
+    const offlineOption = within(baseSelect).getByRole("option", { name: `${formatBackupTime("2026-08-29T00:00:00.000Z")} · Content offline` });
     expect(offlineOption).toBeEnabled();
-    expect(within(baseSelect).getByRole("option", { name: shortTime.format(new Date("2026-08-28T00:00:00.000Z")) })).toBeEnabled();
+    expect(within(baseSelect).getByRole("option", { name: formatBackupTime("2026-08-28T00:00:00.000Z") })).toBeEnabled();
     expect(baseSelect).not.toHaveTextContent("Comparable");
     expect(within(dialog).getByRole("button", { name: "Run comparison" })).toHaveAttribute("aria-disabled", "true");
     expect(mocks.compare).not.toHaveBeenCalled();
@@ -328,7 +328,7 @@ describe("BackupFileSourceCompare", () => {
     expect(within(reopened).getByLabelText("Comparison recovery point")).toHaveValue("");
     expect(within(reopened).queryByRole("list")).not.toBeInTheDocument();
 
-    await user.click(within(reopened).getByRole("button", { name: "Close" }));
+    await user.click(within(reopened).getByRole("button", { name: /^(Close|关闭)$/ }));
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
     expect(screen.getByRole("button", { name: "Compare recovery points" })).toHaveFocus();
   });

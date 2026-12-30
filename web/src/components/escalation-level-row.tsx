@@ -1,3 +1,4 @@
+import { useId } from "react";
 import { useTranslation } from "react-i18next";
 import { X } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -26,6 +27,15 @@ type Props = {
 
 export function EscalationLevelRow({ level, index, isFirst, integrations, integrationsReady = true, onChange, onRemove, errors }: Props) {
   const { t } = useTranslation();
+  const rowId = useId();
+  const delayInputId = `${rowId}-delay`;
+  const delayErrorId = `${rowId}-delay-error`;
+  const delayHintId = `${rowId}-delay-hint`;
+  const severityInputId = `${rowId}-severity`;
+  const delayDescribedBy =
+    [errors?.delay ? delayErrorId : null, isFirst ? delayHintId : null]
+      .filter(Boolean)
+      .join(" ") || undefined;
 
   const toggleIntegration = (intId: number) => {
     const ids = level.integrationIds.includes(intId)
@@ -63,20 +73,28 @@ export function EscalationLevelRow({ level, index, isFirst, integrations, integr
 
       {/* Delay */}
       <div className="space-y-1">
-        <label className="text-sm font-medium">{t("escalation.levels.delaySeconds")}</label>
+        <label htmlFor={delayInputId} className="text-sm font-medium">
+          {t("escalation.levels.delaySeconds")}
+        </label>
         <Input
+          id={delayInputId}
           type="number"
           min={0}
           value={level.delaySeconds}
           disabled={isFirst}
           onChange={(e) => onChange({ ...level, delaySeconds: Number(e.target.value) })}
-          aria-label={t("escalation.levels.delaySeconds")}
+          aria-invalid={Boolean(errors?.delay) || undefined}
+          aria-describedby={delayDescribedBy}
         />
         {errors?.delay && (
-          <p className="text-xs text-destructive">{errors.delay}</p>
+          <p id={delayErrorId} role="alert" className="text-xs text-[hsl(var(--destructive-text))]">
+            {errors.delay}
+          </p>
         )}
         {isFirst && (
-          <p className="text-xs text-muted-foreground">{t("escalation.levels.delayHint")}</p>
+          <p id={delayHintId} className="text-xs text-muted-foreground">
+            {t("escalation.levels.delayHint")}
+          </p>
         )}
       </div>
 
@@ -112,14 +130,17 @@ export function EscalationLevelRow({ level, index, isFirst, integrations, integr
           </div>
         )}
         {errors?.integrations && (
-          <p className="text-xs text-destructive">{errors.integrations}</p>
+          <p className="text-xs text-[hsl(var(--destructive-text))]">{errors.integrations}</p>
         )}
       </div>
 
       {/* Severity override */}
       <div className="space-y-1">
-        <label className="text-sm font-medium">{t("escalation.levels.severityOverride")}</label>
+        <label htmlFor={severityInputId} className="text-sm font-medium">
+          {t("escalation.levels.severityOverride")}
+        </label>
         <Select
+          id={severityInputId}
           value={level.severityOverride}
           onChange={(e) =>
             onChange({
@@ -127,7 +148,6 @@ export function EscalationLevelRow({ level, index, isFirst, integrations, integr
               severityOverride: e.target.value as EscalationLevel["severityOverride"],
             })
           }
-          aria-label={t("escalation.levels.severityOverride")}
         >
           <option value="">{t("escalation.severityOverride.empty")}</option>
           <option value="info">{t("escalation.severity.info")}</option>
@@ -145,7 +165,7 @@ export function EscalationLevelRow({ level, index, isFirst, integrations, integr
           placeholder={t("escalation.levels.tagsHint")}
         />
         {errors?.tags && (
-          <p className="text-xs text-destructive">{errors.tags}</p>
+          <p className="text-xs text-[hsl(var(--destructive-text))]">{errors.tags}</p>
         )}
       </div>
     </div>

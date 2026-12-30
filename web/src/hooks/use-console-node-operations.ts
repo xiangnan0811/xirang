@@ -1,11 +1,12 @@
 import { useCallback, useLayoutEffect, useRef, type Dispatch, type SetStateAction } from "react";
 import i18n from "@/i18n";
 import { ApiError, apiClient } from "@/lib/api/client";
-import { isNodeRevisionConflictError } from "@/lib/api/nodes-api";
+import { isNodeRevisionConflictError, type NodeConnectionTestResult } from "@/lib/api/nodes-api";
 import { toast } from "@/components/ui/toast-sonner";
 import { getAuthSessionGeneration, isAuthTransitionActive } from "@/lib/api/core";
 import { preserveSSHPurposeScope, sshKeyIsBroadScope } from "@/lib/ssh-purpose-scope";
 import { runSSHKeyReplacement, type SSHKeyReplacementOptions } from "@/lib/ssh-key-replacement";
+import { InlineKeyOutcomeUnknownError, isWriteOutcomeUnknown } from "@/lib/write-outcome";
 import { parseTags } from "@/hooks/use-console-data.utils";
 import { useApiAction } from "@/hooks/use-api-action";
 import type {
@@ -15,7 +16,6 @@ import type {
   NodeConnectionProbeOutcome,
   NodeRecord,
   NodeSaveResult,
-  PolicyRecord,
   SSHKeyRecord,
   TaskRecord
 } from "@/types/domain";
@@ -39,8 +39,6 @@ type UseNodeOperationsParams = {
   token: string | null;
   demoModeEnabled: boolean;
   nodes: NodeRecord[];
-  policies: PolicyRecord[];
-  tasks: TaskRecord[];
   setNodes: Dispatch<SetStateAction<NodeRecord[]>>;
   setTasks: Dispatch<SetStateAction<TaskRecord[]>>;
   setAlerts: Dispatch<SetStateAction<AlertRecord[]>>;
@@ -63,8 +61,6 @@ export function useNodeOperations({
   token,
   demoModeEnabled,
   nodes,
-  policies,
-  tasks,
   setNodes,
   setTasks,
   setAlerts,
@@ -216,6 +212,47 @@ export function useNodeOperations({
     return true;
   }, [demoModeEnabled, ensureDemoWriteAllowed, handleWriteApiError, markInventoryMutated, nodes, setSSHKeys, setWarning, token]);
 
+  // Stores an inline private key as a managed key first, so the node write only references it and the secret
+  // is never sent twice. Null when ownership ended or no key was created (demo-mode failure, already reported).
+  // Without an inline key the input comes back at once: a pause before the node write would let the identity that
+  // submitted it change unnoticed.
+  const withManagedKey = useCallback((
+    input: NewNodeInput,
+    isCurrent?: () => boolean,
+    onInlineKeyCreated?: (keyId: string) => void,
+  ): NewNodeInput | Promise<NewNodeInput | null> => {
+    const { inlineKeyName, inlineKeyType, inlinePrivateKey, ...nodeInput } = input;
+    const privateKey = input.authType === "key" ? inlinePrivateKey?.trim() : undefined;
+    if (!privateKey) {
+      return { ...nodeInput, keyId: input.keyId ?? null };
+    }
+    return createSSHKey({
+      name: inlineKeyName?.trim() || `${input.name}-key`,
+      username: input.username,
+      keyType: inlineKeyType ?? "auto",
+      privateKey,
+      disabled: false,
+      expiresAt: "",
+      allowedPurposes: "",
+      allowedNodeIds: "",
+      allowedNodeTags: ""
+    }, isCurrent).then(
+      (keyId) => {
+        if (!keyId || (isCurrent && !isCurrent())) {
+          return null;
+        }
+        onInlineKeyCreated?.(keyId);
+        return { ...nodeInput, keyId };
+      },
+      (error: unknown) => {
+        if (isCurrent && !isCurrent()) {
+          return null;
+        }
+        throw token && isWriteOutcomeUnknown(error) ? new InlineKeyOutcomeUnknownError(error) : error;
+      },
+    );
+  }, [createSSHKey, token]);
+
   // Resolves to the committed node and its revision; null when the write did not commit for this caller
   // (ownership ended, or a demo-mode failure already reported through the shared warning).
   const createNode = useCallback(async (
@@ -223,34 +260,11 @@ export function useNodeOperations({
     isCurrent?: () => boolean,
     onInlineKeyCreated?: (keyId: string) => void,
   ): Promise<NodeSaveResult | null> => {
-    let keyId = input.keyId ?? null;
-
-    if (input.authType === "key" && input.inlinePrivateKey?.trim()) {
-      try {
-        keyId = await createSSHKey({
-          name: input.inlineKeyName?.trim() || `${input.name}-key`,
-          username: input.username,
-          keyType: input.inlineKeyType ?? "auto",
-          privateKey: input.inlinePrivateKey.trim(),
-          disabled: false,
-          expiresAt: "",
-          allowedPurposes: "",
-          allowedNodeIds: "",
-          allowedNodeTags: ""
-        }, isCurrent);
-      } catch (error) {
-        if (isCurrent && !isCurrent()) {
-          return null;
-        }
-        throw error;
-      }
-      if (isCurrent && !isCurrent()) {
-        return null;
-      }
-      onInlineKeyCreated?.(keyId);
+    const prepared = withManagedKey(input, isCurrent, onInlineKeyCreated);
+    const finalInput = prepared instanceof Promise ? await prepared : prepared;
+    if (!finalInput) {
+      return null;
     }
-
-    const finalInput: NewNodeInput = { ...input, keyId };
     const label = i18n.t("nodes.actions.createNode");
 
     if (!token) {
@@ -259,7 +273,7 @@ export function useNodeOperations({
       if (isCurrent && !isCurrent()) {
         return null;
       }
-      const nextNode = buildDemoNode(input, nodes, keyId);
+      const nextNode = buildDemoNode(finalInput, nodes, finalInput.keyId ?? null);
       markInventoryMutated();
       setNodes((prev) => [nextNode, ...prev]);
       return { id: nextNode.id };
@@ -280,7 +294,7 @@ export function useNodeOperations({
       handleWriteApiError(label, error);
       return null;
     }
-  }, [createSSHKey, ensureDemoWriteAllowed, handleWriteApiError, markInventoryMutated, nodes, setNodes, token]);
+  }, [ensureDemoWriteAllowed, handleWriteApiError, markInventoryMutated, nodes, setNodes, token, withManagedKey]);
 
   // Resolves to the committed revision; null when ownership ended. A revision conflict rejects without the
   // shared warning: the editor that sent the opened revision owns that feedback.
@@ -291,33 +305,11 @@ export function useNodeOperations({
     onInlineKeyCreated?: (keyId: string) => void,
   ): Promise<NodeSaveResult | null> => {
     advanceNodeFences(nodeFencesRef.current, [nodeID]);
-    let keyId = input.keyId ?? null;
-    if (input.authType === "key" && input.inlinePrivateKey?.trim()) {
-      try {
-        keyId = await createSSHKey({
-          name: input.inlineKeyName?.trim() || `${input.name}-key`,
-          username: input.username,
-          keyType: input.inlineKeyType ?? "auto",
-          privateKey: input.inlinePrivateKey.trim(),
-          disabled: false,
-          expiresAt: "",
-          allowedPurposes: "",
-          allowedNodeIds: "",
-          allowedNodeTags: ""
-        }, isCurrent);
-      } catch (error) {
-        if (isCurrent && !isCurrent()) {
-          return null;
-        }
-        throw error;
-      }
-      if (isCurrent && !isCurrent()) {
-        return null;
-      }
-      onInlineKeyCreated?.(keyId);
+    const prepared = withManagedKey(input, isCurrent, onInlineKeyCreated);
+    const finalInput = prepared instanceof Promise ? await prepared : prepared;
+    if (!finalInput) {
+      return null;
     }
-
-    const finalInput: NewNodeInput = { ...input, keyId };
     const label = i18n.t("nodes.actions.updateNode");
 
     if (!token) {
@@ -339,7 +331,7 @@ export function useNodeOperations({
                 port: input.port || 22,
                 username: input.username,
                 authType: input.authType,
-                keyId,
+                keyId: finalInput.keyId,
                 basePath: input.basePath || node.basePath,
                 tags: parseTags(input.tags),
                 rawTags: input.tags,
@@ -372,7 +364,7 @@ export function useNodeOperations({
       }
       throw error;
     }
-  }, [createSSHKey, ensureDemoWriteAllowed, handleWriteApiError, markInventoryMutated, setNodes, setWarning, token]);
+  }, [ensureDemoWriteAllowed, handleWriteApiError, markInventoryMutated, setNodes, setWarning, token, withManagedKey]);
 
 
   const deleteNode = useCallback(async (nodeID: number, isCurrent?: () => boolean) => {
@@ -461,28 +453,28 @@ export function useNodeOperations({
     const owns = () => fences.get(nodeID) === fence && getAuthSessionGeneration() === sessionGeneration;
     const superseded: NodeConnectionProbeOutcome = { ok: false, message: "", stale: "superseded" };
 
-    // A failure after ownership ended belongs to nobody: exec skips the shared warning and the
-    // caller sees a silent supersession instead of the error.
-    const result = await exec(
-      i18n.t("nodes.actions.testConnection"),
-      (t) => expectedRevision
-        ? apiClient.testNodeConnection(t, nodeID, { expectedRevision })
-        : apiClient.testNodeConnection(t, nodeID),
-      owns,
-    ).catch((error: unknown) => {
-      if (owns()) {
-        throw error;
+    // Callers own connection-test feedback (toasts, inline errors and recovery state), so probe
+    // failures bypass the shared warning banner while preserving the error for active callers.
+    let probeResult: NodeConnectionTestResult | null = null;
+    if (requestToken) {
+      try {
+        probeResult = expectedRevision
+          ? await apiClient.testNodeConnection(requestToken, nodeID, { expectedRevision })
+          : await apiClient.testNodeConnection(requestToken, nodeID);
+      } catch (error: unknown) {
+        if (owns()) {
+          throw error;
+        }
+        return superseded;
       }
-      return "superseded" as const;
-    });
-    if (result === "superseded" || !owns()) {
+    } else {
+      ensureDemoWriteAllowed(i18n.t("nodes.actions.testConnection"));
+    }
+    if (!owns()) {
       return superseded;
     }
-    if (result && requestToken) {
-      if (!result.ok) {
-        return { ok: false, message: i18n.t("nodes.connectionTestFailed") };
-      }
-      const r = result.data;
+    if (probeResult && requestToken) {
+      const r = probeResult;
       const retest: NodeConnectionProbeOutcome = { ok: false, message: r.message, stale: "retest" };
       if (r.stale) {
         await refreshNodes();
@@ -531,46 +523,7 @@ export function useNodeOperations({
     markInventoryMutated();
     setNodes((prev) => prev.map((node) => (node.id === nodeID ? sim.nodeUpdate(node) : node)));
     return sim.result;
-  }, [exec, markInventoryMutated, refreshNodes, setNodes, settledNodesListGeneration, token]);
-
-  const triggerNodeBackup = useCallback(async (nodeID: number) => {
-    const node = nodes.find((item) => item.id === nodeID);
-    if (!node) {
-      return;
-    }
-
-    const targetPolicy = policies.find((policy) => policy.enabled) ?? policies[0];
-
-    const result = await exec(i18n.t("nodes.actions.triggerBackup"), (t) =>
-      apiClient.createTask(t, {
-        name: i18n.t("nodes.manualBackupName", { name: node.name }),
-        nodeId: nodeID,
-        policyId: targetPolicy?.id ?? null,
-        executorType: "rsync",
-        rsyncSource: targetPolicy?.sourcePath,
-        rsyncTarget: targetPolicy?.targetPath,
-        cronSpec: targetPolicy?.cron
-      })
-    );
-    if (result) {
-      if (result.ok) {
-        markTasksMutated();
-        setTasks((prev) => [result.data, ...prev]);
-      }
-      return;
-    }
-
-    markTasksMutated();
-    const { buildDemoBackupTask } = await loadDemoBuilders();
-    setTasks((prev) => [buildDemoBackupTask(node, tasks, policies), ...prev]);
-    setNodes((prev) =>
-      prev.map((item) =>
-        item.id === nodeID
-          ? { ...item, status: "online", lastSeenAt: i18n.t("common.justNow") }
-          : item
-      )
-    );
-  }, [exec, markTasksMutated, nodes, policies, setNodes, setTasks, tasks]);
+  }, [ensureDemoWriteAllowed, markInventoryMutated, refreshNodes, setNodes, settledNodesListGeneration, token]);
 
   return {
     createSSHKey,
@@ -580,7 +533,6 @@ export function useNodeOperations({
     updateNode,
     deleteNode,
     deleteNodes,
-    testNodeConnection,
-    triggerNodeBackup
+    testNodeConnection
   };
 }

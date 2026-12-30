@@ -150,6 +150,14 @@ export class SSHKeyUpdateDecodeError extends Error {
   }
 }
 
+/** A create that reported success without a usable key id: the key may exist, but nothing may reference it yet. */
+export class SSHKeyCreateDecodeError extends Error {
+  constructor() {
+    super("SSH key creation returned an unusable response");
+    this.name = "SSHKeyCreateDecodeError";
+  }
+}
+
 function decodeSSHKeyUpdateRow(raw: unknown, numericId: number): SSHKeyResponse {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     throw new SSHKeyUpdateDecodeError();
@@ -238,6 +246,9 @@ export function createSSHKeysApi() {
           ...toSSHKeyScopePayload(input),
         }
       });
+      if (!row || typeof row !== "object" || !Number.isSafeInteger(row.id) || row.id <= 0) {
+        throw new SSHKeyCreateDecodeError();
+      }
       return mapSSHKey(row);
     },
 

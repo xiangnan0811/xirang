@@ -117,7 +117,10 @@ func computeSuccessRate(db *gorm.DB, def *model.SLODefinition, base *Compliance,
 	}
 	base.Observed = safeRatio(win.OK, win.Total)
 	base.SampleCount = int(win.Total)
-	base.BurnRate1h = burnRate(safeRatio(hour.OK, hour.Total), def.Threshold)
+	if hour.Total > 0 {
+		rate := burnRate(float64(hour.OK)/float64(hour.Total), def.Threshold)
+		base.BurnRate1h = &rate
+	}
 	base.ErrorBudgetRemainingPct = budgetRemainingPct(base.Observed, def.Threshold)
 	base.Status = classify(base.Observed, def.Threshold, int(win.Total))
 	return base, nil

@@ -64,7 +64,7 @@ describe("FilePreviewDialog", () => {
     expect(await screen.findByRole("dialog")).toBeInTheDocument();
     expect(capturedSignal).toBeInstanceOf(AbortSignal);
 
-    await user.click(screen.getByRole("button", { name: "Close" }));
+    await user.click(screen.getByRole("button", { name: "关闭" }));
 
     expect(screen.getByTestId("dialog-state")).toHaveTextContent("closed");
     expect(capturedSignal?.aborted).toBe(true);
@@ -122,7 +122,7 @@ describe("FilePreviewDialog", () => {
 
     expect(await screen.findByText("resolved preview content")).toBeInTheDocument();
 
-    await user.click(screen.getByRole("button", { name: "Close" }));
+    await user.click(screen.getByRole("button", { name: "关闭" }));
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "Open preview" }));

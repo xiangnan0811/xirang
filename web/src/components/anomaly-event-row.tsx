@@ -1,76 +1,60 @@
 import { Link } from "react-router-dom";
 import { useTranslation } from "react-i18next";
+import { formatTime } from "@/lib/date-utils";
 import type { AnomalyEvent } from "@/types/domain";
 
-type Props = {
-  event: AnomalyEvent;
-  showNode?: boolean;
-  nodeName?: string;
-};
-
-export default function AnomalyEventRow({ event, showNode, nodeName }: Props) {
+/** One event of the node's anomaly list; every part wraps, so nothing is reached only by scrolling sideways. */
+export default function AnomalyEventRow({ event }: { event: AnomalyEvent }) {
   const { t } = useTranslation();
-
-  const severityClass =
-    event.severity === "critical"
-      ? "bg-destructive/10 text-destructive"
-      : "bg-warning/10 text-[hsl(var(--warning-text))]";
-
-  const detectorLabel = t("anomaly.detector.snapshot_diff");
-  const extra = event.sigma != null
-    ? `${event.sigma.toFixed(2)}${t("anomaly.extra.sigmaSuffix")}`
-    : "-";
+  const ransomware = event.metric === "ransomware_pattern";
+  const title = ransomware
+    ? t("anomaly.event.ransomware")
+    : event.metric === "snapshot_churn"
+      ? t("anomaly.event.churn")
+      : t("anomaly.event.other");
 
   return (
-    <tr
+    <li
       data-testid={`anomaly-event-row-${event.id}`}
-      className="border-t border-border hover:bg-muted/40 text-sm"
+      className="space-y-1 rounded-md border border-border bg-card p-3 text-sm [overflow-wrap:anywhere]"
     >
-      <td className="px-3 py-2 text-muted-foreground whitespace-nowrap">
-        {new Date(event.firedAt).toLocaleString()}
-      </td>
-
-      {showNode && (
-        <td className="px-3 py-2">
-          <span className="text-xs">{nodeName ?? String(event.nodeId)}</span>
-        </td>
-      )}
-
-      <td className="px-3 py-2">
-        <span className="rounded bg-muted px-1.5 py-0.5 text-xs font-medium">
-          {detectorLabel}
-        </span>
-      </td>
-
-      <td className="px-3 py-2 text-xs">{event.metric}</td>
-
-      <td className="px-3 py-2">
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
         <span
-          className={`rounded px-1.5 py-0.5 text-xs font-medium ${severityClass}`}
+          className={`rounded px-1.5 py-0.5 text-xs font-medium ${event.severity === "critical"
+            ? "bg-destructive/10 text-[hsl(var(--destructive-text))]"
+            : "bg-warning/10 text-[hsl(var(--warning-text))]"}`}
         >
           {t(`anomaly.severity.${event.severity}`)}
         </span>
-      </td>
-
-      <td className="px-3 py-2 text-xs whitespace-nowrap">
-        {event.baselineValue.toFixed(2)} → {event.observedValue.toFixed(2)}
-      </td>
-
-      <td className="px-3 py-2 text-xs text-muted-foreground">{extra}</td>
-
-      <td className="px-3 py-2 text-xs">
-        {event.alertId != null ? (
-          <Link
-            to={`/app/notifications?alert=${event.alertId}`}
-            data-testid={`anomaly-alert-link-${event.id}`}
-            className="text-primary hover:underline whitespace-nowrap"
-          >
-            #{event.alertId}
-          </Link>
-        ) : (
-          <span className="text-muted-foreground">-</span>
-        )}
-      </td>
-    </tr>
+        <h3 className="font-medium">{title}</h3>
+        <code className="font-mono text-xs text-muted-foreground">{event.metric}</code>
+        <time className="text-xs tabular-nums text-muted-foreground">{formatTime(event.firedAt)}</time>
+      </div>
+      <p>
+        {ransomware
+          ? t("anomaly.event.ransomwareDetail", { observed: event.observedValue })
+          : t("anomaly.event.comparison", {
+            observed: Number(event.observedValue.toFixed(2)),
+            baseline: Number(event.baselineValue.toFixed(2)),
+          })}
+      </p>
+      {event.sigma != null ? (
+        <p className="text-xs text-muted-foreground">
+          {t("anomaly.event.deviation", { sigma: Number(event.sigma.toFixed(2)) })}
+        </p>
+      ) : null}
+      {ransomware ? <p className="text-xs text-muted-foreground">{t("anomaly.event.ransomwareHint")}</p> : null}
+      {event.alertId != null ? (
+        <Link
+          to={`/app/notifications?alert=${event.alertId}`}
+          data-testid={`anomaly-alert-link-${event.id}`}
+          className="inline-block text-primary underline-offset-4 hover:underline"
+        >
+          {t("anomaly.event.openAlert", { id: event.alertId })}
+        </Link>
+      ) : (
+        <p className="text-xs text-muted-foreground">{t("anomaly.event.noAlert")}</p>
+      )}
+    </li>
   );
 }

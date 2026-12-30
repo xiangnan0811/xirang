@@ -52,7 +52,10 @@ function mapIntegration(row: IntegrationResponse): IntegrationChannel {
 export function createIntegrationsApi() {
   return {
     async getIntegrations(token: string, options?: { signal?: AbortSignal }): Promise<IntegrationChannel[]> {
-      const rows = (await request<IntegrationResponse[]>("/integrations", { token, signal: options?.signal })) ?? [];
+      const rows = await request<IntegrationResponse[]>("/integrations", { token, signal: options?.signal });
+      if (!Array.isArray(rows) || rows.some(row => !Number.isSafeInteger(row.id) || row.id <= 0 || typeof row.enabled !== "boolean")) {
+        throw new Error("Invalid notification channel inventory");
+      }
       return rows.map((row) => mapIntegration(row));
     },
 

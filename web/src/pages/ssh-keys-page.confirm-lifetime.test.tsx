@@ -115,7 +115,6 @@ function createContext() {
     deleteNode: vi.fn(),
     deleteNodes: vi.fn(),
     testNodeConnection: vi.fn(),
-    triggerNodeBackup: vi.fn(),
   };
   sshKeysRef.current = {
     sshKeys: [
@@ -134,6 +133,9 @@ function createContext() {
     updateSSHKey: vi.fn().mockResolvedValue(undefined),
     deleteSSHKey,
     refreshSSHKeys: vi.fn().mockResolvedValue(undefined),
+    sshKeysLoaded: true,
+    sshKeysLoading: false,
+    sshKeysError: null,
   };
 }
 

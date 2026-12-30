@@ -176,6 +176,26 @@ describe("RecoveryHistoryPanel", () => {
     expect(await screen.findByRole("list", { name: /Restores|恢复列表/ })).toBeInTheDocument();
   });
 
+  it.each([
+    ["a refresh", /^(Refresh|刷新)$/, false],
+    ["the next page", /Load more|加载更多/, true],
+  ] as const)("clears the list when %s is no longer permitted", async (_label, action, paged) => {
+    const user = userEvent.setup();
+    let forbidden = false;
+    serveHistory(() => forbidden
+      ? HttpResponse.json({ code: 403, message: "forbidden" }, { status: 403 })
+      : page([rawItem(1)], paged ? { next_cursor: "page.two" } : {}));
+
+    render(<RecoveryHistoryPanel token="token" refreshMs={0} />);
+    await screen.findByRole("list", { name: /Restores|恢复列表/ });
+    forbidden = true;
+    await user.click(screen.getByRole("button", { name: action }));
+
+    expect(await screen.findByRole("alert")).toBeInTheDocument();
+    expect(screen.queryByRole("list", { name: /Restores|恢复列表/ })).not.toBeInTheDocument();
+    expect(screen.queryByText("Task 1")).not.toBeInTheDocument();
+  });
+
   it("starts from the route's recovery point and node filters, and drops a removed filter from the query", async () => {
     const user = userEvent.setup();
     const queries = serveHistory(() => page([rawItem(1)]));

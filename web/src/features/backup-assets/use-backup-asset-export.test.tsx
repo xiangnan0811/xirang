@@ -1,8 +1,11 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import i18n from "@/i18n";
 import { STEP_UP_ACTIONS } from "@/lib/api/totp-api";
-import { ApiError, bumpAuthSessionGeneration } from "@/lib/api/core";
+import { ApiError, AuthTransitionRejectedError, bumpAuthSessionGeneration } from "@/lib/api/core";
+import { StepUpCancelledError, StepUpPausedError } from "@/lib/sensitive-step-up";
+import { StepUpPrerequisiteError } from "@/lib/step-up-prerequisite";
 import type { AssetRef, BackupExportJob } from "@/types/domain";
 
 import {
@@ -1307,6 +1310,198 @@ describe("useBackupAssetExport", () => {
     expect(result.current.state.phase).toBe("closed");
     expect(result.current.state.job).toBeNull();
     expect(onRouteChange).toHaveBeenLastCalledWith(null, { replace: true });
+  });
+
+  it("returns to review without error when step-up is explicitly canceled before create, and retries cleanly", async () => {
+    const api: BackupAssetExportApi = {
+      create: vi.fn().mockResolvedValue({ job: job({ archiveFormat: "tar", archiveProfile: "tar_none_v1" }), replay: false }),
+      status: vi.fn(),
+      cancel: vi.fn(),
+      issueDownloadTicket: vi.fn(),
+    };
+    const receipts = new Map<string, Promise<string | null>>();
+    const onRouteChange = vi.fn();
+    const ensureStepUpProof = vi.fn()
+      .mockRejectedValueOnce(new StepUpCancelledError())
+      .mockResolvedValueOnce("retry-proof");
+    const { result } = renderHook(() => useBackupAssetExport({
+      ...baseOptions(api, onRouteChange),
+      ensureStepUpProof,
+      receiptKey: "selection",
+      receipts,
+    }));
+
+    act(() => result.current.open([ref], { count: 1, logicalBytes: 77 }));
+    await act(async () => result.current.create({ archiveFormat: "tar", archiveProfile: "tar_none_v1" }));
+
+    expect(result.current.state).toMatchObject({
+      phase: "review",
+      selection: [ref],
+      estimate: { count: 1, logicalBytes: 77 },
+      job: null,
+      ticket: null,
+      error: null,
+      unresolvedCreate: false,
+    });
+    expect(api.create).not.toHaveBeenCalled();
+    expect(onRouteChange).not.toHaveBeenCalled();
+    expect(receipts.size).toBe(0);
+
+    await act(async () => result.current.create({ archiveFormat: "tar", archiveProfile: "tar_none_v1" }));
+
+    expect(ensureStepUpProof).toHaveBeenCalledTimes(2);
+    expect(api.create).toHaveBeenCalledTimes(1);
+    expect(api.create).toHaveBeenCalledWith(
+      "token",
+      expect.objectContaining({
+        selection: { schemaVersion: 1, kind: "explicit", refs: [ref] },
+        archiveFormat: "tar",
+        archiveProfile: "tar_none_v1",
+      }),
+      "retry-proof",
+      undefined,
+    );
+    expect(receipts.size).toBe(1);
+    expect(result.current.state.job?.id).toBe(jobId);
+  });
+
+  it("keeps the prior accepted receipt when step-up is canceled during a replacement export", async () => {
+    const api: BackupAssetExportApi = {
+      create: vi.fn().mockResolvedValue({ job: job(), replay: false }),
+      status: vi.fn().mockResolvedValue(job()),
+      cancel: vi.fn(),
+      issueDownloadTicket: vi.fn(),
+    };
+    const receipts = new Map<string, Promise<string | null>>();
+    const ensureStepUpProof = vi.fn()
+      .mockResolvedValueOnce("first-proof")
+      .mockRejectedValueOnce(new StepUpCancelledError());
+    const options = { ...baseOptions(api), ensureStepUpProof, receiptKey: "selection", receipts };
+    const first = renderHook(() => useBackupAssetExport(options));
+
+    act(() => first.result.current.open([ref], { count: 1, logicalBytes: 77 }));
+    await act(async () => first.result.current.create(zipCreateOptions));
+    act(() => first.result.current.startNew());
+    await act(async () => first.result.current.create({ archiveFormat: "tar", archiveProfile: "tar_gzip_v1" }));
+
+    expect(first.result.current.state).toMatchObject({
+      phase: "review",
+      selection: [ref],
+      error: null,
+      unresolvedCreate: false,
+    });
+    expect(api.create).toHaveBeenCalledTimes(1);
+    first.unmount();
+
+    const reopened = renderHook(() => useBackupAssetExport(options));
+    act(() => reopened.result.current.open([ref], { count: 1, logicalBytes: 77 }));
+    await waitFor(() => expect(reopened.result.current.state.job?.id).toBe(jobId));
+    expect(api.status).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not return to review if auth changes before a step-up cancel settles", async () => {
+    const api: BackupAssetExportApi = {
+      create: vi.fn(),
+      status: vi.fn(),
+      cancel: vi.fn(),
+      issueDownloadTicket: vi.fn(),
+    };
+    const ensureStepUpProof = vi.fn(async () => {
+      bumpAuthSessionGeneration();
+      throw new StepUpCancelledError();
+    });
+    const { result } = renderHook(() => useBackupAssetExport({
+      ...baseOptions(api),
+      ensureStepUpProof,
+    }));
+
+    act(() => result.current.open([ref], { count: 1, logicalBytes: 77 }));
+    await act(async () => result.current.create(zipCreateOptions));
+
+    expect(api.create).not.toHaveBeenCalled();
+    expect(result.current.state).toMatchObject({
+      phase: "error",
+      error: "auth_transitioning",
+      unresolvedCreate: false,
+    });
+  });
+
+  it("ignores a late step-up cancel after dismiss", async () => {
+    const proof = deferred<string>();
+    const ensureStepUpProof = vi.fn().mockReturnValue(proof.promise);
+    const api: BackupAssetExportApi = {
+      create: vi.fn(),
+      status: vi.fn(),
+      cancel: vi.fn(),
+      issueDownloadTicket: vi.fn(),
+    };
+    const { result } = renderHook(() => useBackupAssetExport({
+      ...baseOptions(api),
+      ensureStepUpProof,
+    }));
+
+    act(() => result.current.open([ref], { count: 1, logicalBytes: 77 }));
+    let creating: Promise<void> | undefined;
+    act(() => { creating = result.current.create(zipCreateOptions); });
+    await waitFor(() => expect(ensureStepUpProof).toHaveBeenCalledTimes(1));
+    act(() => result.current.dismiss());
+
+    await act(async () => {
+      proof.reject(new StepUpCancelledError());
+      await creating;
+    });
+
+    expect(result.current.state.phase).toBe("closed");
+    expect(api.create).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["untyped cancelled message", new Error(i18n.t("stepUp.cancelled")), "unavailable"],
+    ["step-up paused", new StepUpPausedError(), "auth_transitioning"],
+    ["step-up prerequisite", new StepUpPrerequisiteError(), "totp_required"],
+    ["auth transition rejected", new AuthTransitionRejectedError(), "unavailable"],
+    ["unexpected failure", new TypeError("proof dialog failed"), "unavailable"],
+  ] as const)("keeps %s in error phase instead of returning to review", async (_label, error, expected) => {
+    const api: BackupAssetExportApi = {
+      create: vi.fn(),
+      status: vi.fn(),
+      cancel: vi.fn(),
+      issueDownloadTicket: vi.fn(),
+    };
+    const { result } = renderHook(() => useBackupAssetExport({
+      ...baseOptions(api),
+      ensureStepUpProof: vi.fn().mockRejectedValue(error),
+    }));
+
+    act(() => result.current.open([ref], { count: 1, logicalBytes: 77 }));
+    await act(async () => result.current.create(zipCreateOptions));
+
+    expect(api.create).not.toHaveBeenCalled();
+    expect(result.current.state).toMatchObject({
+      phase: "error",
+      error: expected,
+      unresolvedCreate: false,
+    });
+  });
+
+  it("keeps unknown outcome locked even if a dispatched create rejects with StepUpCancelledError", async () => {
+    const api: BackupAssetExportApi = {
+      create: vi.fn().mockRejectedValue(new StepUpCancelledError()),
+      status: vi.fn(),
+      cancel: vi.fn(),
+      issueDownloadTicket: vi.fn(),
+    };
+    const { result } = renderHook(() => useBackupAssetExport(baseOptions(api)));
+
+    act(() => result.current.open([ref], { count: 1, logicalBytes: 77 }));
+    await act(async () => result.current.create(zipCreateOptions));
+
+    expect(api.create).toHaveBeenCalledTimes(1);
+    expect(result.current.state).toMatchObject({
+      phase: "error",
+      error: "outcome_unknown",
+      unresolvedCreate: true,
+    });
   });
 });
 

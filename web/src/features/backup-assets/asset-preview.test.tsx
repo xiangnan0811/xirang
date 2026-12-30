@@ -1171,18 +1171,24 @@ describe("AssetPreview", () => {
   });
 
   it("renders an exact attachment ticket as a download without reading its URL", () => {
+    const onPrepareDownload = vi.fn();
     renderPreview("attachment", {
       ticket: { classification: "secret" },
       asset: asset({ name: "evidence.bin" }),
+      onPrepareDownload,
     });
 
     const link = screen.getByRole("link", { name: /Download evidence.bin|下载 evidence.bin/ });
     expect(link).toHaveAttribute("href", contentUrl);
     expect(link).toHaveAttribute("download", "evidence.bin");
+    expect(link).toHaveFocus();
+    expect(screen.queryByRole("button", { name: /Prepare download|准备下载/ })).not.toBeInTheDocument();
+    expect(onPrepareDownload).not.toHaveBeenCalled();
     expect(screen.getByText(/has not started|尚未开始下载/)).toBeVisible();
     link.addEventListener("click", (event) => event.preventDefault());
     fireEvent.click(link);
     expect(screen.getByText(/browser.s downloads|浏览器下载列表/)).toBeVisible();
+    expect(link).toBeVisible();
   });
 
   it.each(["idleExpiresAt", "expiresAt"])("requires explicit renewal of a download at %s", (field) => {

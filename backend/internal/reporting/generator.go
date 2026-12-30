@@ -3,6 +3,7 @@ package reporting
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"strings"
@@ -52,7 +53,10 @@ func Generate(db *gorm.DB, cfg model.ReportConfig, start, end time.Time) (*model
 	}
 
 	// 4. RPO/RTO 实际值及达标计算
-	actualRPO, actualRTO, rpoCompliant, rtoCompliant := computeRPOAndRTO(db, nodeIDs)
+	actualRPO, actualRTO, rpoCompliant, rtoCompliant, err := computeRPOAndRTO(db, nodeIDs)
+	if err != nil {
+		return nil, fmt.Errorf("计算报告恢复目标失败: %w", err)
+	}
 
 	report := &model.Report{
 		ConfigID:         cfg.ID,
@@ -161,28 +165,31 @@ func buildTopFailures(db *gorm.DB, nodeIDs []uint, start, end time.Time) ([]Fail
 	if len(nodeIDs) == 0 {
 		return nil, nil
 	}
-	type row struct {
-		NodeName string `gorm:"column:node_name"`
-		TaskName string `gorm:"column:task_name"`
-		Count    int    `gorm:"column:cnt"`
-		LastErr  string `gorm:"column:last_err"`
+	// Rank only in-scope failures. Fetch the error from that exact run even
+	// when it is empty, keeping large error strings out of the window sort.
+	startedOrder := "started_at"
+	if db.Name() == "sqlite" {
+		startedOrder = model.SQLiteTaskTimeOrder(startedOrder)
 	}
-	var rows []row
-	query := db.Table("task_runs").
-		Select("nodes.name as node_name, tasks.name as task_name, COUNT(*) as cnt, MAX(task_runs.last_error) as last_err").
-		Joins("JOIN tasks ON tasks.id = task_runs.task_id").
-		Joins("JOIN nodes ON nodes.id = task_runs.node_id_snapshot").
-		Where("task_runs.node_id_snapshot IN ? AND task_runs.status = ? AND task_runs.started_at >= ? AND task_runs.started_at < ?", nodeIDs, "failed", start, end).
-		Where(backuphealth.ClassifiedAttemptPredicate("task_runs")).
-		Group("task_runs.node_id_snapshot, task_runs.task_id, nodes.name, tasks.name").
-		Order("cnt desc").
-		Limit(5)
-	if err := query.Scan(&rows).Error; err != nil {
+	query := `SELECT nodes.name AS node_name, tasks.name AS task_name,
+		ranked.cnt AS count, latest.last_error AS last_err
+		FROM (
+			SELECT id, node_id_snapshot, task_id,
+				COUNT(*) OVER (PARTITION BY node_id_snapshot, task_id) AS cnt,
+				ROW_NUMBER() OVER (PARTITION BY node_id_snapshot, task_id ORDER BY ` + startedOrder + ` DESC, id DESC) AS pos
+			FROM task_runs
+			WHERE node_id_snapshot IN ? AND status = 'failed' AND started_at >= ? AND started_at < ?
+				AND ` + backuphealth.ClassifiedAttemptPredicate("task_runs") + `
+		) AS ranked
+		JOIN tasks ON tasks.id = ranked.task_id
+		JOIN nodes ON nodes.id = ranked.node_id_snapshot
+		JOIN task_runs AS latest ON latest.id = ranked.id
+		WHERE ranked.pos = 1
+		ORDER BY ranked.cnt DESC, ranked.node_id_snapshot ASC, ranked.task_id ASC
+		LIMIT 5`
+	entries := []FailureEntry{}
+	if err := db.Raw(query, nodeIDs, start, end).Scan(&entries).Error; err != nil {
 		return nil, fmt.Errorf("查询失败热点失败: %w", err)
-	}
-	entries := make([]FailureEntry, 0, len(rows))
-	for _, r := range rows {
-		entries = append(entries, FailureEntry(r))
 	}
 	return entries, nil
 }
@@ -197,22 +204,25 @@ func buildTopFailures(db *gorm.DB, nodeIDs []uint, start, end time.Time) ([]Fail
 //
 // 达标：所有策略都达标时 rpoCompliant/rtoCompliant 为 true；若任一策略不达标则为 false。
 // 若没有任何策略设置了该目标，返回 nil。
-func computeRPOAndRTO(db *gorm.DB, nodeIDs []uint) (actualRPO *int, actualRTO *int, rpoCompliant *bool, rtoCompliant *bool) {
+func computeRPOAndRTO(db *gorm.DB, nodeIDs []uint) (actualRPO *int, actualRTO *int, rpoCompliant *bool, rtoCompliant *bool, err error) {
 	if len(nodeIDs) == 0 {
-		return nil, nil, nil, nil
+		return nil, nil, nil, nil, nil
 	}
 
 	// 查找与报告作用域节点关联的所有策略
 	var policyIDs []uint
 	if err := db.Table("policy_nodes").
 		Where("node_id IN ?", nodeIDs).
-		Pluck("DISTINCT policy_id", &policyIDs).Error; err != nil || len(policyIDs) == 0 {
-		return nil, nil, nil, nil
+		Pluck("DISTINCT policy_id", &policyIDs).Error; err != nil {
+		return nil, nil, nil, nil, fmt.Errorf("读取策略关联失败: %w", err)
+	}
+	if len(policyIDs) == 0 {
+		return nil, nil, nil, nil, nil
 	}
 
 	var policies []model.Policy
 	if err := db.Where("id IN ?", policyIDs).Find(&policies).Error; err != nil {
-		return nil, nil, nil, nil
+		return nil, nil, nil, nil, fmt.Errorf("读取策略失败: %w", err)
 	}
 
 	var (
@@ -226,15 +236,22 @@ func computeRPOAndRTO(db *gorm.DB, nodeIDs []uint) (actualRPO *int, actualRTO *i
 	)
 
 	for _, policy := range policies {
-		// 查找该策略关联的所有任务
+		if policy.RPOMinutes <= 0 && policy.RTOMinutes <= 0 {
+			continue
+		}
 		var taskIDs []uint
-		db.Model(&model.Task{}).Where("policy_id = ?", policy.ID).Pluck("id", &taskIDs)
+		if err := db.Model(&model.Task{}).Where("policy_id = ?", policy.ID).Pluck("id", &taskIDs).Error; err != nil {
+			return nil, nil, nil, nil, fmt.Errorf("读取策略 %d 的任务失败: %w", policy.ID, err)
+		}
 
 		// ---- RPO 计算 ----
 		if policy.RPOMinutes > 0 {
 			hasRPOTarget = true
 			if len(taskIDs) > 0 {
-				rpo := computePolicyRPO(db, taskIDs)
+				rpo, err := computePolicyRPO(db, taskIDs)
+				if err != nil {
+					return nil, nil, nil, nil, fmt.Errorf("读取策略 %d 的 RPO 证据失败: %w", policy.ID, err)
+				}
 				if rpo != nil {
 					if maxRPO == nil || *rpo > *maxRPO {
 						maxRPO = rpo
@@ -256,7 +273,10 @@ func computeRPOAndRTO(db *gorm.DB, nodeIDs []uint) (actualRPO *int, actualRTO *i
 		if policy.RTOMinutes > 0 {
 			hasRTOTarget = true
 			if len(taskIDs) > 0 {
-				rto := computePolicyRTO(db, taskIDs)
+				rto, err := computePolicyRTO(db, taskIDs)
+				if err != nil {
+					return nil, nil, nil, nil, fmt.Errorf("读取策略 %d 的 RTO 证据失败: %w", policy.ID, err)
+				}
 				if rto != nil {
 					if maxRTO == nil || *rto > *maxRTO {
 						maxRTO = rto
@@ -289,10 +309,10 @@ func computeRPOAndRTO(db *gorm.DB, nodeIDs []uint) (actualRPO *int, actualRTO *i
 // computePolicyRPO 计算单个策略的 RPO 实际值：
 // 取该策略下所有 task 的最近 20 次已验证备份完成事实，
 // 按 completed_at DESC 排序，计算相邻两次之间的最大间隔（分钟）。
-func computePolicyRPO(db *gorm.DB, taskIDs []uint) *int {
+func computePolicyRPO(db *gorm.DB, taskIDs []uint) (*int, error) {
 	facts, err := backuphealth.VerifiedForTasks(context.Background(), db, taskIDs, nil, nil, 20)
 	if err != nil || len(facts) < 2 {
-		return nil
+		return nil, err
 	}
 
 	maxIntervalMin := 0
@@ -302,22 +322,25 @@ func computePolicyRPO(db *gorm.DB, taskIDs []uint) *int {
 			maxIntervalMin = intervalMin
 		}
 	}
-	return &maxIntervalMin
+	return &maxIntervalMin, nil
 }
 
 // computePolicyRTO 计算单个策略的 RTO 实际值：
 // 取最近一次 restore TaskRun 的 duration_ms / 60000。
-func computePolicyRTO(db *gorm.DB, taskIDs []uint) *int {
+func computePolicyRTO(db *gorm.DB, taskIDs []uint) (*int, error) {
 	var run model.TaskRun
 	if err := db.Where("task_id IN ? AND status = ? AND trigger_type = ?",
 		taskIDs, "success", "restore").
 		Order("started_at DESC").
 		Limit(1).
 		First(&run).Error; err != nil {
-		return nil
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil
+		}
+		return nil, err
 	}
 	rto := int(run.DurationMs / 60000)
-	return &rto
+	return &rto, nil
 }
 
 // sendReport 真正完成一份 SLA 报告的对外通知。
@@ -372,11 +395,13 @@ func sendReport(ctx context.Context, db *gorm.DB, cfg model.ReportConfig, report
 }
 
 func buildReportMessage(cfg model.ReportConfig, report *model.Report) string {
-	return fmt.Sprintf(
-		"【SLA 报告】%s\n期间：%s ~ %s\n成功率：%.1f%%（%d/%d）\n平均耗时：%dms",
-		cfg.Name,
-		report.PeriodStart.Format("2006-01-02"),
-		report.PeriodEnd.Format("2006-01-02"),
+	header := fmt.Sprintf("【SLA 报告】%s\n期间：%s ~ %s\n", cfg.Name,
+		report.PeriodStart.Format("2006-01-02"), report.PeriodEnd.Format("2006-01-02"))
+	if report.TotalRuns == 0 {
+		return header + "期间内无运行样本，无法计算成功率和平均耗时。"
+	}
+	return header + fmt.Sprintf(
+		"成功率：%.1f%%（%d/%d）\n平均耗时：%dms",
 		report.SuccessRate,
 		report.SuccessRuns,
 		report.TotalRuns,

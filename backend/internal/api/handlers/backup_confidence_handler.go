@@ -3,10 +3,12 @@ package handlers
 import (
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
 	repositorypkg "xirang/backend/internal/backupasset/repository"
+	"xirang/backend/internal/backuphealth"
 	"xirang/backend/internal/middleware"
 	"xirang/backend/internal/model"
 	"xirang/backend/internal/util"
@@ -200,7 +202,7 @@ func (h *BackupConfidenceHandler) loadPolicyContext(c *gin.Context, policy model
 	var tasks []model.Task
 	taskQuery := h.db.WithContext(c.Request.Context()).
 		Preload("Node").Preload("Policy").
-		Where("policy_id = ? AND archived_at IS NULL AND LOWER(TRIM(executor_type)) IN ?", policy.ID, []string{"rsync", "rclone", "restic", "composed"}).
+		Where("policy_id = ? AND archived_at IS NULL AND LOWER(TRIM(executor_type)) IN ?", policy.ID, backuphealth.AttemptExecutors()).
 		Order("id asc")
 	if len(targetNodeIDs) > 0 {
 		taskQuery = taskQuery.Where("node_id IN ?", targetNodeIDs)
@@ -363,7 +365,7 @@ func (h *BackupConfidenceHandler) loadPolicyContext(c *gin.Context, policy model
 				}
 				continue
 			}
-			if (executor != "rsync" && executor != "restic" && executor != "rclone") || trigger == "restore" || trigger == "drill" {
+			if !slices.Contains(backuphealth.AttemptExecutors(), executor) || trigger == "restore" || trigger == "drill" {
 				continue
 			}
 			previous, exists := latestByTaskRun[run.TaskID]
@@ -632,7 +634,7 @@ func buildBackupConfidenceItem(now time.Time, ctx confidencePolicyContext) backu
 		if beforeRepair {
 			item.Evidence[len(item.Evidence)-1].Message = buildRunEvidenceMessage(run, "修复前备份执行")
 		} else if run.Status == "failed" || run.Status == "canceled" {
-			item.addFinding("recent_backup_failed", "critical", "最近一次备份未成功", 35, "rerun_backup", "修复失败原因后重新执行备份")
+			item.addFinding("recent_backup_failed", "critical", "有任务的最近一次备份未成功", 35, "rerun_backup", "修复失败原因后重新执行备份")
 		} else if run.Status != "success" {
 			item.addFinding("backup_not_completed", "warning", "最近一次备份尚未完成", 12, "check_running_backup", "确认备份任务是否仍在执行")
 		}
@@ -645,14 +647,14 @@ func buildBackupConfidenceItem(now time.Time, ctx confidencePolicyContext) backu
 		}
 	}
 	if ctx.LatestCompletion == nil {
-		item.addFinding("no_successful_backup", "critical", "尚未找到该策略的已验证备份可用证据", 30, "run_backup", "立即执行一次备份任务")
-		item.Evidence = append(item.Evidence, backupConfidenceEvidence{Type: "backup", Status: "missing", Message: "没有可用的已验证备份完成事实"})
+		item.addFinding("no_successful_backup", "critical", "已验证的备份尚未覆盖该策略的全部任务", 30, "run_backup", "检查缺少备份证据的任务并执行备份")
+		item.Evidence = append(item.Evidence, backupConfidenceEvidence{Type: "backup", Status: "missing", Message: "缺少覆盖整个策略的已验证备份证据"})
 	} else {
 		completedAt := ctx.LatestCompletion.CompletedAt.UTC()
 		item.Evidence = append(item.Evidence, backupConfidenceEvidence{
 			Type:       "backup",
 			Status:     ctx.LatestCompletion.FactKind,
-			Message:    "最近一次备份已具备持久化可用事实",
+			Message:    "已验证的备份覆盖该策略的全部任务，时间取各任务最近完成时间中最早的一次",
 			ObservedAt: &completedAt,
 			TaskID:     uintFromPtr(ctx.LatestCompletion.TaskID),
 			TaskRunID:  uintFromPtr(ctx.LatestCompletion.TaskRunID),

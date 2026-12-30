@@ -13,6 +13,7 @@ import {
   type RecoveryPage,
   type RecoveryResultPage,
 } from "@/lib/api/backup-recovery-api";
+import { formatTime } from "@/lib/date-utils";
 import { cn, formatBytes } from "@/lib/utils";
 
 import { WorkspaceCleanupNotice } from "./workspace-cleanup-notice";
@@ -157,7 +158,7 @@ export function RecoveryJobPanel({
           <dt className="text-muted-foreground">{t("backupAssets.recovery.job.updatedAt")}</dt>
           <dd className="mt-0.5">
             <time dateTime={job.updatedAt} className="font-mono tabular-nums">
-              {new Date(job.updatedAt).toLocaleString()}
+              {formatTime(job.updatedAt)}
             </time>
           </dd>
         </div>
@@ -166,7 +167,7 @@ export function RecoveryJobPanel({
             <dt className="text-muted-foreground">{t("backupAssets.recovery.results.plaintextDeadline")}</dt>
             <dd className="mt-0.5">
               <time dateTime={workspaceDeadline} className="font-mono tabular-nums">
-                {new Date(workspaceDeadline).toLocaleString()}
+                {formatTime(workspaceDeadline)}
               </time>
             </dd>
           </div>
@@ -175,8 +176,31 @@ export function RecoveryJobPanel({
 
       <ProgressSummary job={job} />
 
+      {job.guidedReadiness !== null ? (
+        <div className="space-y-1 rounded-lg border border-border bg-muted/30 p-3 text-xs" data-testid="recovery-job-readiness">
+          <p className="font-medium text-foreground">
+            {t("backupAssets.guided.progress.recheck.last", {
+              status: t(`backupAssets.guided.progress.recheck.status.${job.guidedReadiness.status}`),
+              time: formatTime(new Date(job.guidedReadiness.checkedAt).toISOString()),
+            })}
+          </p>
+          {job.failureCategory !== null ? (
+            <p className="text-muted-foreground">
+              {t("backupAssets.recovery.job.historicalOutcome", {
+                outcome: t(`backupAssets.recovery.job.outcome.${job.outcome}`),
+              })}
+            </p>
+          ) : null}
+          {job.guidedReadiness.status === "ready" ? (
+            <p className="text-muted-foreground">
+              {t("backupAssets.recovery.job.businessUnverified")}
+            </p>
+          ) : null}
+        </div>
+      ) : null}
+
       {job.failureCategory !== null && job.guidedReadiness?.status !== "ready" ? (
-        <InlineAlert tone="warning" live={false} title={t("backupAssets.recovery.job.attention") }>
+        <InlineAlert tone="warning" live={false} title={t("backupAssets.recovery.job.attention")}>
           {t(`backupAssets.recovery.job.failure.${job.failureCategory}`)}
         </InlineAlert>
       ) : null}
@@ -203,7 +227,7 @@ export function RecoveryJobPanel({
             >
               {itemPage.items.map((item) => (
                 <li key={item.id} className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-3 px-3 py-2 text-xs">
-                  <span className="min-w-0">
+                  <span className="min-w-0 [overflow-wrap:anywhere]">
                     <span className="mr-2 font-mono text-muted-foreground">{item.ordinal + 1}</span>
                     <span className="block">{t(`backupAssets.recovery.job.operation.${item.operation}`)}</span>
                     <span className="block text-[11px] text-muted-foreground">
@@ -244,7 +268,7 @@ export function RecoveryJobPanel({
             <p>
               {t("backupAssets.recovery.results.plaintextDeadline")}{" "}
               <time dateTime={resultSet.plaintextDeadline} className="font-mono tabular-nums text-foreground">
-                {new Date(resultSet.plaintextDeadline).toLocaleString()}
+                {formatTime(resultSet.plaintextDeadline)}
               </time>
             </p>
             {resultSet.lifecycle === "ready" ? <p>{t("backupAssets.recovery.results.temporaryNote")}</p> : null}
@@ -298,7 +322,7 @@ function ReadyRecoveryResults({
             {resultPage.items.map((item) => (
               <li key={item.id} className="flex items-center gap-3 px-3 py-2 text-xs">
                 <ShieldCheck className="size-4 shrink-0 text-success" aria-hidden />
-                <span className="min-w-0 flex-1">
+                <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">
                   <span className="block">{t(`backupAssets.recovery.results.kind.${item.kind}`)}</span>
                   <span className="font-mono text-[11px] text-muted-foreground">{formatBytes(item.size)}</span>
                 </span>
@@ -319,13 +343,13 @@ function ReadyRecoveryResults({
       )}
 
       <div className="flex flex-wrap items-end gap-2">
-        <label className="grid min-w-0 flex-1 gap-1 text-xs font-medium">
+        <label className="grid min-w-0 flex-1 basis-48 gap-1 text-xs font-medium">
           {t("backupAssets.recovery.results.retainUntil")}
           <input
             type="datetime-local"
             value={retainUntil}
             onChange={(event) => setRetainUntil(event.target.value)}
-            className="h-9 rounded-md border border-input bg-background px-2 text-sm"
+            className="h-9 w-full min-w-0 rounded-md border border-input bg-background px-2 text-sm"
           />
         </label>
         <Button

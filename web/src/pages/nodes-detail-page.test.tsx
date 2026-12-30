@@ -5,6 +5,7 @@ import { render, screen, fireEvent, waitFor, within } from "@testing-library/rea
 import { MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { useAuth } from "@/context/auth-context.hooks";
 import { ApiError } from "@/lib/api/core";
+import { consumeNodeBackupIntent } from "@/lib/node-backup-intent";
 import type { NodeRecord } from "@/types/domain";
 import { NodesDetailPage } from "./nodes-detail-page";
 
@@ -17,6 +18,8 @@ type OverviewProps = NodeDetailTabProps & {
   summary: { openAlerts: number; runningTasks: number } | null;
   summaryError: unknown;
   summaryLoading: boolean;
+  onOpenTasks: (filter: "running") => void;
+  onOpenAlerts: (filter: "open") => void;
 };
 
 const { mockApi, mockAuth, mockTabs } = vi.hoisted(() => ({
@@ -25,7 +28,7 @@ const { mockApi, mockAuth, mockTabs } = vi.hoisted(() => ({
     getNodes: vi.fn(),
     getNodeSummary: vi.fn(),
   },
-  mockAuth: { token: "test-token" },
+  mockAuth: { token: "test-token", role: "admin" },
   mockTabs: {
     overview: vi.fn(),
     tasks: vi.fn(),
@@ -35,7 +38,7 @@ const { mockApi, mockAuth, mockTabs } = vi.hoisted(() => ({
 }));
 
 vi.mock("@/context/auth-context.hooks", () => ({
-  useAuth: () => ({ token: mockAuth.token }),
+  useAuth: () => ({ token: mockAuth.token, role: mockAuth.role }),
 }));
 
 vi.mock("@/lib/api/client", () => ({
@@ -45,7 +48,12 @@ vi.mock("@/lib/api/client", () => ({
 vi.mock("@/features/nodes-detail/overview-tab", () => ({
   default: (props: OverviewProps) => {
     mockTabs.overview(props);
-    return <div data-testid="overview-tab" />;
+    return (
+      <div data-testid="overview-tab">
+        <button type="button" onClick={() => props.onOpenTasks("running")}>open running tasks</button>
+        <button type="button" onClick={() => props.onOpenAlerts("open")}>open alerts</button>
+      </div>
+    );
   },
 }));
 
@@ -133,6 +141,16 @@ function GoToNode({ path }: { path: string }) {
   );
 }
 
+function CurrentLocation() {
+  const location = useLocation();
+  return (
+    <>
+      <output data-testid="location">{location.pathname}{location.search}</output>
+      <output data-testid="location-state">{JSON.stringify(location.state)}</output>
+    </>
+  );
+}
+
 function renderAt(path: string, nextPath?: string, renderProbe?: () => ReactNode) {
   const tree = () => (
     <MemoryRouter initialEntries={[path]}>
@@ -140,6 +158,7 @@ function renderAt(path: string, nextPath?: string, renderProbe?: () => ReactNode
       {renderProbe?.()}
       <Routes>
         <Route path="/app/nodes/:id" element={<NodesDetailPage />} />
+        <Route path="/app/tasks" element={null} />
       </Routes>
     </MemoryRouter>
   );
@@ -156,14 +175,20 @@ describe("NodesDetailPage", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mockAuth.token = "test-token";
+    mockAuth.role = "admin";
     mockApi.getNode.mockResolvedValue(DB_NODE);
     mockApi.getNodeSummary.mockResolvedValue({ openAlerts: 2, runningTasks: 1 });
   });
 
   it("titles the page from the node record and shares one summary with overview", async () => {
     renderAt("/app/nodes/42");
-    expect(await screen.findByRole("heading", { name: "db-1" })).toBeInTheDocument();
+    const heading = await screen.findByRole("heading", { name: "db-1" });
+    expect(heading).toBeInTheDocument();
     expect(screen.getByText("10.0.0.7:22")).toBeInTheDocument();
+    expect(within(heading.closest("header") as HTMLElement).getByRole("link", { name: "排查此节点的连接" })).toHaveAttribute(
+      "href",
+      "/app/nodes?nodeId=42",
+    );
     expect(screen.getByRole("tab", { name: /概览/ })).toHaveAttribute("aria-selected", "true");
     expect(mockApi.getNode).toHaveBeenCalledTimes(1);
     expect(mockApi.getNode).toHaveBeenCalledWith("test-token", 42, { signal: expect.any(AbortSignal) });
@@ -214,16 +239,54 @@ describe("NodesDetailPage", () => {
     expect(mockApi.getNode).toHaveBeenCalledTimes(1);
   });
 
-  it("shows profile not-found for a 404 record without a load-failure alert", async () => {
+  it("replaces every tab with a not-found page for a 404 record", async () => {
     mockApi.getNode.mockRejectedValue(new ApiError(404, "node not found"));
     renderAt("/app/nodes/42?tab=profile");
 
-    expect(await within(screen.getByRole("tabpanel")).findByText("未找到该节点。")).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "未找到该节点。" })).toBeInTheDocument();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.queryByRole("tablist")).not.toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "返回节点列表" })).toHaveAttribute("href", "/app/nodes");
+  });
 
+  it("reads a failed record again on retry", async () => {
+    mockApi.getNode.mockRejectedValueOnce(new Error("network"));
+    renderAt("/app/nodes/42");
+    const alert = await screen.findByRole("alert");
+    fireEvent.click(within(alert.closest("header") as HTMLElement).getByRole("button", { name: "重试" }));
+    expect(await screen.findByRole("heading", { name: "db-1" })).toBeInTheDocument();
+    expect(mockApi.getNode).toHaveBeenCalledTimes(2);
+  });
+
+  it("opens the filtered tab from an overview card and keeps the other URL parameters", async () => {
+    renderAt("/app/nodes/42?returnTask=8", undefined, () => <CurrentLocation />);
+    await screen.findByRole("heading", { name: "db-1" });
+
+    fireEvent.click(screen.getByRole("button", { name: "open running tasks" }));
+    expect(screen.getByRole("tab", { name: /任务/ })).toHaveAttribute("aria-selected", "true");
+    expect(mockTabs.tasks).toHaveBeenLastCalledWith(expect.objectContaining({ initialFilter: "running" }));
+    expect(screen.getByTestId("location")).toHaveTextContent("?returnTask=8&tab=tasks");
+
+    // The tab bar itself starts from the unfiltered list.
     fireEvent.click(screen.getByRole("tab", { name: /概览/ }));
-    expect(screen.getByText("未找到该节点。")).toBeInTheDocument();
-    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("tab", { name: /任务/ }));
+    expect(mockTabs.tasks).toHaveBeenLastCalledWith(expect.objectContaining({ initialFilter: "all" }));
+  });
+
+  it("carries the node into a one-time backup intent, only for roles that may create tasks", async () => {
+    const view = renderAt("/app/nodes/42", undefined, () => <CurrentLocation />);
+    fireEvent.click(await screen.findByRole("button", { name: "创建备份任务" }));
+    const state = JSON.parse(screen.getByTestId("location-state").textContent ?? "null");
+    expect(screen.getByTestId("location")).toHaveTextContent("/app/tasks");
+    expect(state.openCreateTask).toBe(true);
+    expect(consumeNodeBackupIntent(state.nodeBackupIntent)).toEqual({ nodeId: 42 });
+    expect(consumeNodeBackupIntent(state.nodeBackupIntent)).toBeNull();
+    view.unmount();
+
+    mockAuth.role = "viewer";
+    renderAt("/app/nodes/42");
+    await screen.findByRole("heading", { name: "db-1" });
+    expect(screen.queryByRole("button", { name: "创建备份任务" })).not.toBeInTheDocument();
   });
 
   it("shows a record load failure once while profile is active", async () => {
@@ -316,10 +379,11 @@ describe("NodesDetailPage", () => {
     await screen.findByRole("heading", { name: "db-1" });
     fireEvent.click(screen.getByRole("tab", { name: /告警/ }));
     expect(screen.getByRole("tab", { name: /告警/ })).toHaveAttribute("aria-selected", "true");
-    expect(mockTabs.alerts).toHaveBeenCalledWith({
+    expect(mockTabs.alerts).toHaveBeenCalledWith(expect.objectContaining({
       nodeId: 42,
       token: "test-token",
-    });
+      initialFilter: "open",
+    }));
   });
 
   it("keeps the full tab row reachable in narrow viewports", async () => {
@@ -358,5 +422,54 @@ describe("NodesDetailPage", () => {
 
     fireEvent.keyDown(screen.getByRole("tab", { name: /异常事件/ }), { key: "Home" });
     expect(screen.getByRole("tab", { name: /概览/ })).toHaveAttribute("aria-selected", "true");
+  });
+
+  it("auto-scrolls the active anomaly tab horizontally into view on narrow viewports without vertical scroll", async () => {
+    const makeRect = (left: number, width: number): DOMRect => ({
+      x: left,
+      y: 140,
+      top: 140,
+      left,
+      right: left + width,
+      bottom: 184,
+      width,
+      height: 44,
+      toJSON: () => ({}),
+    });
+    const rectSpy = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (this.getAttribute("role") === "tablist") {
+        return makeRect(0, 390);
+      }
+      if (this.id === "node-detail-tab-anomaly") {
+        const scrollLeft = this.parentElement?.scrollLeft ?? 0;
+        return makeRect(357 - scrollLeft, 135);
+      }
+      if (this.id === "node-detail-tab-overview") {
+        const scrollLeft = this.parentElement?.scrollLeft ?? 0;
+        return makeRect(0 - scrollLeft, 88);
+      }
+      return makeRect(0, 0);
+    });
+    const scrollToSpy = vi.spyOn(window, "scrollTo").mockImplementation(() => undefined);
+    try {
+      renderAt("/app/nodes/42?tab=anomaly");
+      await screen.findByRole("heading", { name: "db-1" });
+      const tablist = screen.getByRole("tablist");
+      const anomalyTab = screen.getByRole("tab", { name: /异常事件/ });
+
+      expect(anomalyTab).toHaveAttribute("aria-selected", "true");
+      expect(tablist.scrollLeft).toBeGreaterThanOrEqual(102);
+      expect(anomalyTab.getBoundingClientRect().right).toBeLessThanOrEqual(tablist.getBoundingClientRect().right);
+      expect(scrollToSpy).not.toHaveBeenCalled();
+
+      fireEvent.keyDown(anomalyTab, { key: "Home" });
+      const overviewTab = screen.getByRole("tab", { name: /概览/ });
+      expect(overviewTab).toHaveAttribute("aria-selected", "true");
+      expect(tablist.scrollLeft).toBe(0);
+      expect(overviewTab.getBoundingClientRect().left).toBeGreaterThanOrEqual(tablist.getBoundingClientRect().left);
+    } finally {
+      rectSpy.mockRestore();
+      scrollToSpy.mockRestore();
+    }
   });
 });

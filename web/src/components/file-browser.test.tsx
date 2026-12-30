@@ -98,7 +98,7 @@ describe("FileBrowser", () => {
     expect(previewSignal).toBeInstanceOf(AbortSignal);
     expect(previewSignal?.aborted).toBe(false);
 
-    await user.click(screen.getByRole("button", { name: "Close" }));
+    await user.click(screen.getByRole("button", { name: "关闭" }));
     expect(previewSignal?.aborted).toBe(true);
   });
 });

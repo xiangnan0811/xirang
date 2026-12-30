@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { apiClient } from "./client";
-import { ApiError, AuthTransitionRejectedError, beginAuthTransitionBarrier, buildLoginRedirectPath, bumpAuthSessionGeneration, clearAuthTransitionBarrier, dismissTOTPActivationFailure, fetchWithFallback, isCredentialGrantRequiredError, isStepUpRequiredError, normalizeRedirectTarget, releaseAuthTransitionBarrier, request, requestStream } from "./core";
+import { ApiError, AuthTransitionRejectedError, beginAuthTransitionBarrier, buildLoginRedirectPath, bumpAuthSessionGeneration, clearAuthTransitionBarrier, clearSessionExpiredNotice, dismissTOTPActivationFailure, fetchWithFallback, isCredentialGrantRequiredError, isStepUpRequiredError, normalizeRedirectTarget, publishTOTPActivationFailure, readSessionExpiredNotice, releaseAuthTransitionBarrier, request, requestStream } from "./core";
 import { saveStepUpProof, STEP_UP_ACTIONS } from "@/lib/step-up-storage";
 import type * as TaskRunsModule from "./task-runs-api";
 
@@ -1635,5 +1635,169 @@ describe("requestStream", () => {
     expect(sessionStorage.getItem("xirang-auth-token")).toBe("token-a");
     expect(sessionStorage.getItem("xirang-step-up-proofs-v2")).toContain("relogin-proof");
     expect(location.href).toBe("http://localhost/app/settings?tab=maintenance");
+    expect(readSessionExpiredNotice()).toBe(false);
+  });
+});
+
+describe("session expired notice", () => {
+  const fetchMock = vi.fn();
+
+  function stubLocation(pathname = "/app/tasks", search = "", hash = "") {
+    const location = {
+      href: `http://localhost${pathname}${search}${hash}`,
+      hostname: "localhost",
+      pathname,
+      search,
+      hash,
+    };
+    vi.stubGlobal("window", { location, sessionStorage });
+    return location;
+  }
+
+  beforeEach(() => {
+    fetchMock.mockReset();
+    vi.stubGlobal("fetch", fetchMock);
+    sessionStorage.clear();
+    clearAuthTransitionBarrier();
+    dismissTOTPActivationFailure();
+    clearSessionExpiredNotice();
+  });
+
+  afterEach(() => {
+    clearAuthTransitionBarrier();
+    dismissTOTPActivationFailure();
+    clearSessionExpiredNotice();
+    sessionStorage.clear();
+    vi.unstubAllGlobals();
+  });
+
+  it("sets a non-sensitive one-shot marker on a current protected 401 and keeps exportJobId stripped", async () => {
+    const location = stubLocation("/app/backups/data", "?exportJobId=job-1&layout=table");
+    sessionStorage.setItem("xirang-auth-token", "secret-token-value");
+    fetchMock.mockResolvedValueOnce(
+      createMockResponse(401, JSON.stringify({ code: 401, message: "expired for admin@example.com" })),
+    );
+
+    await expect(request("/protected", { token: "secret-token-value" })).rejects.toMatchObject({ status: 401 });
+
+    expect(readSessionExpiredNotice()).toBe(true);
+    expect(sessionStorage.getItem("xirang-session-expired-notice")).toBe("1");
+    expect(sessionStorage.getItem("xirang-auth-token")).toBeNull();
+    expect(location.href).toBe("/login?redirect=%2Fapp%2Fbackups%2Fdata%3Flayout%3Dtable");
+
+    clearSessionExpiredNotice();
+    expect(readSessionExpiredNotice()).toBe(false);
+  });
+
+  it("sets the notice on a current protected requestStream 401", async () => {
+    const location = stubLocation("/app/settings", "?tab=maintenance");
+    sessionStorage.setItem("xirang-auth-token", "token-1");
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ code: 401, message: "expired" }), { status: 401 }),
+    );
+
+    await expect(requestStream("/system/backups/web/a.db/download", { token: "token-1" })).rejects.toMatchObject({
+      status: 401,
+    });
+
+    expect(readSessionExpiredNotice()).toBe(true);
+    expect(location.href).toContain("/login?redirect=");
+  });
+
+  it.each([
+    "/auth/logout",
+    "/auth/login",
+    "/auth/captcha",
+    "/auth/2fa/login",
+    "/auth/recovery/enrollment/verify",
+  ])("does not publish a session expired notice or redirect for %s 401", async (path) => {
+    const location = stubLocation("/app/tasks");
+    const originalHref = location.href;
+    sessionStorage.setItem("xirang-auth-token", "token-1");
+    fetchMock.mockResolvedValueOnce(createMockResponse(401, JSON.stringify({ code: 401, message: "unauthorized" })));
+
+    await expect(request(path, { method: "POST", token: "token-1" })).rejects.toMatchObject({ status: 401 });
+
+    expect(readSessionExpiredNotice()).toBe(false);
+    expect(sessionStorage.getItem("xirang-auth-token")).toBe("token-1");
+    expect(location.href).toBe(originalHref);
+  });
+
+  it("does not publish the notice for a stale 401 or a post-logout /auth/logout 401", async () => {
+    const location = stubLocation("/app/tasks");
+    const originalHref = location.href;
+    sessionStorage.setItem("xirang-auth-token", "old-token");
+
+    let resolveBody!: (value: string) => void;
+    const body = new Promise<string>((resolve) => {
+      resolveBody = resolve;
+    });
+    fetchMock.mockResolvedValueOnce({
+      status: 401,
+      ok: false,
+      headers: { get: vi.fn().mockReturnValue(null) },
+      text: vi.fn(() => body),
+    } as unknown as Response);
+
+    const stale = request("/tasks", { token: "old-token" });
+    await Promise.resolve();
+    sessionStorage.removeItem("xirang-auth-token");
+    bumpAuthSessionGeneration();
+    resolveBody(JSON.stringify({ code: 401, message: "expired" }));
+    await expect(stale).rejects.toMatchObject({ status: 401 });
+
+    fetchMock.mockResolvedValueOnce(createMockResponse(401, JSON.stringify({ code: 401, message: "revoked" })));
+    await expect(request("/auth/logout", { method: "POST", token: "old-token" })).rejects.toMatchObject({
+      status: 401,
+    });
+
+    expect(readSessionExpiredNotice()).toBe(false);
+    expect(location.href).toBe(originalHref);
+  });
+
+  it("clears any leftover notice on auth generation bump and activation failure notice", async () => {
+    const location = stubLocation("/app/settings");
+    sessionStorage.setItem("xirang-session-expired-notice", "1");
+    bumpAuthSessionGeneration();
+    expect(readSessionExpiredNotice()).toBe(false);
+
+    publishTOTPActivationFailure("install-failed");
+    fetchMock.mockResolvedValueOnce(createMockResponse(401, JSON.stringify({ code: 401, message: "expired" })));
+    await expect(request("/protected", { token: "token-1" })).rejects.toMatchObject({ status: 401 });
+
+    expect(readSessionExpiredNotice()).toBe(false);
+    expect(location.href).toContain("/login?redirect=");
+
+    sessionStorage.setItem("xirang-session-expired-notice", "1");
+    publishTOTPActivationFailure("uncertain");
+    expect(readSessionExpiredNotice()).toBe(false);
+  });
+
+  it("tolerates throwing sessionStorage during 401 expiry and notice helpers", async () => {
+    const throwingStorage = {
+      getItem: vi.fn(() => {
+        throw new Error("blocked");
+      }),
+      setItem: vi.fn(() => {
+        throw new Error("quota");
+      }),
+      removeItem: vi.fn(() => {
+        throw new Error("blocked");
+      }),
+    } as unknown as Storage;
+    const location = {
+      href: "http://localhost/app/tasks",
+      hostname: "localhost",
+      pathname: "/app/tasks",
+      search: "",
+      hash: "",
+    };
+    vi.stubGlobal("window", { location, sessionStorage: throwingStorage });
+    fetchMock.mockResolvedValueOnce(createMockResponse(401, JSON.stringify({ code: 401, message: "expired" })));
+
+    await expect(request("/protected", { token: "token-1" })).rejects.toMatchObject({ status: 401 });
+    expect(location.href).toBe("/login?redirect=%2Fapp%2Ftasks");
+    expect(readSessionExpiredNotice()).toBe(false);
+    expect(() => clearSessionExpiredNotice()).not.toThrow();
   });
 });

@@ -226,6 +226,22 @@ describe("LogsPage a11y smoke", () => {
     expect(results).toHaveNoViolations();
   });
 
+  it("空日志状态使用 h2 标题层级且无 axe violations", async () => {
+    liveLogsRef.current.logs = [];
+    const { container } = render(
+      <MemoryRouter>
+        <LogsPage />
+      </MemoryRouter>,
+    );
+
+    expect(
+      screen.getByRole("heading", { level: 2, name: i18n.t("logs.emptyTitle") }),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { level: 3 })).not.toBeInTheDocument();
+    const results = await runAxe(container);
+    expect(results).toHaveNoViolations();
+  });
+
   describe("exact run", () => {
     let originalIdentity = getAuthIdentitySnapshot();
 

@@ -43,7 +43,6 @@ vi.mock("@/context/nodes-context.hooks", () => ({
 vi.mock("@/context/ssh-keys-context.hooks", () => ({
   useSSHKeysContext: () => sshKeysRef.current,
 }));
-
 vi.mock("@/hooks/use-confirm", () => ({
   useConfirm: () => ({
     confirm: confirmMock,
@@ -113,7 +112,6 @@ function buildContext() {
     deleteNode: vi.fn().mockResolvedValue(undefined),
     deleteNodes: vi.fn().mockResolvedValue({ deleted: 0, notFoundIds: [] }),
     testNodeConnection: vi.fn().mockResolvedValue({ ok: true, message: "连接成功" }),
-    triggerNodeBackup: vi.fn().mockResolvedValue(undefined),
     refreshNodes: vi.fn().mockResolvedValue(undefined),
     nodesLoading: false,
     nodesError: null,

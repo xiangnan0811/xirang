@@ -142,7 +142,7 @@ it("blocks close while verifying, installs the replacement session, and keeps co
   await openVerifyStep(user);
   await user.click(screen.getByRole("button", { name: "验证并开启" }));
   expect(await screen.findByRole("status")).toHaveTextContent("正在验证，请保持对话框打开，等待结果。");
-  expect(screen.getByRole("button", { name: "Close" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: /^关闭$|^Close$/ })).toBeDisabled();
   await user.keyboard("{Escape}");
   expect(onOpenChange).not.toHaveBeenCalled();
 

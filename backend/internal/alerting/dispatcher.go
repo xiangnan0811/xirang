@@ -2280,6 +2280,9 @@ func (d *Dispatcher) checkDedupWindow(alert *model.Alert) (uint, bool, error) {
 // The alert flows through the standard silence/grouping/retry pipeline with
 // ErrorCode = "XR-SLO-<id>" and NodeID=0 sentinel for "platform" scope.
 func (d *Dispatcher) RaiseSLOBreach(def *model.SLODefinition, c *slo.Compliance) error {
+	if c.BurnRate1h == nil {
+		return nil
+	}
 	severity := "warning"
 	if c.ErrorBudgetRemainingPct <= 0 {
 		severity = "critical"
@@ -2293,8 +2296,8 @@ func (d *Dispatcher) RaiseSLOBreach(def *model.SLODefinition, c *slo.Compliance)
 		Severity:  severity,
 		Status:    "open",
 		Message: fmt.Sprintf(
-			"SLO %q: observed %.2f%% < threshold %.2f%%, 1h burn rate %.2f",
-			def.Name, c.Observed*100, def.Threshold*100, c.BurnRate1h,
+			"SLO %q: 1h burn rate ~%.3f (alert threshold %.2f), %dd observed %.2f%%, target %.2f%%",
+			def.Name, *c.BurnRate1h, slo.BreachAlertTriggerThreshold, def.WindowDays, c.Observed*100, def.Threshold*100,
 		),
 		TriggeredAt: time.Now(),
 	}

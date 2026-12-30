@@ -36,6 +36,11 @@ vi.mock("@/context/nodes-context.hooks", () => ({
 vi.mock("@/context/tasks-context.hooks", () => ({
   useTasksContext: () => tasksRef.current,
 }));
+const fetchDeliveryStatsMock = vi.fn();
+vi.mock("@/context/alerts-context.hooks", () => ({
+  useAlertsContext: () => ({ fetchAlertDeliveryStats: fetchDeliveryStatsMock }),
+}));
+vi.mock("@/components/setup-wizard", () => ({ SetupWizard: () => null }));
 vi.mock("@/context/auth-context.hooks", () => ({
   useAuth: () => ({ token: "test-token", username: "viewer", role: "viewer" }),
 }));
@@ -139,6 +144,7 @@ import { OverviewPage } from "../overview-page";
 describe("OverviewPage a11y smoke", () => {
   beforeEach(() => {
     mockNavigate.mockReset();
+    fetchDeliveryStatsMock.mockReset().mockResolvedValue({ windowHours: 24, totalSent: 3, totalFailed: 0, successRate: 100, byIntegration: [] });
     refreshNodesMock.mockReset().mockResolvedValue(undefined);
     refreshTasksMock.mockReset().mockResolvedValue(undefined);
     getBackupConfidenceMock.mockReset().mockResolvedValue({
@@ -215,6 +221,21 @@ describe("OverviewPage a11y smoke", () => {
     await screen.findByText("任务执行失败。");
     expect(screen.getByText("来源诊断").tagName).toBe("SUMMARY");
     expect(screen.getByRole("link", { name: "查看任务日志" })).toHaveAttribute("href", "/app/logs?task=1");
+    expect(await runAxe(container)).toHaveNoViolations();
+  });
+
+  it("current failure and failed delivery notices have no axe violations", async () => {
+    fetchDeliveryStatsMock.mockResolvedValue({ windowHours: 24, totalSent: 3, totalFailed: 1, successRate: 75, byIntegration: [] });
+    tasksRef.current = {
+      ...tasksRef.current,
+      tasks: [{
+        id: 2, name: "照片", policyName: "照片", nodeName: "Node-001", nodeId: 1, status: "failed", progress: 0,
+        startedAt: "-", speedMbps: 0, enabled: true, lastError: "SSH 连接失败: refused",
+      }],
+    };
+    const { container } = render(<OverviewPage />);
+    await screen.findByText("近 24 小时有 1 条通知投递失败");
+    expect(screen.getByRole("region", { name: "当前失败任务摘要" })).toBeInTheDocument();
     expect(await runAxe(container)).toHaveNoViolations();
   });
 

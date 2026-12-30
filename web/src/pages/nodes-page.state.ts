@@ -22,6 +22,7 @@ import { useConfirm } from "@/hooks/use-confirm";
 import { usePageFilters } from "@/hooks/use-page-filters";
 import { usePersistentState } from "@/hooks/use-persistent-state";
 import { useStepUpAction } from "@/hooks/use-step-up-action";
+import { createNodeBackupIntent, type NodeBackupIntentOrigin, type NodeBackupIntentSource } from "@/lib/node-backup-intent";
 import { sensitiveStepUpBlock } from "@/lib/sensitive-step-up";
 import { getErrorMessage } from "@/lib/utils";
 import type { NewNodeInput, NodeConnectionProbeOutcome, NodeDoctorResult, NodeHostKeyInfo, NodeHostKeyIssueCode, NodeRecord, NodeSaveResult, TaskRecord } from "@/types/domain";
@@ -50,6 +51,8 @@ type HostKeyIssueState = {
   /** Identity of the test that reported this host key; trust is bound to it when present. */
   probeToken?: string;
 };
+
+type NodeTestOperation = { nodeId: number; owner: symbol };
 
 function policyEmergencyTaskIds(tasks: readonly TaskRecord[], nodeId: number): number[] {
   const seen = new Set<number>();
@@ -88,10 +91,9 @@ export function useNodesPageState() {
     deleteNode,
     deleteNodes,
     testNodeConnection,
-    triggerNodeBackup,
     refreshNodes,
   } = useNodesContext();
-  const { sshKeys, refreshSSHKeys } = useSSHKeysContext();
+  const { sshKeys, sshKeysLoaded, sshKeysLoading, sshKeysError, refreshSSHKeys } = useSSHKeysContext();
 
   useEffect(() => {
     void refreshNodes();
@@ -99,20 +101,38 @@ export function useNodesPageState() {
   }, [refreshNodes, refreshSSHKeys]);
 
   const queryKeyword = searchParams.get("keyword") ?? "";
+  const rawLocatorNodeId = searchParams.get("volumeNodeId");
+  const locatorNodeId = useMemo(() => {
+    if (!rawLocatorNodeId || !/^[1-9]\d*$/.test(rawLocatorNodeId)) return null;
+    const parsed = Number(rawLocatorNodeId);
+    return Number.isSafeInteger(parsed) && String(parsed) === rawLocatorNodeId ? parsed : null;
+  }, [rawLocatorNodeId]);
+  const clearNodeLocator = () => {
+    setSearchParams((prev) => {
+      const next = new URLSearchParams(prev);
+      next.delete("volumeNodeId");
+      return next;
+    }, { replace: true });
+  };
   const {
     keyword, setKeyword,
     status: statusFilter, setStatus: setStatusFilter,
     tag: tagFilter, setTag: setTagFilter,
     sort: sortBy, setSort: setSortBy,
     deferredKeyword,
-    isFiltered: hasActiveFilters,
-    reset: resetFilters,
+    isFiltered: hasPageFilters,
+    reset: resetPageFilters,
   } = usePageFilters({
     keyword: { key: keywordStorageKey, default: "" },
     status: { key: statusStorageKey, default: "all" },
     tag: { key: tagStorageKey, default: "all" },
     sort: { key: sortStorageKey, default: "status" },
   }, globalSearch, setGlobalSearch);
+  const hasActiveFilters = hasPageFilters || locatorNodeId !== null;
+  const resetFilters = () => {
+    if (locatorNodeId !== null) clearNodeLocator();
+    resetPageFilters();
+  };
 
   useEffect(() => {
     if (sortBy === "disk-low") {
@@ -155,10 +175,26 @@ export function useNodesPageState() {
   const [fileBrowserTab, setFileBrowserTab] = useState<"files" | "docker">("files");
   const [editingNode, setEditingNode] = useState<NodeRecord | null>(null);
   const [pendingTests, setPendingTests] = useState<ReadonlyMap<number, symbol>>(() => new Map());
+  // Store Sonner's fresh ID per notification; reusing a dismissed ID lets its pending 200ms removal drop the new toast.
+  const probeToastIdsRef = useRef(new Map<number, string | number>());
+  const latestNodeTestOwnerRef = useRef(new Map<number, symbol>());
   type Feedback = "unknown" | "stale" | "failed";
   const [probeFeedback, setProbeFeedback] = useState<ReadonlyMap<number, Feedback>>(() => new Map());
   const recordFeedback = (id: number, kind: Feedback) => {
     setProbeFeedback((prev) => new Map(prev).set(id, kind));
+  };
+  const dismissProbeToast = (nodeId: number) => {
+    const toastId = probeToastIdsRef.current.get(nodeId);
+    if (toastId === undefined) return;
+    probeToastIdsRef.current.delete(nodeId);
+    toast.dismiss(toastId);
+  };
+  const showProbeToast = (nodeId: number, kind: "success" | "error" | "info", message: string) => {
+    dismissProbeToast(nodeId);
+    const toastId = toast[kind](message);
+    if (toastId !== undefined) {
+      probeToastIdsRef.current.set(nodeId, toastId);
+    }
   };
   const [doctorNode, setDoctorNode] = useState<NodeRecord | null>(null);
   const [doctorResult, setDoctorResult] = useState<NodeDoctorResult | null>(null);
@@ -176,7 +212,8 @@ export function useNodesPageState() {
   // Identity of the trust request that owns the pending state. An identity change retires it, so a
   // request from an earlier session cannot release a newer dialog's pending trust (A→B→A).
   const hostKeyTrustOperationRef = useRef(0);
-  const [triggeringNodeId, setTriggeringNodeId] = useState<number | null>(null);
+  // Emergency backup refused because two-factor authentication is off; a new object per attempt moves focus again.
+  const [stepUpRefusal, setStepUpRefusal] = useState<{ nodeId: number } | null>(null);
   const [selectedNodeIds, setSelectedNodeIds] = useState<number[]>([]);
   const [batchCmdOpen, setBatchCmdOpen] = useState(false);
   const [batchResultId, setBatchResultId] = useState<string | null>(null);
@@ -205,7 +242,7 @@ export function useNodesPageState() {
     setAuthIdentity({ token, role });
     setPendingTests(new Map());
     setProbeFeedback(new Map());
-    setTriggeringNodeId(null);
+    setStepUpRefusal(null);
     // 批量选择属于当前身份；切换账号或角色后不得沿用。
     setSelectedNodeIds([]);
     setEditorOpen(false);
@@ -229,6 +266,8 @@ export function useNodesPageState() {
 
   useLayoutEffect(() => {
     const reloadedNodes = reloadedNodesRef.current;
+    const probeToastIds = probeToastIdsRef.current;
+    const latestNodeTestOwners = latestNodeTestOwnerRef.current;
     roleRef.current = effectiveRole;
     authEpochRef.current += 1;
     mountedRef.current = true;
@@ -240,6 +279,11 @@ export function useNodesPageState() {
       authEpochRef.current += 1;
       mountedRef.current = false;
       reloadedNodes.clear();
+      latestNodeTestOwners.clear();
+      for (const toastId of probeToastIds.values()) {
+        toast.dismiss(toastId);
+      }
+      probeToastIds.clear();
       emergencyAbortRef.current?.abort();
       cancelPendingRef.current();
     };
@@ -320,6 +364,9 @@ export function useNodesPageState() {
   }, [nodes]);
 
   const filteredNodes = useMemo(() => {
+    if (locatorNodeId !== null) {
+      return nodes.filter((node) => node.id === locatorNodeId);
+    }
     const searchKey = deferredKeyword.trim().toLowerCase();
     return nodes.filter((node) => {
       // Counters, filter, search and sort follow the status the badges show (latest test evidence first).
@@ -338,7 +385,7 @@ export function useNodesPageState() {
       const candidate = `${node.name} ${node.host} ${node.ip} ${node.username} ${node.tags.join(" ")} ${status} ${statusLabel}`.toLowerCase();
       return candidate.includes(searchKey);
     });
-  }, [deferredKeyword, nodes, statusFilter, t, tagFilter]);
+  }, [deferredKeyword, locatorNodeId, nodes, statusFilter, t, tagFilter]);
 
   const sortedNodes = useMemo(() => {
     const list = [...filteredNodes];
@@ -396,6 +443,16 @@ export function useNodesPageState() {
     handleEditorOpenChange(true);
   };
 
+  // A create without a usable answer: the user recognised the saved node and continues by editing it.
+  const adoptCreatedNode = (node: NodeRecord) => {
+    if (roleRef.current !== "admin") {
+      return;
+    }
+    editorSessionRef.current += 1;
+    setEditingNode(node);
+    void refreshNodes();
+  };
+
   const latestKnownNode = (node: NodeRecord): NodeRecord => {
     const reloaded = reloadedNodesRef.current.get(node.id);
     if (!reloaded) {
@@ -427,9 +484,11 @@ export function useNodesPageState() {
     ));
   };
 
-  const startNodeTest = (nodeId: number) => {
+  const startNodeTest = (nodeId: number): NodeTestOperation => {
     retireHostKeyIssue([nodeId]);
-    const operation = { nodeId, owner: Symbol() };
+    dismissProbeToast(nodeId);
+    const operation: NodeTestOperation = { nodeId, owner: Symbol() };
+    latestNodeTestOwnerRef.current.set(nodeId, operation.owner);
     setPendingTests((prev) => new Map(prev).set(nodeId, operation.owner));
     setProbeFeedback((prev) => {
       if (!prev.has(nodeId)) return prev;
@@ -440,7 +499,13 @@ export function useNodesPageState() {
     return operation;
   };
 
-  const finishNodeTest = ({ nodeId, owner }: ReturnType<typeof startNodeTest>) => {
+  const isLatestNodeTest = ({ nodeId, owner }: NodeTestOperation) =>
+    latestNodeTestOwnerRef.current.get(nodeId) === owner;
+
+  const finishNodeTest = ({ nodeId, owner }: NodeTestOperation) => {
+    if (latestNodeTestOwnerRef.current.get(nodeId) === owner) {
+      latestNodeTestOwnerRef.current.delete(nodeId);
+    }
     setPendingTests((prev) => {
       if (prev.get(nodeId) !== owner) return prev;
       const next = new Map(prev);
@@ -461,7 +526,7 @@ export function useNodesPageState() {
       if (result.stale === "retest") {
         recordFeedback(nodeId, "stale");
         retireHostKeyIssue([nodeId]);
-        toast.info(t("nodes.connectionTestStale", { name: nodeName }));
+        showProbeToast(nodeId, "info", t("nodes.connectionTestStale", { name: nodeName }));
       }
       return;
     }
@@ -472,7 +537,7 @@ export function useNodesPageState() {
       // node must not replace it; report that node's failure as a toast instead.
       const trustOwner = hostKeyTrustOwnerRef.current;
       if (trustOwner !== null && trustOwner !== nodeId) {
-        toast.error(message);
+        showProbeToast(nodeId, "error", message);
         return;
       }
       setHostKeyIssue({
@@ -488,9 +553,9 @@ export function useNodesPageState() {
     // Plain results never touch the host key dialog: it belongs to whichever
     // node last reported a host key issue.
     if (result.ok) {
-      toast.success(message);
+      showProbeToast(nodeId, "success", message);
     } else {
-      toast.error(message);
+      showProbeToast(nodeId, "error", message);
     }
   };
 
@@ -556,13 +621,13 @@ export function useNodesPageState() {
       ? testNodeConnection(savedNodeId, { expectedRevision: savedRevision })
       : testNodeConnection(savedNodeId);
     void probe.then((result) => {
-      if (saveStillCurrent()) {
+      if (saveStillCurrent() && isLatestNodeTest(testOperation)) {
         presentProbeResult(savedNodeId, input.name, result, false);
       }
     }).catch((error: unknown) => {
-      if (saveStillCurrent()) {
+      if (saveStillCurrent() && isLatestNodeTest(testOperation)) {
         recordFeedback(savedNodeId, "unknown");
-        toast.error(getErrorMessage(error));
+        showProbeToast(savedNodeId, "error", getErrorMessage(error));
       }
     }).finally(() => {
       if (saveStillCurrent()) {
@@ -724,6 +789,7 @@ export function useNodesPageState() {
     const ok = await confirm({
       title: t("nodes.confirmDeleteTitle"),
       description: t("nodes.confirmDeleteNodeDesc", { name: node.name }),
+      tone: "destructive",
     });
     if (!ok || !deleteStillCurrent()) {
       return;
@@ -781,6 +847,7 @@ export function useNodesPageState() {
     const ok = await confirm({
       title: t("nodes.bulkDeleteConfirmTitle"),
       description: t("nodes.bulkDeleteConfirmDesc", { count: ids.length }),
+      tone: "destructive",
     });
     if (!ok || !bulkStillCurrent()) {
       return;
@@ -814,25 +881,26 @@ export function useNodesPageState() {
     }
     const authEpoch = authEpochRef.current;
     const sessionGeneration = getAuthSessionGeneration();
-    const testStillCurrent = () => authEpochRef.current === authEpoch
+    const testStillCurrent = () => mountedRef.current
+      && authEpochRef.current === authEpoch
       && getAuthSessionGeneration() === sessionGeneration
       && (roleRef.current === "admin" || roleRef.current === "operator");
     const testOperation = startNodeTest(node.id);
     try {
       const result = await testNodeConnection(node.id);
-      if (!testStillCurrent()) {
+      if (!testStillCurrent() || !isLatestNodeTest(testOperation)) {
         return;
       }
       finishNodeTest(testOperation);
       presentProbeResult(node.id, node.name, result, true);
     } catch (error) {
-      if (!testStillCurrent()) {
+      if (!testStillCurrent() || !isLatestNodeTest(testOperation)) {
         return;
       }
       finishNodeTest(testOperation);
       recordFeedback(node.id, "unknown");
       if (fromEditor) throw error;
-      toast.error(getErrorMessage(error));
+      showProbeToast(node.id, "error", getErrorMessage(error));
     }
   };
 
@@ -898,17 +966,17 @@ export function useNodesPageState() {
     const testOperation = startNodeTest(retestNodeId);
     try {
       const result = await testNodeConnection(retestNodeId);
-      if (!trustStillCurrent()) {
+      if (!trustStillCurrent() || !isLatestNodeTest(testOperation)) {
         return;
       }
       presentProbeResult(retestNodeId, issue.nodeName, result, true);
     } catch (error) {
-      if (!trustStillCurrent()) {
+      if (!trustStillCurrent() || !isLatestNodeTest(testOperation)) {
         return;
       }
       // The dialog is already closed once trust succeeded; report retest failures as a toast.
       recordFeedback(retestNodeId, "unknown");
-      toast.error(`${issue.nodeName}：${getErrorMessage(error)}`);
+      showProbeToast(retestNodeId, "error", `${issue.nodeName}：${getErrorMessage(error)}`);
     } finally {
       if (trustStillCurrent()) {
         finishNodeTest(testOperation);
@@ -931,30 +999,17 @@ export function useNodesPageState() {
     navigate("/app/settings?tab=system");
   };
 
-  const handleTriggerBackup = async (nodeId: number, nodeName: string) => {
+  // Opens the task form with this node filled in; nothing is created until that form is submitted.
+  const openBackupTask = (
+    nodeId: number,
+    sourcePath?: string,
+    source?: NodeBackupIntentSource,
+    origin?: NodeBackupIntentOrigin,
+  ) => {
     if (roleRef.current !== "admin" && roleRef.current !== "operator") {
       return;
     }
-    const authEpoch = authEpochRef.current;
-    const backupStillCurrent = () => authEpochRef.current === authEpoch
-      && (roleRef.current === "admin" || roleRef.current === "operator");
-    try {
-      setTriggeringNodeId(nodeId);
-      await triggerNodeBackup(nodeId);
-      if (!backupStillCurrent()) {
-        return;
-      }
-      toast.success(t("nodes.backupTriggered", { name: nodeName }));
-    } catch (error) {
-      if (!backupStillCurrent()) {
-        return;
-      }
-      toast.error(getErrorMessage(error));
-    } finally {
-      if (backupStillCurrent()) {
-        setTriggeringNodeId(null);
-      }
-    }
+    navigate("/app/tasks", { state: createNodeBackupIntent(nodeId, sourcePath, source, origin) });
   };
 
   const handleImportCSV = async (file: File) => {
@@ -1049,11 +1104,12 @@ export function useNodesPageState() {
     setTerminalKey((key) => key + 1);
   };
 
-  const openFileBrowser = (node: NodeRecord, opener?: EventTarget | null) => {
+  const openFileBrowser = (node: NodeRecord, opener?: EventTarget | null, tab: "files" | "docker" = "files") => {
     if (roleRef.current !== "admin" && roleRef.current !== "operator") {
       return;
     }
     fileBrowserOpenerRef.current = dialogOpenerFromTarget(opener);
+    setFileBrowserTab(tab);
     setFileBrowserNode(node);
   };
 
@@ -1074,7 +1130,9 @@ export function useNodesPageState() {
   const handleEmergencyBackup = async (nodeId: number, nodeName: string) => {
     if (roleRef.current !== "admin" && roleRef.current !== "operator") return;
     if (!token || emergencyOperationRef.current !== 0) return;
-    if (sensitiveStepUpBlock({ token, totpEnabled }) !== "ready") return;
+    const stepUpBlock = sensitiveStepUpBlock({ token, totpEnabled });
+    setStepUpRefusal(stepUpBlock === "prerequisite" ? { nodeId } : null);
+    if (stepUpBlock !== "ready") return;
     const operationId = emergencyOperationRef.current + 1;
     emergencyOperationRef.current = operationId;
     const sessionGeneration = getAuthSessionGeneration();
@@ -1116,12 +1174,26 @@ export function useNodesPageState() {
           if (!isCurrentAttempt()) return;
           const result = await apiClient.emergencyBackup(capturedToken, nodeId, proof);
           if (!isCurrentAttempt()) return;
-          const summary = t("nodes.emergencyBackupTriggered", { count: result.triggered });
           if (result.errors.length > 0) {
-            toast.error(`${summary} ${result.errors.join(" | ")}`);
+            if (result.triggered === 0) {
+              const failed = t("nodes.emergencyBackupFailed", {
+                errorCount: result.errors.length,
+              });
+              toast.error(`${failed} ${result.errors.join(" | ")}`);
+              return;
+            }
+            const partial = t("nodes.emergencyBackupPartial", {
+              count: result.triggered,
+              errorCount: result.errors.length,
+            });
+            toast.error(`${partial} ${result.errors.join(" | ")}`);
             return;
           }
-          toast.success(summary);
+          if (result.triggered === 0) {
+            toast.info(t("nodes.emergencyBackupNoneTriggered"));
+            return;
+          }
+          toast.success(t("nodes.emergencyBackupTriggered", { count: result.triggered }));
         } catch (error) {
           // A rejection that lands after unmount or session change must not reach
           // useStepUpAction, which would open a global OTP for the abandoned operation.
@@ -1163,6 +1235,10 @@ export function useNodesPageState() {
     // data
     nodes,
     sshKeys,
+    sshKeysLoaded,
+    sshKeysLoading,
+    sshKeysError,
+    refreshSSHKeys,
     loading: (nodesLoading || !nodesLoaded) && nodes.length === 0 && !nodesError,
     requestFailed: Boolean(nodesError) && nodes.length === 0,
     inventoryEmpty: nodesLoaded && !nodesLoading && !nodesError && nodes.length === 0,
@@ -1184,6 +1260,9 @@ export function useNodesPageState() {
     setViewMode,
     groupView,
     setGroupView,
+    // locator
+    locatorNodeId,
+    clearNodeLocator,
     // computed
     nodeStats,
     sortedNodes,
@@ -1197,8 +1276,8 @@ export function useNodesPageState() {
     pendingTests,
     probeFeedback,
     doctorNodeId: doctorLoading ? doctorNode?.id ?? null : null,
-    triggeringNodeId,
     emergencyNodeId,
+    stepUpRefusal,
     // editor
     editorOpen,
     handleEditorOpenChange,
@@ -1251,6 +1330,7 @@ export function useNodesPageState() {
     // handlers
     openCreateDialog,
     openEditDialog,
+    adoptCreatedNode,
     handleSaveNode,
     reloadEditingNode,
     handleTestConnection,
@@ -1260,7 +1340,7 @@ export function useNodesPageState() {
     toggleSelectAllVisible,
     handleBulkDelete,
     onTestNode,
-    handleTriggerBackup,
+    openBackupTask,
     handleImportCSV,
     handleExportCSV,
     handleEmergencyBackup,

@@ -140,6 +140,11 @@ export const AppRouter = createBrowserRouter([
   },
   {
     path: "*",
-    element: <LazyPage><NotFoundPage /></LazyPage>
+    // Outside the app shell nothing else provides the landmark, gutters or measure.
+    element: (
+      <main className="mx-auto w-full max-w-3xl px-4 py-8">
+        <LazyPage><NotFoundPage /></LazyPage>
+      </main>
+    )
   }
 ]);

@@ -6,9 +6,12 @@ import { alertStatusMeta } from "@/pages/notifications-page.utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
+import { InlineAlert } from "@/components/ui/inline-alert";
+import { formatTime } from "@/lib/date-utils";
 import { getSeverityMeta } from "@/lib/status";
 import type { AlertDeliveryRecord, AlertRecord } from "@/types/domain";
 import { AlertBulkActions } from "./alert-bulk-actions";
+import { canResendDelivery, isPolicyBlocked } from "./alert-delivery.utils";
 import { AlertEscalationTimeline, AnomalyAlertContext } from "./alert-detail";
 import { AlertEscalationPreview } from "@/components/escalation-preview";
 import { parseNotificationAlertId } from "@/lib/notification-config-context";
@@ -27,6 +30,8 @@ export type AlertListProps = {
   deliveryOpenAlertId: string | null;
   deliveryLoadingAlertId: string | null;
   deliveryMap: Record<string, AlertDeliveryRecord[]>;
+  /** When the latest delivery read of an alert failed, keyed by alert id. */
+  deliveryFailedAt?: Record<string, string>;
   /** Optional `{id: { count }}` lookup populated lazily when a delivery
    *  panel opens. count > 1 means this alert is part of an in-memory
    *  grouping window; the row renders a "+N 条同类" badge. */
@@ -37,6 +42,8 @@ export type AlertListProps = {
   hasUnknownDeliveries?: boolean;
   integrationNameMap: Map<string, string>;
   selectedAlertIds: string[];
+  /** Extra target alert loaded outside the list query; excluded from batch selection and select-all. */
+  pinnedTargetAlertId?: string | null;
   bulkResolving: boolean;
   canWriteAlerts: boolean;
   canTriggerTasks: boolean;
@@ -71,6 +78,7 @@ export function AlertList({
   deliveryOpenAlertId,
   deliveryLoadingAlertId,
   deliveryMap,
+  deliveryFailedAt,
   groupInfoMap,
   retryingDeliveryKey,
   retryingAllAlertId,
@@ -78,6 +86,7 @@ export function AlertList({
   hasUnknownDeliveries,
   integrationNameMap,
   selectedAlertIds,
+  pinnedTargetAlertId = null,
   bulkResolving,
   canWriteAlerts,
   canTriggerTasks,
@@ -102,7 +111,7 @@ export function AlertList({
   const { t } = useTranslation();
 
   const selectedSet = new Set(selectedAlertIds);
-  const visibleUnresolvedAlerts = alerts.filter((alert) => alert.status !== "resolved");
+  const visibleUnresolvedAlerts = alerts.filter((alert) => alert.status !== "resolved" && alert.id !== pinnedTargetAlertId);
   const allVisibleSelected = visibleUnresolvedAlerts.length > 0 && visibleUnresolvedAlerts.every((alert) => selectedSet.has(alert.id));
   const someVisibleSelected = visibleUnresolvedAlerts.some((alert) => selectedSet.has(alert.id));
 
@@ -164,6 +173,8 @@ export function AlertList({
     const deliveryPanelId = `alert-delivery-panel-${alert.id}`;
     const canonicalId = parseNotificationAlertId(alert.id);
     const numericId = canonicalId === null ? null : Number(canonicalId);
+    const deliveries = deliveryMap[alert.id] ?? [];
+    const failedAt = deliveryFailedAt?.[alert.id];
     return (
       <div
         id={deliveryPanelId}
@@ -181,10 +192,21 @@ export function AlertList({
           </div>
         ) : null}
         {deliveryLoadingAlertId === alert.id ? (
-          <p className="text-xs text-muted-foreground">{t("notifications.deliveryLoading")}</p>
-        ) : (deliveryMap[alert.id] ?? []).length ? (
+          <p role="status" className="text-xs text-muted-foreground">{t("notifications.deliveryLoading")}</p>
+        ) : failedAt !== undefined ? (
+          <InlineAlert tone="warning" title={t("notifications.recordDeliveryLoadFailed")}>
+            <p>{t("notifications.recordDeliveryLoadFailedDesc")}</p>
+            <p className="tabular-nums">{t("notifications.recordFailedAt", { time: failedAt })}</p>
+            {/* An unresolved resend already offers the same read as "recheck" above. */}
+            {hasUnknownDeliveries ? null : (
+              <Button size="sm" variant="outline" className="mt-2" onClick={() => onRecheckDeliveries(alert.id)}>
+                {t("common.retry")}
+              </Button>
+            )}
+          </InlineAlert>
+        ) : deliveries.length ? (
           <div className="space-y-2">
-            {canRetryDelivery && (deliveryMap[alert.id] ?? []).some((d) => d.status === "failed" && !d.nextRetryAt && !unknownDeliveryIds?.has(d.id)) ? (
+            {canRetryDelivery && deliveries.some((delivery) => canResendDelivery(delivery, unknownDeliveryIds)) ? (
               <Button
                 size="sm"
                 variant="outline"
@@ -195,14 +217,23 @@ export function AlertList({
                 {t("notifications.resendAllFailed")}
               </Button>
             ) : null}
-            {(deliveryMap[alert.id] ?? []).map((delivery) => {
+            {!canRetryDelivery && deliveries.some((delivery) => canResendDelivery(delivery)) ? (
+              <p className="text-xs text-muted-foreground">{t("notifications.recordReadOnlyHint")}</p>
+            ) : null}
+            {deliveries.map((delivery) => {
               const statusMeta = getDeliveryStatusMeta(delivery.status);
-              const isRetryable = delivery.status === "failed" && !delivery.nextRetryAt && !unknownDeliveryIds?.has(delivery.id);
+              const isRetryable = canResendDelivery(delivery, unknownDeliveryIds);
+              const blocked = isPolicyBlocked(delivery);
               return (
                 <div key={delivery.id} className="rounded border border-border bg-card px-2 py-1.5 text-xs">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="font-medium">
-                      {integrationNameMap.get(delivery.integrationId) ?? delivery.integrationId}
+                    <span className="flex min-w-0 flex-wrap items-baseline gap-x-2">
+                      <span className="font-medium [overflow-wrap:anywhere]">
+                        {integrationNameMap.get(delivery.integrationId) ?? delivery.integrationId}
+                      </span>
+                      <span className="tabular-nums text-muted-foreground">
+                        {t("notifications.failedView.deliveryId", { id: delivery.id.replace(/^delivery-/, "") })}
+                      </span>
                     </span>
                     <Badge tone={statusMeta.tone}>
                       {statusMeta.label}
@@ -214,15 +245,20 @@ export function AlertList({
                   )}
                   {delivery.nextRetryAt && (
                     <p className="mt-0.5 text-muted-foreground">
-                      {t("notifications.deliveryNextRetry", { time: new Date(delivery.nextRetryAt).toLocaleString() })}
+                      {t("notifications.deliveryNextRetry", { time: formatTime(delivery.nextRetryAt) })}
                     </p>
                   )}
                   {delivery.lastError ? (
-                    <p className="mt-0.5 text-destructive truncate max-w-xs" title={delivery.lastError}>
-                      {delivery.lastError.length > 120 ? delivery.lastError.slice(0, 120) + "…" : delivery.lastError}
+                    <p className="mt-0.5 whitespace-pre-wrap text-[hsl(var(--destructive-text))] [overflow-wrap:anywhere]">
+                      {delivery.lastError}
                     </p>
                   ) : null}
-                  {canRetryDelivery && (isRetryable || delivery.status === "retrying" || (delivery.status === "failed" && !!delivery.nextRetryAt) || unknownDeliveryIds?.has(delivery.id)) ? (
+                  {blocked && delivery.status === "failed" ? (
+                    <p className="mt-0.5 text-muted-foreground">
+                      {t("notifications.recordResendBlockedDecision", { decision: delivery.decision })}
+                    </p>
+                  ) : null}
+                  {canRetryDelivery && !blocked && (isRetryable || delivery.status === "retrying" || (delivery.status === "failed" && !!delivery.nextRetryAt) || unknownDeliveryIds?.has(delivery.id)) ? (
                     <Button
                       className="mt-2"
                       size="sm"
@@ -241,7 +277,7 @@ export function AlertList({
         ) : (
           <p className="text-xs text-muted-foreground">{t("notifications.noDeliveryRecords")}</p>
         )}
-        {numericId !== null ? <AlertEscalationTimeline token={token} alertId={numericId} /> : null}
+        {numericId !== null ? <AlertEscalationTimeline token={token} alertId={numericId} integrationNameMap={integrationNameMap} /> : null}
         <p className="mt-2 text-xs text-muted-foreground">{t("tasks.executionGuidance.alertMeaning")}</p>
         {taskGuidance(alert)}
         {Number.isSafeInteger(alert.taskId) && alert.taskId && alert.taskId > 0 ? (
@@ -279,8 +315,8 @@ export function AlertList({
                 <div className="flex flex-wrap items-center gap-2">
                   {canWriteAlerts ? (
                     <Checkbox
-                      checked={selectedSet.has(alert.id)}
-                      disabled={alert.status === "resolved" || bulkResolving}
+                      checked={alert.id !== pinnedTargetAlertId && selectedSet.has(alert.id)}
+                      disabled={alert.status === "resolved" || bulkResolving || alert.id === pinnedTargetAlertId}
                       aria-label={t("notifications.selectAlert", { node: displayNode, code: alert.errorCode })}
                       onCheckedChange={(checked) => onSelectionChange(alert.id, checked === true)}
                     />
@@ -303,7 +339,7 @@ export function AlertList({
                     </Badge>
                   ) : null}
                 </div>
-                <p className="mt-1.5 text-sm">{alert.message}</p>
+                <p className="mt-1.5 text-sm [overflow-wrap:anywhere]">{alert.message}</p>
                 {taskGuidance(alert)}
                 <div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-xs text-muted-foreground">
                   {alert.taskId ? (
@@ -344,7 +380,8 @@ export function AlertList({
   // --- 表格视图 ---
   const renderTableView = (items: AlertRecord[]) => (
     <div className="rounded-lg border border-border bg-card overflow-x-auto">
-      <table className="min-w-[960px] text-left text-sm w-full">
+      {/* Fixed columns: the message gives way first, so row actions stay in view on a 1280px screen. */}
+      <table className="w-full min-w-[900px] table-fixed text-left text-sm">
         <thead>
           <tr className="border-b border-border bg-muted/35 text-mini uppercase tracking-wide text-muted-foreground">
             {canWriteAlerts ? (
@@ -357,23 +394,23 @@ export function AlertList({
                 />
               </th>
             ) : null}
-            <th scope="col" {...sortableThProps("severity")} className="px-3 py-2.5 w-[80px] cursor-pointer select-none">
+            <th scope="col" {...sortableThProps("severity")} className="px-3 py-2.5 w-[92px] cursor-pointer select-none">
               {t("notifications.colSeverity")} {sortIndicator("severity")}
             </th>
-            <th scope="col" {...sortableThProps("node_name")} className="px-3 py-2.5 w-[150px] cursor-pointer select-none">
+            <th scope="col" {...sortableThProps("node_name")} className="px-3 py-2.5 w-[116px] cursor-pointer select-none">
               {t("notifications.colNode")} {sortIndicator("node_name")}
             </th>
             <th scope="col" className="px-3 py-2.5">
               {t("notifications.colMessage")}
             </th>
-            <th scope="col" className="px-3 py-2.5 w-[120px]">{t("notifications.colPolicy")}</th>
-            <th scope="col" {...sortableThProps("triggered_at")} className="px-3 py-2.5 w-[160px] cursor-pointer select-none">
+            <th scope="col" className="px-3 py-2.5 w-[104px]">{t("notifications.colPolicy")}</th>
+            <th scope="col" {...sortableThProps("triggered_at")} className="px-3 py-2.5 w-[100px] cursor-pointer select-none">
               {t("notifications.colTime")} {sortIndicator("triggered_at")}
             </th>
-            <th scope="col" {...sortableThProps("status")} className="px-3 py-2.5 w-[100px] cursor-pointer select-none">
+            <th scope="col" {...sortableThProps("status")} className="px-3 py-2.5 w-[124px] cursor-pointer select-none">
               {t("notifications.colStatus")} {sortIndicator("status")}
             </th>
-            <th scope="col" className="px-3 py-2.5 w-[120px]">{t("common.actions")}</th>
+            <th scope="col" className="px-3 py-2.5 w-[192px]">{t("common.actions")}</th>
           </tr>
         </thead>
         <tbody>
@@ -390,8 +427,8 @@ export function AlertList({
                 {canWriteAlerts ? (
                   <td className="px-3 py-2.5">
                     <Checkbox
-                      checked={selectedSet.has(alert.id)}
-                      disabled={alert.status === "resolved" || bulkResolving}
+                      checked={alert.id !== pinnedTargetAlertId && selectedSet.has(alert.id)}
+                      disabled={alert.status === "resolved" || bulkResolving || alert.id === pinnedTargetAlertId}
                       aria-label={t("notifications.selectAlert", { node: displayNode, code: alert.errorCode })}
                       onCheckedChange={(checked) => onSelectionChange(alert.id, checked === true)}
                     />
@@ -400,10 +437,10 @@ export function AlertList({
                 <td className="px-3 py-2.5">
                   <Badge tone={severity.variant}>{severity.label}</Badge>
                 </td>
-                <td className="px-3 py-2.5 font-medium">{displayNode}</td>
-                <td className="px-3 py-2.5 max-w-[300px]" title={alert.message}>
+                <td className="px-3 py-2.5 font-medium [overflow-wrap:anywhere]">{displayNode}</td>
+                <td className="px-3 py-2.5" title={alert.message}>
                   <div className="flex items-center gap-2 min-w-0">
-                    <span className="truncate">{alert.message}</span>
+                    <span className="line-clamp-2 min-w-0 [overflow-wrap:anywhere]">{alert.message}</span>
                     {groupInfoMap?.[alert.id]?.count != null && groupInfoMap[alert.id].count > 1 ? (
                       <Badge
                         tone="neutral"
@@ -419,7 +456,7 @@ export function AlertList({
                   </div>
                   {taskGuidance(alert)}
                 </td>
-                <td className="px-3 py-2.5 text-muted-foreground text-xs">{alert.policyName}</td>
+                <td className="px-3 py-2.5 text-muted-foreground text-xs [overflow-wrap:anywhere]">{alert.policyName}</td>
                 <td className="px-3 py-2.5 text-muted-foreground text-xs">{alert.triggeredAt}</td>
                 <td className="px-3 py-2.5">
                   <Badge tone={status.variant}>{status.label}</Badge>
@@ -431,7 +468,7 @@ export function AlertList({
                     canWriteAlerts={canWriteAlerts}
                     canTriggerTasks={canTriggerTasks}
                     retryBusy={retryBusy}
-                  retryDisabled={Boolean(alert.taskId && unknownRetryTaskIds?.has(alert.taskId))}
+                    retryDisabled={Boolean(alert.taskId && unknownRetryTaskIds?.has(alert.taskId))}
                     canManageSilences={canManageSilences}
                     onRetry={onRetry}
                     onAck={onAck}

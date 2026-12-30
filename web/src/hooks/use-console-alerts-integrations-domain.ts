@@ -96,6 +96,8 @@ export function useAlertsIntegrationsDomain({
   // 写入前及 React 实际执行 functional updater 时都核对所属身份。
   const setOwnedIntegrations = useCallback<Dispatch<SetStateAction<IntegrationChannel[]>>>((action) => {
     if (!isCurrentOwner()) return;
+    // A read started before a successful mutation cannot publish its older snapshot.
+    if (typeof action === "function") refreshIntegrationsAbortRef.current?.abort();
     setIntegrations((prev) => {
       if (!isCurrentOwner()) return prev;
       return typeof action === "function" ? action(prev) : action;
@@ -103,21 +105,23 @@ export function useAlertsIntegrationsDomain({
   }, [isCurrentOwner, setIntegrations]);
 
   const refreshIntegrations = useCallback(async () => {
-    if (!token) return;
+    if (!token || !isCurrentOwner()) return;
     refreshIntegrationsAbortRef.current?.abort();
-    refreshIntegrationsAbortRef.current = null;
     const attempt = ++refreshAttemptRef.current;
     const mountRevision = mountRevisionRef.current;
-    if (!isCurrentOwner()) return;
     const controller = new AbortController();
     refreshIntegrationsAbortRef.current = controller;
     try {
       const result = await apiClient.getIntegrations(token, { signal: controller.signal });
-      if (controller.signal.aborted || attempt !== refreshAttemptRef.current
-        || mountRevision !== mountRevisionRef.current || !isCurrentOwner()) return;
+      if (mountRevision !== mountRevisionRef.current || !isCurrentOwner()) return;
+      // A write or another read can supersede this attempt without ending
+      // the session. Never acknowledge an unapplied response as a fresh list.
+      controller.signal.throwIfAborted();
       setOwnedIntegrations(result);
-    } catch {
-      // 按需刷新失败时静默处理
+    } catch (error) {
+      if (mountRevision !== mountRevisionRef.current || !isCurrentOwner()) return;
+      if (!controller.signal.aborted && attempt === refreshAttemptRef.current) setOwnedIntegrations([]);
+      throw error;
     } finally {
       if (refreshIntegrationsAbortRef.current === controller) {
         refreshIntegrationsAbortRef.current = null;

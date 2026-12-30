@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Shield } from "lucide-react";
 import { toast } from "@/components/ui/toast-sonner";
@@ -18,6 +18,13 @@ import { getErrorMessage } from "@/lib/utils";
 import { useConfirm } from "@/hooks/use-confirm";
 import { InlineAlert } from "@/components/ui/inline-alert";
 import { Button } from "@/components/ui/button";
+import {
+  credentialFieldHintKey,
+  credentialFieldLabel,
+  credentialFieldPlaceholder,
+  credentialTypeLabel,
+  isPrimaryCredentialField,
+} from "@/components/credential-editor-dialog.utils";
 
 type CredentialEditorDialogProps = {
   open: boolean;
@@ -25,6 +32,17 @@ type CredentialEditorDialogProps = {
   editingCredential?: AppCredential | null;
   onSaved: () => void;
   onCloseAutoFocus?: DialogCloseAutoFocus;
+  /** Type selected when creating; the user may still switch among `allowedTypes`. */
+  initialType?: string;
+  /** Limits which types can be created; a single entry locks the type. */
+  allowedTypes?: readonly string[];
+  /**
+   * Called once with the server-confirmed credential after a create, before `onSaved`. Never called for
+   * an unknown result, after closing, or once the identity changed.
+   */
+  onCreated?: (credential: AppCredential) => void;
+  /** The single-database dump connects as an explicit account, although the type itself allows none. */
+  requirePostgresUser?: boolean;
 };
 
 export function CredentialEditorDialog(props: CredentialEditorDialogProps) {
@@ -37,6 +55,10 @@ function CredentialEditorSession({
   editingCredential,
   onSaved,
   onCloseAutoFocus,
+  initialType,
+  allowedTypes,
+  onCreated,
+  requirePostgresUser = false,
 }: CredentialEditorDialogProps) {
   const { t } = useTranslation();
   const { token, role, authTransitioning } = useAuth();
@@ -44,6 +66,11 @@ function CredentialEditorSession({
   const savingRef = useRef(false);
   const unknownRef = useRef(false);
   const recoveryReadRef = useRef<AbortController | null>(null);
+  // Latest identity, so a reply that arrives after losing admin access is dropped.
+  const identityRef = useRef({ token, role });
+  useLayoutEffect(() => {
+    identityRef.current = { token, role };
+  }, [token, role]);
   useLayoutEffect(() => {
     mountedRef.current = true;
     return () => { mountedRef.current = false; recoveryReadRef.current?.abort(); };
@@ -51,7 +78,7 @@ function CredentialEditorSession({
 
   const [profiles, setProfiles] = useState<ProfileSchema[]>([]);
   const [loadingProfiles, setLoadingProfiles] = useState(open && Boolean(token));
-  const [selectedProfileId, setSelectedProfileId] = useState(editingCredential?.type ?? "");
+  const [selectedProfileId, setSelectedProfileId] = useState(editingCredential?.type ?? initialType ?? "");
   const [saving, setSaving] = useState(false);
   const [profileError, setProfileError] = useState(false);
   const [reload, setReload] = useState(0);
@@ -61,9 +88,14 @@ function CredentialEditorSession({
 
   const [name, setName] = useState(editingCredential?.name ?? "");
   const [description, setDescription] = useState(editingCredential?.description ?? "");
-  const [fieldValues, setFieldValues] = useState<Record<string, string>>(() =>
-    Object.fromEntries(Object.entries(editingCredential?.config ?? {}).map(([key, value]) => [key, value ?? ""])),
-  );
+  // Kept per type: switching away and back restores what was typed, and no value reaches another type.
+  const [valuesByType, setValuesByType] = useState<Record<string, Record<string, string>>>(() => editingCredential
+    ? { [editingCredential.type]: Object.fromEntries(
+      Object.entries(editingCredential.config).map(([key, value]) => [key, value ?? ""]),
+    ) }
+    : {});
+  const [errors, setErrors] = useState<Record<string, string>>({});
+  const [moreOpen, setMoreOpen] = useState(Boolean(editingCredential?.description || editingCredential?.config.port));
 
   const isEditing = Boolean(editingCredential);
 
@@ -79,65 +111,57 @@ function CredentialEditorSession({
     return () => controller.abort();
   }, [open, token, reload]);
 
-  const selectedProfile = useMemo(
-    () => profiles.find((p) => p.credentialType === selectedProfileId) ?? null,
-    [profiles, selectedProfileId],
-  );
+  const selectedProfile = profiles.find((p) => p.credentialType === selectedProfileId) ?? null;
 
-  const profileOptions = useMemo(() => {
-    const nonDocker = profiles.filter((p) => !p.isDocker);
-    const docker = profiles.filter((p) => p.isDocker);
-    return { nonDocker, docker };
-  }, [profiles]);
+  const selectableProfiles = isEditing || !allowedTypes
+    ? profiles
+    : profiles.filter((p) => allowedTypes.includes(p.credentialType));
+  const hostProfiles = selectableProfiles.filter((p) => !p.isDocker);
+  const dockerProfiles = selectableProfiles.filter((p) => p.isDocker);
+  const fieldValues = valuesByType[selectedProfileId] ?? {};
+  const isRequired = (field: ConfigField) => field.required
+    || (requirePostgresUser && field.key === "user" && ["postgres", "docker-postgres"].includes(selectedProfileId));
+
+  const clearError = (key: string) => {
+    setErrors((prev) => (prev[key] ? { ...prev, [key]: "" } : prev));
+  };
 
   const handleProfileChange = (value: string) => {
     setSelectedProfileId(value);
-    if (!isEditing) {
-      setFieldValues({});
-    }
+    setErrors({});
   };
 
   const handleFieldChange = (key: string, value: string) => {
-    setFieldValues((prev) => ({ ...prev, [key]: value }));
+    setValuesByType((prev) => ({
+      ...prev,
+      [selectedProfileId]: { ...prev[selectedProfileId], [key]: value },
+    }));
+    clearError(key);
   };
 
   const handleSubmit = async () => {
     if (!token || role !== "admin" || authTransitioning || isAuthTransitionActive() || savingRef.current || unknownRef.current) return;
-    if (!name.trim()) {
-      toast.error(t("credentials.validation.nameRequired"));
-      return;
-    }
-    if (!selectedProfileId) {
-      toast.error(t("credentials.validation.typeRequired"));
-      return;
-    }
-
     const profile = selectedProfile;
-    if (!profile) {
-      toast.error(t("credentials.validation.invalidProfile"));
-      return;
-    }
+    if (!profile) return;
 
-    // Validate required fields
+    const nextErrors: Record<string, string> = {};
+    if (!name.trim()) nextErrors.name = t("credentials.validation.nameRequired");
     for (const field of profile.configSchema) {
-      if (field.required && !fieldValues[field.key]?.trim()) {
-        // For password on edit, allow empty (means preserve)
-        if (field.type === "password" && isEditing) continue;
-        toast.error(
-          t("credentials.validation.fieldRequired", { field: field.label }),
-        );
-        return;
-      }
+      if (!isRequired(field) || fieldValues[field.key]?.trim()) continue;
+      // A blank password on edit keeps the stored one.
+      if (field.type === "password" && isEditing) continue;
+      nextErrors[field.key] = t("credentials.validation.fieldRequired", { field: credentialFieldLabel(field, t) });
     }
-
-    // Validate container_name for docker types
-    if (profile.isDocker && !fieldValues.container_name?.trim()) {
-      toast.error(t("credentials.validation.containerNameRequired"));
+    setErrors(nextErrors);
+    const firstError = ["name", ...profile.configSchema.map((field) => field.key)].find((key) => nextErrors[key]);
+    if (firstError) {
+      document.getElementById(firstError === "name" ? "credential-name" : `credential-field-${firstError}`)?.focus();
       return;
     }
 
     const generation = getAuthSessionGeneration();
-    const current = () => mountedRef.current && generation === getAuthSessionGeneration() && !isAuthTransitionActive();
+    const current = () => mountedRef.current && generation === getAuthSessionGeneration() && !isAuthTransitionActive()
+      && identityRef.current.token === token && identityRef.current.role === "admin";
     savingRef.current = true;
     if (editingCredential && (fieldValues.password?.trim() || ["host", "port", "user", "container_name"].some(
       (field) => (fieldValues[field]?.trim() ?? "") !== (editingCredential.config[field] ?? ""),
@@ -164,18 +188,15 @@ function CredentialEditorSession({
         port: fieldValues.port?.trim() || undefined,
         user: fieldValues.user?.trim() || undefined,
         password: fieldValues.password?.trim() || undefined,
-        containerName: profile.isDocker
-          ? fieldValues.container_name?.trim() || undefined
-          : undefined,
+        containerName: fieldValues.container_name?.trim() || undefined,
       };
 
-      if (isEditing && editingCredential) {
-        await api.update(token, editingCredential.id, input);
-      } else {
-        await api.create(token, input);
-      }
+      const saved = editingCredential
+        ? await api.update(token, editingCredential.id, input)
+        : await api.create(token, input);
       if (!current()) return;
       toast.success(t(isEditing ? "credentials.updated" : "credentials.created"));
+      if (!isEditing) onCreated?.(saved);
       onSaved();
       onOpenChange(false);
     } catch (error) {
@@ -199,7 +220,8 @@ function CredentialEditorSession({
     const generation = getAuthSessionGeneration();
     const controller = new AbortController();
     recoveryReadRef.current = controller;
-    const current = () => mountedRef.current && !controller.signal.aborted && generation === getAuthSessionGeneration() && !isAuthTransitionActive();
+    const current = () => mountedRef.current && !controller.signal.aborted && generation === getAuthSessionGeneration() && !isAuthTransitionActive()
+      && identityRef.current.token === token && identityRef.current.role === "admin";
     setUnknown({ ...target, status: "loading", matches: [] });
     try {
       const rows = await createCredentialsApi().list(token, controller.signal, { strict: true });
@@ -212,65 +234,51 @@ function CredentialEditorSession({
     }
   };
 
-  const renderField = (field: ConfigField) => (
-    <div key={field.key}>
-      <label
-        htmlFor={`credential-field-${field.key}`}
-        className="mb-1 block text-sm font-medium"
-      >
-        {field.label}
-        {field.required ? (
-          <span className="ml-0.5 text-destructive" aria-hidden="true">
-            *
-          </span>
+  const renderField = (field: ConfigField) => {
+    const id = `credential-field-${field.key}`;
+    const isPassword = field.type === "password";
+    const hintKey = credentialFieldHintKey(field.key, selectedProfileId);
+    const error = errors[field.key];
+    const describedBy = [
+      hintKey && `${id}-hint`,
+      isPassword && isEditing && `credential-password-impact-${field.key}`,
+      error && `${id}-error`,
+    ].filter(Boolean).join(" ") || undefined;
+    return (
+      <div key={field.key}>
+        <label htmlFor={id} className="mb-1 block text-sm font-medium">
+          {credentialFieldLabel(field, t)}
+          {isRequired(field) ? (
+            <span className="ml-0.5 text-destructive" aria-hidden="true">
+              *
+            </span>
+          ) : null}
+        </label>
+        <Input
+          id={id}
+          type={isPassword ? "password" : field.type === "number" ? "number" : "text"}
+          autoComplete={isPassword ? "new-password" : "off"}
+          aria-required={isRequired(field) || undefined}
+          aria-invalid={error ? true : undefined}
+          aria-describedby={describedBy}
+          placeholder={isPassword && isEditing ? t("credentials.leaveEmptyToKeep") : credentialFieldPlaceholder(field, t)}
+          value={fieldValues[field.key] ?? ""}
+          onChange={(event) => handleFieldChange(field.key, event.target.value)}
+        />
+        {hintKey ? <p id={`${id}-hint`} className="mt-1 text-xs text-muted-foreground">{t(hintKey)}</p> : null}
+        {isPassword && isEditing ? (
+          <p id={`credential-password-impact-${field.key}`} className="mt-1 text-xs text-muted-foreground">
+            {t("credentials.referencesPasswordImpact")}
+          </p>
         ) : null}
-      </label>
-      <Input
-        id={`credential-field-${field.key}`}
-        type={field.type === "number" ? "number" : "text"}
-        placeholder={field.placeholder ?? ""}
-        value={fieldValues[field.key] ?? ""}
-        onChange={(event) =>
-          handleFieldChange(field.key, event.target.value)
-        }
-      />
-    </div>
-  );
+        {error ? <p id={`${id}-error`} role="alert" className="mt-1 text-xs text-destructive">{error}</p> : null}
+      </div>
+    );
+  };
 
-  const renderPasswordField = (field: ConfigField) => (
-    <div key={field.key}>
-      <label
-        htmlFor={`credential-field-${field.key}`}
-        className="mb-1 block text-sm font-medium"
-      >
-        {field.label}
-        {field.required ? (
-          <span className="ml-0.5 text-destructive" aria-hidden="true">
-            *
-          </span>
-        ) : null}
-      </label>
-      <Input
-        id={`credential-field-${field.key}`}
-        type="password"
-        aria-describedby={isEditing ? `credential-password-impact-${field.key}` : undefined}
-        placeholder={
-          isEditing
-            ? t("credentials.leaveEmptyToKeep")
-            : (field.placeholder ?? "")
-        }
-        value={fieldValues[field.key] ?? ""}
-        onChange={(event) =>
-          handleFieldChange(field.key, event.target.value)
-        }
-      />
-      {isEditing ? (
-        <p id={`credential-password-impact-${field.key}`} className="mt-1 text-xs text-muted-foreground">
-          {t("credentials.referencesPasswordImpact")}
-        </p>
-      ) : null}
-    </div>
-  );
+  const configSchema = selectedProfile?.configSchema ?? [];
+  const primaryFields = configSchema.filter((field) => isRequired(field) || isPrimaryCredentialField(field.key));
+  const secondaryFields = configSchema.filter((field) => !primaryFields.includes(field));
 
   return (
     <FormDialog
@@ -308,7 +316,7 @@ function CredentialEditorSession({
           <Button type="button" variant="outline" size="sm" onClick={() => { unknownRef.current = false; setUnknown(null); }}>{t("accessRecovery.resumeEditing")}</Button>
         </div>}
       </InlineAlert>}
-      {loadingProfiles ? <p role="status">{t("common.loading")}</p> : profileError || !profiles.length || (isEditing && !selectedProfile) ? (
+      {loadingProfiles ? <p role="status">{t("common.loading")}</p> : profileError || !selectableProfiles.length || (isEditing && !selectedProfile) ? (
         <InlineAlert tone="warning" title={t(profileError ? "accessRecovery.profilesError" : "accessRecovery.noProfile")}>
           <Button type="button" variant="outline" size="sm" onClick={() => {
             setProfileError(false);
@@ -318,92 +326,88 @@ function CredentialEditorSession({
         </InlineAlert>
       ) : null}
       <fieldset disabled={saving} className="min-w-0 space-y-3">
-      {/* Name */}
-      <div>
-        <label
-          htmlFor="credential-name"
-          className="mb-1 block text-sm font-medium"
-        >
-          {t("common.name")}
-          <span className="ml-0.5 text-destructive" aria-hidden="true">
-            *
-          </span>
-        </label>
-        <Input
-          id="credential-name"
-          placeholder={t("credentials.namePlaceholder")}
-          value={name}
-          onChange={(event) => setName(event.target.value)}
-        />
-      </div>
+        <div>
+          <label htmlFor="credential-type" className="mb-1 block text-sm font-medium">
+            {t("credentials.typeLabel")}
+            <span className="ml-0.5 text-destructive" aria-hidden="true">
+              *
+            </span>
+          </label>
+          <Select
+            id="credential-type"
+            containerClassName="w-full"
+            value={selectedProfileId}
+            onChange={(event) => handleProfileChange(event.target.value)}
+            disabled={loadingProfiles || isEditing || (selectedProfile !== null && selectableProfiles.length === 1)}
+          >
+            <option value="">{t("credentials.selectType")}</option>
+            {hostProfiles.length > 0 && (
+              <optgroup label={t("credentials.groupNonDocker")}>
+                {hostProfiles.map((p) => (
+                  <option key={p.id} value={p.credentialType}>
+                    {credentialTypeLabel(p.credentialType, t) ?? p.name}
+                  </option>
+                ))}
+              </optgroup>
+            )}
+            {dockerProfiles.length > 0 && (
+              <optgroup label={t("credentials.groupDocker")}>
+                {dockerProfiles.map((p) => (
+                  <option key={p.id} value={p.credentialType}>
+                    {credentialTypeLabel(p.credentialType, t) ?? p.name}
+                  </option>
+                ))}
+              </optgroup>
+            )}
+          </Select>
+        </div>
 
-      {/* Description */}
-      <div>
-        <label
-          htmlFor="credential-description"
-          className="mb-1 block text-sm font-medium"
-        >
-          {t("common.description")}
-        </label>
-        <Input
-          id="credential-description"
-          placeholder={t("credentials.descPlaceholder")}
-          value={description}
-          onChange={(event) => setDescription(event.target.value)}
-        />
-      </div>
+        <div>
+          <label htmlFor="credential-name" className="mb-1 block text-sm font-medium">
+            {t("common.name")}
+            <span className="ml-0.5 text-destructive" aria-hidden="true">
+              *
+            </span>
+          </label>
+          <Input
+            id="credential-name"
+            placeholder={t("credentials.namePlaceholder")}
+            value={name}
+            aria-required
+            aria-invalid={errors.name ? true : undefined}
+            aria-describedby={errors.name ? "credential-name-error" : undefined}
+            onChange={(event) => { setName(event.target.value); clearError("name"); }}
+          />
+          {errors.name ? (
+            <p id="credential-name-error" role="alert" className="mt-1 text-xs text-destructive">{errors.name}</p>
+          ) : null}
+        </div>
 
-      {/* Profile type selector */}
-      <div>
-        <label
-          htmlFor="credential-type"
-          className="mb-1 block text-sm font-medium"
-        >
-          {t("common.type")}
-          <span className="ml-0.5 text-destructive" aria-hidden="true">
-            *
-          </span>
-        </label>
-        <Select
-          id="credential-type"
-          containerClassName="w-full"
-          value={selectedProfileId}
-          onChange={(event) => handleProfileChange(event.target.value)}
-          disabled={loadingProfiles || isEditing}
-        >
-          <option value="">{t("credentials.selectType")}</option>
-          {profileOptions.nonDocker.length > 0 && (
-            <optgroup label={t("credentials.groupNonDocker")}>
-              {profileOptions.nonDocker.map((p) => (
-                <option key={p.id} value={p.credentialType}>
-                  {p.name}
-                </option>
-              ))}
-            </optgroup>
-          )}
-          {profileOptions.docker.length > 0 && (
-            <optgroup label={t("credentials.groupDocker")}>
-              {profileOptions.docker.map((p) => (
-                <option key={p.id} value={p.credentialType}>
-                  {p.name}
-                </option>
-              ))}
-            </optgroup>
-          )}
-        </Select>
-        {selectedProfile?.description && (
-          <p className="mt-1 text-xs text-muted-foreground">
-            {selectedProfile.description}
-          </p>
-        )}
-      </div>
+        {primaryFields.map(renderField)}
 
-      {/* Dynamic config fields */}
-      {selectedProfile?.configSchema?.map((field) =>
-        field.type === "password"
-          ? renderPasswordField(field)
-          : renderField(field),
-      )}
+        <details
+          open={moreOpen}
+          onToggle={(event) => setMoreOpen(event.currentTarget.open)}
+          className="rounded-md border border-border/70 px-3"
+        >
+          <summary className="cursor-pointer py-2.5 text-sm font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+            {t("credentials.moreSettings")}
+          </summary>
+          <div className="space-y-3 pb-3">
+            {secondaryFields.map(renderField)}
+            <div>
+              <label htmlFor="credential-description" className="mb-1 block text-sm font-medium">
+                {t("common.description")}
+              </label>
+              <Input
+                id="credential-description"
+                placeholder={t("credentials.descPlaceholder")}
+                value={description}
+                onChange={(event) => setDescription(event.target.value)}
+              />
+            </div>
+          </div>
+        </details>
       </fieldset>
     </FormDialog>
   );

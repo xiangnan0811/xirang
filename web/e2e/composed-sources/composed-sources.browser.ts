@@ -202,15 +202,16 @@ for (const viewport of [{ width: 1280, height: 900 }, { width: 390, height: 844 
     await page.getByRole("button", { name: "New task", exact: true }).first().click();
     const editor = page.getByRole("dialog", { name: "New Task" });
     await editor.getByLabel("Task Name").fill("app-composed");
-    await editor.getByLabel("Target Node").selectOption({ index: 1 });
-    await editor.getByLabel("Executor Type").selectOption("composed");
+    await editor.getByLabel("Which node holds the data").selectOption({ index: 1 });
+    await editor.getByRole("radio", { name: "Files and databases together" }).check();
 
     await editor.getByRole("button", { name: "Add files" }).click();
-    await expect(editor.getByLabel("Source file or directory")).toBeFocused();
-    await editor.getByLabel("Source file or directory").fill("/srv/app");
-    await editor.getByLabel("Exclude patterns").fill("*.tmp\ncache/");
+    await expect(editor.getByRole("textbox", { name: "File or directory" })).toBeFocused();
+    await editor.getByRole("textbox", { name: "File or directory" }).fill("/srv/app");
+    await editor.getByText("Exclude patterns and location in the backup").click();
+    await editor.getByLabel("Exclude patterns", { exact: true }).fill("*.tmp\ncache/");
     await editor.getByRole("button", { name: "Add PostgreSQL" }).click();
-    const credential = editor.getByLabel("App credential");
+    const credential = editor.getByLabel("Database credential");
     await expect(credential.locator("option", { hasText: "app-postgres" })).toHaveCount(1);
     await expect(credential.locator("option", { hasText: "legacy-mysql" })).toHaveCount(0);
     await credential.selectOption("7");

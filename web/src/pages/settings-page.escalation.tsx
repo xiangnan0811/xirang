@@ -9,10 +9,13 @@ import { toast } from "@/components/ui/toast-sonner";
 import { EscalationPolicyEditor } from "@/components/escalation-policy-editor";
 import {
   dialogOpenerFromTarget,
-  restoreConnectedDialogOpener,
+  focusablePeerOf,
+  restoreDialogOpenerOrFallback,
 } from "@/components/ui/dialog-opener";
 import type { DialogCloseAutoFocus } from "@/components/ui/form-dialog";
 import { createEscalationApi, type EscalationPolicyInput } from "@/lib/api/escalation";
+import { formatDateOnly } from "@/lib/date-utils";
+import { getSeverityMeta } from "@/lib/status";
 import { getErrorMessage } from "@/lib/utils";
 import { useAuth } from "@/context/auth-context.hooks";
 import { useConfirm } from "@/hooks/use-confirm";
@@ -21,16 +24,11 @@ import type { EscalationPolicy } from "@/types/domain";
 
 const escalationApi = createEscalationApi();
 
-function formatDate(iso: string): string {
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return "—";
-  return d.toLocaleDateString("zh-CN", { year: "numeric", month: "2-digit", day: "2-digit" });
-}
-
-function severityBadgeTone(sev: string): "destructive" | "warning" | "neutral" {
-  if (sev === "critical") return "destructive";
-  if (sev === "warning") return "warning";
-  return "neutral";
+function severityBadgeMeta(sev: string): { label: string; variant: "destructive" | "warning" | "neutral" } {
+  if (sev === "info" || sev === "warning" || sev === "critical") {
+    return getSeverityMeta(sev);
+  }
+  return { label: sev, variant: "neutral" };
 }
 
 export function SettingsPageEscalation() {
@@ -50,9 +48,17 @@ function SettingsPageEscalationContent() {
   const [editorOpen, setEditorOpen] = useState(false);
   const editorAttemptRef = useRef(0);
   const [editorOwner, setEditorOwner] = useState<(() => boolean) | null>(null);
+  const listRootRef = useRef<HTMLDivElement | null>(null);
+  const newButtonRef = useRef<HTMLButtonElement | null>(null);
   const editorOpenerRef = useRef<HTMLElement | null>(null);
   const editorOnCloseAutoFocus: DialogCloseAutoFocus = (event) => {
-    restoreConnectedDialogOpener(event, editorOpenerRef.current);
+    restoreDialogOpenerOrFallback(
+      event,
+      editorOpenerRef.current,
+      (opener) =>
+        focusablePeerOf(opener, "data-escalation-edit-id", listRootRef.current)
+        ?? newButtonRef.current,
+    );
   };
   const [editingPolicy, setEditingPolicy] = useState<EscalationPolicy | undefined>(undefined);
   const [deletingId, setDeletingId] = useState<number | null>(null);
@@ -148,6 +154,7 @@ function SettingsPageEscalationContent() {
     const confirmed = await confirm({
       title: t("escalation.deleteConfirm", { name: policy.name }),
       description: t("common.irreversible"),
+      tone: "destructive",
     });
     if (!confirmed || !owns()) return;
     setDeletingId(policy.id);
@@ -167,13 +174,13 @@ function SettingsPageEscalationContent() {
     <Card>
       <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
         <CardTitle className="text-base">{t("escalation.tabTitle")}</CardTitle>
-        <Button size="sm" onClick={handleOpenNew}>
-          <Plus className="mr-1 size-4" />
+        <Button ref={newButtonRef} size="sm" onClick={handleOpenNew}>
+          <Plus className="mr-1 size-4" aria-hidden="true" />
           {t("escalation.newButton")}
         </Button>
       </CardHeader>
 
-      <CardContent>
+      <CardContent ref={listRootRef}>
         {loading ? (
           <p className="text-sm text-muted-foreground">{t("common.loading")}</p>
         ) : policies.length === 0 ? (
@@ -181,70 +188,174 @@ function SettingsPageEscalationContent() {
             <p className="text-sm font-medium">{t("escalation.empty.title")}</p>
             <p className="text-xs text-muted-foreground">{t("escalation.empty.hint")}</p>
             <Button size="sm" onClick={handleOpenNew}>
-              <Plus className="mr-1 size-4" />
+              <Plus className="mr-1 size-4" aria-hidden="true" />
               {t("escalation.newButton")}
             </Button>
           </div>
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-sm">
-              <thead>
-                <tr className="border-b border-border text-left text-muted-foreground">
-                  <th className="pb-2 pr-4 font-medium">{t("escalation.fields.name")}</th>
-                  <th className="pb-2 pr-4 font-medium">{t("escalation.fields.minSeverity")}</th>
-                  <th className="pb-2 pr-4 font-medium">{t("escalation.fields.levels")}</th>
-                  <th className="pb-2 pr-4 font-medium">{t("escalation.fields.enabled")}</th>
-                  <th className="pb-2 pr-4 font-medium">更新时间</th>
-                  <th className="pb-2 font-medium">操作</th>
-                </tr>
-              </thead>
-              <tbody>
-                {policies.map((policy) => (
-                  <tr key={policy.id} className="border-b border-border/50 last:border-0">
-                    <td className="py-2 pr-4 font-medium">{policy.name}</td>
-                    <td className="py-2 pr-4">
-                      <Badge tone={severityBadgeTone(policy.minSeverity)}>
-                        {policy.minSeverity}
-                      </Badge>
-                    </td>
-                    <td className="py-2 pr-4 text-muted-foreground">{policy.levels.length}</td>
-                    <td className="py-2 pr-4">
-                      <Switch
-                        checked={policy.enabled}
-                        disabled={togglingId === policy.id}
-                        onCheckedChange={(checked) => void handleToggle(policy, checked)}
-                        aria-label={`启用 ${policy.name}`}
-                      />
-                    </td>
-                    <td className="py-2 pr-4 text-muted-foreground whitespace-nowrap">
-                      {formatDate(policy.updatedAt)}
-                    </td>
-                    <td className="py-2">
-                      <div className="flex items-center gap-1">
-                        <Button
-                          size="sm"
-                          variant="ghost"
-                          onClick={(event) => handleOpenEdit(policy, event.currentTarget)}
-                          aria-label={`编辑 ${policy.name}`}
-                        >
-                          <Edit2 className="size-4" />
-                        </Button>
-                        <Button
-                          size="sm"
-                          variant="ghost"
-                          onClick={() => void handleDelete(policy)}
-                          disabled={deletingId === policy.id}
-                          aria-label={`删除 ${policy.name}`}
-                        >
-                          <Trash2 className="size-4" />
-                        </Button>
-                      </div>
-                    </td>
+          <>
+            <ul aria-label={t("escalation.tabTitle")} className="space-y-3 md:hidden">
+              {policies.map((policy) => {
+                const severity = severityBadgeMeta(policy.minSeverity);
+                return (
+                <li
+                  key={policy.id}
+                  className="space-y-3 rounded-lg border border-border bg-card p-3.5 text-sm"
+                >
+                  <div className="flex items-start justify-between gap-3">
+                    <p className="min-w-0 flex-1 break-words font-medium text-foreground">
+                      {policy.name}
+                    </p>
+                    <Switch
+                      checked={policy.enabled}
+                      disabled={togglingId === policy.id}
+                      onCheckedChange={(checked) => void handleToggle(policy, checked)}
+                      aria-label={`${t("common.enable")} ${policy.name}`}
+                    />
+                  </div>
+
+                  <dl className="grid grid-cols-2 gap-x-3 gap-y-2 text-xs">
+                    <div className="min-w-0">
+                      <dt className="text-muted-foreground">{t("escalation.fields.minSeverity")}</dt>
+                      <dd className="mt-1">
+                        <Badge tone={severity.variant}>
+                          {severity.label}
+                        </Badge>
+                      </dd>
+                    </div>
+                    <div className="min-w-0">
+                      <dt className="text-muted-foreground">{t("escalation.fields.levels")}</dt>
+                      <dd className="mt-1 font-medium tabular-nums text-foreground">
+                        {policy.levels.length}
+                      </dd>
+                    </div>
+                    <div className="col-span-2 flex items-center justify-between gap-2">
+                      <dt className="text-muted-foreground">{t("common.updatedAt")}</dt>
+                      <dd className="whitespace-nowrap tabular-nums text-muted-foreground">
+                        {formatDateOnly(policy.updatedAt)}
+                      </dd>
+                    </div>
+                  </dl>
+
+                  <div className="flex items-center justify-end gap-1 border-t border-border/70 pt-2">
+                    <Button
+                      size="icon"
+                      variant="ghost"
+                      className="size-8 text-muted-foreground hover:text-foreground"
+                      data-escalation-edit-id={policy.id}
+                      onClick={(event) => handleOpenEdit(policy, event.currentTarget)}
+                      aria-label={`${t("common.edit")} ${policy.name}`}
+                    >
+                      <Edit2 className="size-4" aria-hidden="true" />
+                    </Button>
+                    <Button
+                      size="icon"
+                      variant="ghost"
+                      className="size-8 text-destructive/80 hover:text-destructive"
+                      onClick={() => void handleDelete(policy)}
+                      disabled={deletingId === policy.id}
+                      aria-label={`${t("common.delete")} ${policy.name}`}
+                    >
+                      <Trash2 className="size-4" aria-hidden="true" />
+                    </Button>
+                  </div>
+                </li>
+                );
+              })}
+            </ul>
+
+            <div
+              role="region"
+              aria-label={t("escalation.tabTitle")}
+              // Keyboard focus enables native horizontal scrolling, as on the audit tables.
+              // eslint-disable-next-line jsx-a11y/no-noninteractive-tabindex
+              tabIndex={0}
+              className="hidden overflow-x-auto rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring md:block"
+            >
+              <table className="w-full min-w-[680px] text-sm">
+                <thead>
+                  <tr className="border-b border-border bg-muted/35 text-mini uppercase tracking-wide text-muted-foreground">
+                    <th scope="col" className="min-w-[12rem] px-3 py-2.5 text-left font-medium">
+                      {t("escalation.fields.name")}
+                    </th>
+                    <th scope="col" className="whitespace-nowrap px-3 py-2.5 text-left font-medium">
+                      {t("escalation.fields.minSeverity")}
+                    </th>
+                    <th scope="col" className="whitespace-nowrap px-3 py-2.5 text-right font-medium">
+                      {t("escalation.fields.levels")}
+                    </th>
+                    <th scope="col" className="whitespace-nowrap px-3 py-2.5 text-center font-medium">
+                      {t("escalation.fields.enabled")}
+                    </th>
+                    <th scope="col" className="whitespace-nowrap px-3 py-2.5 text-left font-medium">
+                      {t("common.updatedAt")}
+                    </th>
+                    <th scope="col" className="whitespace-nowrap px-3 py-2.5 text-right font-medium">
+                      {t("common.actions")}
+                    </th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                </thead>
+                <tbody>
+                  {policies.map((policy) => {
+                    const severity = severityBadgeMeta(policy.minSeverity);
+                    return (
+                    <tr
+                      key={policy.id}
+                      className="border-b border-border transition-colors hover:bg-muted/30 last:border-0"
+                    >
+                      <td className="min-w-[12rem] px-3 py-2.5 text-left font-medium text-foreground">
+                        {policy.name}
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-2.5 text-left">
+                        <Badge tone={severity.variant}>
+                          {severity.label}
+                        </Badge>
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-2.5 text-right tabular-nums text-muted-foreground">
+                        {policy.levels.length}
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-2.5 text-center">
+                        <Switch
+                          checked={policy.enabled}
+                          disabled={togglingId === policy.id}
+                          onCheckedChange={(checked) => void handleToggle(policy, checked)}
+                          aria-label={`${t("common.enable")} ${policy.name}`}
+                        />
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-2.5 text-left tabular-nums text-muted-foreground">
+                        {formatDateOnly(policy.updatedAt)}
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-2.5 text-right">
+                        <div className="inline-flex items-center justify-end gap-1">
+                          <Button
+                            size="icon"
+                            variant="ghost"
+                            className="size-8 text-muted-foreground hover:text-foreground"
+                            data-escalation-edit-id={policy.id}
+                            onClick={(event) => handleOpenEdit(policy, event.currentTarget)}
+                            aria-label={`${t("common.edit")} ${policy.name}`}
+                          >
+                            <Edit2 className="size-4" aria-hidden="true" />
+                          </Button>
+                          <Button
+                            size="icon"
+                            variant="ghost"
+                            className="size-8 text-destructive/80 hover:text-destructive"
+                            onClick={() => void handleDelete(policy)}
+                            disabled={deletingId === policy.id}
+                            aria-label={`${t("common.delete")} ${policy.name}`}
+                          >
+                            <Trash2 className="size-4" aria-hidden="true" />
+                          </Button>
+                        </div>
+                      </td>
+                    </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </>
         )}
       </CardContent>
 

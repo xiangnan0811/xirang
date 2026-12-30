@@ -2,7 +2,15 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, NavLink, useLocation } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import { LogOut, MoreHorizontal, RefreshCw, X } from "lucide-react";
-import { backupFilesHref, BACKUP_FILES_PATH, getVisibleNavItems, isNavPathActive } from "@/components/layout/navigation";
+import {
+  backupFilesHref,
+  BACKUP_FILES_PATH,
+  getExpandedNavItems,
+  groupNavItems,
+  isExpandedNavItemActive,
+  isNavPathActive,
+  type NavItem,
+} from "@/components/layout/navigation";
 import { ThemeToggle } from "@/components/theme-toggle";
 import { DisplayPreferencesToggle } from "@/components/display-preferences-toggle";
 import { Button } from "@/components/ui/button";
@@ -22,15 +30,23 @@ export function MobileNavigation({ username, role, onLogout, onRefresh }: Mobile
   const [drawerOpen, setDrawerOpen] = useState(false);
   const moreButtonRef = useRef<HTMLButtonElement | null>(null);
   const drawerRef = useRef<HTMLElement | null>(null);
-  const navItems = useMemo(() => getVisibleNavItems(role), [role]);
+  const navItems = useMemo(() => getExpandedNavItems(role), [role]);
   const drawerId = "mobile-quick-menu";
   const drawerTitleId = "mobile-quick-menu-title";
 
   // The 4 primary tabs shown in the bottom bar
   const primaryTabs = useMemo(() => navItems.filter((item) => item.mobileTab === true), [navItems]);
 
-  // Items shown in the "More" drawer (everything not in primary tabs)
-  const drawerItems = useMemo(() => navItems.filter((item) => item.mobileTab !== true), [navItems]);
+  // Items shown in the "More" drawer (everything not in primary tabs), grouped like desktop navigation
+  const groupedDrawerItems = useMemo(
+    () => groupNavItems(navItems.filter((item) => item.mobileTab !== true)),
+    [navItems]
+  );
+
+  // Pages without a tab of their own are reached through More, so More shows where the user is.
+  const inMoreSection = isNavPathActive("/app/more", location.pathname)
+    || navItems.some((item) => item.mobileTab !== true && isExpandedNavItemActive(item, location.pathname));
+  const moreHighlighted = drawerOpen || inMoreSection;
 
   const collectFocusableNodes = () => {
     if (!drawerRef.current) {
@@ -94,6 +110,28 @@ export function MobileNavigation({ username, role, onLogout, onRefresh }: Mobile
     };
   }, [drawerOpen]);
 
+  const renderDrawerLink = (item: NavItem) => {
+    const Icon = item.icon;
+    const active = isExpandedNavItemActive(item, location.pathname);
+    return (
+      <Link
+        key={item.path}
+        to={item.path === BACKUP_FILES_PATH ? backupFilesHref(location.pathname, location.search) : item.path}
+        onClick={() => setDrawerOpen(false)}
+        aria-current={active ? "page" : undefined}
+        className={cn(
+          "flex min-h-11 items-center gap-2.5 rounded-lg border px-3 py-2 text-sm transition-[color,background-color,opacity] duration-200",
+          active
+            ? "border-primary/35 bg-[hsl(var(--nav-active))] text-[hsl(var(--nav-active-foreground))]"
+            : "border-transparent text-muted-foreground hover:border-border/70 hover:bg-background/70 hover:text-foreground"
+        )}
+      >
+        <Icon className="size-4 shrink-0" aria-hidden />
+        {t(item.titleKey)}
+      </Link>
+    );
+  };
+
   return (
     <>
       {/* 5-tab bottom bar */}
@@ -141,9 +179,10 @@ export function MobileNavigation({ username, role, onLogout, onRefresh }: Mobile
           aria-label={t("appShell.openQuickMenu", { label: t("nav.more") })}
           aria-controls={drawerId}
           aria-expanded={drawerOpen}
+          aria-current={inMoreSection ? "location" : undefined}
           className={cn(
             "flex min-w-0 flex-col items-center justify-center gap-1 text-[10.5px] transition-colors",
-            drawerOpen
+            moreHighlighted
               ? "text-[hsl(var(--nav-active-foreground))] font-semibold"
               : "text-muted-foreground"
           )}
@@ -151,7 +190,7 @@ export function MobileNavigation({ username, role, onLogout, onRefresh }: Mobile
           <span
             className={cn(
               "rounded-full px-2 py-0.5 transition-colors",
-              drawerOpen ? "bg-[hsl(var(--nav-active))]" : "bg-transparent"
+              moreHighlighted ? "bg-[hsl(var(--nav-active))]" : "bg-transparent"
             )}
           >
             <MoreHorizontal className="size-[18px]" aria-hidden />
@@ -177,7 +216,7 @@ export function MobileNavigation({ username, role, onLogout, onRefresh }: Mobile
             role="dialog"
             aria-modal="true"
             aria-labelledby={drawerTitleId}
-            className="absolute right-0 top-0 flex h-full w-[84%] flex-col overflow-y-auto border-l border-border/75 bg-background/95 p-4 shadow-panel thin-scrollbar"
+            className="absolute right-0 top-0 flex h-full w-[84%] flex-col overflow-y-auto border-l border-border bg-background p-4 shadow-panel thin-scrollbar"
           >
             <div className="mb-4 flex items-center justify-between">
               <p id={drawerTitleId} className="inline-flex items-center gap-2 text-sm text-muted-foreground">
@@ -187,6 +226,7 @@ export function MobileNavigation({ username, role, onLogout, onRefresh }: Mobile
               <Button
                 variant="ghost"
                 size="icon"
+                className="size-11"
                 aria-label={t("appShell.closeQuickMenu")}
                 title={t("appShell.closeQuickMenu")}
                 onClick={() => setDrawerOpen(false)}
@@ -195,57 +235,52 @@ export function MobileNavigation({ username, role, onLogout, onRefresh }: Mobile
               </Button>
             </div>
 
-            <div className="space-y-2">
-              {drawerItems.map((item) => {
-                const Icon = item.icon;
-                const active = isNavPathActive(item.path, location.pathname);
-                return (
-                  <Link
-                    key={item.path}
-                    to={item.path === BACKUP_FILES_PATH ? backupFilesHref(location.pathname, location.search) : item.path}
-                    onClick={() => setDrawerOpen(false)}
-                    aria-current={active ? "page" : undefined}
-                    className={cn(
-                      "flex min-h-11 items-center gap-2 rounded-lg border px-3 py-2 text-sm transition-[color,background-color,opacity] duration-200",
-                      active
-                        ? "border-primary/35 bg-[hsl(var(--nav-active))] text-[hsl(var(--nav-active-foreground))]"
-                        : "border-transparent text-muted-foreground hover:border-border/70 hover:bg-background/70 hover:text-foreground"
-                    )}
-                  >
-                    <Icon className="size-4" aria-hidden />
-                    {t(item.titleKey)}
-                  </Link>
-                );
-              })}
+            <div className="space-y-4">
+              {groupedDrawerItems.groups.map((group) => (
+                <div key={group.key} className="space-y-1">
+                  <p className="px-3 text-micro font-medium uppercase tracking-[0.08em] text-muted-foreground">
+                    {t(group.labelKey)}
+                  </p>
+                  <div className="space-y-1">
+                    {group.items.map(renderDrawerLink)}
+                  </div>
+                </div>
+              ))}
+
+              {groupedDrawerItems.pinned.length > 0 ? (
+                <div className="space-y-1 border-t border-border/80 pt-3">
+                  {groupedDrawerItems.pinned.map(renderDrawerLink)}
+                </div>
+              ) : null}
             </div>
 
             <div className="mt-6">
-              <Button variant="outline" className="h-10 w-full" onClick={onRefresh}>
+              <Button variant="outline" className="h-11 w-full" onClick={onRefresh}>
                 <RefreshCw className="mr-1 size-4" aria-hidden />
                 {t("appShell.refreshData")}
               </Button>
             </div>
 
-            <div className="mt-auto flex flex-wrap items-center justify-between gap-2 border-t border-border/80 pt-4 pb-[calc(1rem+env(safe-area-inset-bottom))]">
-              <div className="flex items-center gap-2">
+            {/* Signing out has its own row, away from the display icons, so neither is tapped for the other. */}
+            <div className="mt-auto space-y-3 pt-6 pb-[calc(1rem+env(safe-area-inset-bottom))]">
+              <div className="flex items-center justify-between gap-2 border-t border-border pt-4">
                 <p className="min-w-0 text-xs text-muted-foreground [overflow-wrap:anywhere]">{t("appShell.currentUser", { name: username ?? t("common.unknown") })}</p>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  className="h-7 px-2 text-xs text-muted-foreground hover:text-foreground"
-                  onClick={() => {
-                    onLogout();
-                    setDrawerOpen(false);
-                  }}
-                >
-                  <LogOut className="mr-1 size-3" aria-hidden />
-                  {t("appShell.logoutShort")}
-                </Button>
+                <div className="flex shrink-0 items-center gap-1">
+                  <DisplayPreferencesToggle />
+                  <ThemeToggle />
+                </div>
               </div>
-              <div className="flex items-center gap-1">
-                <DisplayPreferencesToggle />
-                <ThemeToggle />
-              </div>
+              <Button
+                variant="ghost"
+                className="h-11 w-full justify-start px-3 text-muted-foreground hover:text-foreground"
+                onClick={() => {
+                  onLogout();
+                  setDrawerOpen(false);
+                }}
+              >
+                <LogOut className="size-4" aria-hidden />
+                {t("appShell.logout")}
+              </Button>
             </div>
           </section>
         </div>

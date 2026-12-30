@@ -1,16 +1,17 @@
-import { act, render, screen, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError, bumpAuthSessionGeneration } from "@/lib/api/core";
 import { CredentialEditorDialog } from "./credential-editor-dialog";
 import { mapAppCredential, type AppCredential } from "@/lib/api/credentials";
 
+const auth = vi.hoisted(() => ({ token: "test-token", role: "admin", authTransitioning: false }));
 const { updateMock, createMock, listMock, profileMock } = vi.hoisted(() => ({ updateMock: vi.fn(), createMock: vi.fn(), listMock: vi.fn(), profileMock: vi.fn() }));
 
 vi.mock("@/components/ui/toast-sonner", () => ({
   toast: { error: vi.fn(), success: vi.fn() },
 }));
-vi.mock("@/context/auth-context.hooks", () => ({ useAuth: () => ({ token: "test-token", role: "admin", authTransitioning: false }) }));
+vi.mock("@/context/auth-context.hooks", () => ({ useAuth: () => auth }));
 vi.mock("@/lib/api/credentials", async (original) => ({
   ...await original<typeof import("@/lib/api/credentials")>(),
   createCredentialsApi: () => ({
@@ -82,9 +83,9 @@ it.each(["create", "update"] as const)("blocks %s until original inventory is re
   const onOpenChange = vi.fn();
   render(<CredentialEditorDialog open onOpenChange={onOpenChange} editingCredential={mode === "update" ? credential : null} onSaved={vi.fn()} />);
   if (mode === "create") {
-    await user.type(screen.getByLabelText(/名称/), "First");
+    await user.type(screen.getByLabelText(/^名称/), "First");
     await screen.findByRole("option", { name: "Database" });
-    await user.selectOptions(screen.getByLabelText(/类型/), "db");
+    await user.selectOptions(screen.getByLabelText(/^数据库/), "db");
   }
   await screen.findByLabelText("Test password");
   const submit = screen.getByRole("button", { name: mode === "update" ? "保存" : "新增" });
@@ -177,4 +178,123 @@ it("keeps a blank edit password as the existing preserve-password update", async
     type: "db",
     password: undefined,
   }));
+});
+
+const field = (key: string, label: string, required = false, type = "text") => ({ key, label, type, required });
+const postgresProfiles = [
+  { id: "mysql", name: "MySQL 全量 Dump", credentialType: "mysql", isDocker: false,
+    configSchema: [field("host", "主机地址", true), field("port", "端口"), field("user", "用户名"), field("password", "密码", false, "password")] },
+  { id: "postgres", name: "PostgreSQL 全量 Dump", credentialType: "postgres", isDocker: false,
+    configSchema: [field("host", "主机地址", true), field("port", "端口"), field("user", "用户名"), field("password", "密码", false, "password")] },
+  { id: "docker-postgres", name: "Docker PostgreSQL Dump", credentialType: "docker-postgres", isDocker: true,
+    configSchema: [field("container_name", "容器名称", true), field("user", "用户名"), field("password", "密码", false, "password")] },
+];
+
+describe("creating from another editor", () => {
+  const props = {
+    open: true,
+    initialType: "docker-postgres",
+    allowedTypes: ["postgres", "docker-postgres"],
+    requirePostgresUser: true,
+  };
+
+  beforeEach(() => {
+    profileMock.mockReset().mockReturnValue(postgresProfiles);
+    createMock.mockReset();
+    auth.role = "admin";
+  });
+  afterEach(() => {
+    profileMock.mockReset();
+    auth.role = "admin";
+  });
+
+  it("offers only the allowed types and returns the server's credential once", async () => {
+    const user = userEvent.setup();
+    const created = mapAppCredential({ id: 9, type: "docker-postgres", name: "app-db", config: {} });
+    createMock.mockResolvedValue(created);
+    const onCreated = vi.fn();
+    const onSaved = vi.fn();
+    const onOpenChange = vi.fn();
+    render(<CredentialEditorDialog {...props} onOpenChange={onOpenChange} onSaved={onSaved} onCreated={onCreated} />);
+
+    const type = await screen.findByLabelText(/^数据库/);
+    await waitFor(() => expect(type).toHaveValue("docker-postgres"));
+    expect(within(type).getByRole("option", { name: "PostgreSQL" })).toBeInTheDocument();
+    expect(within(type).queryByRole("option", { name: "MySQL" })).not.toBeInTheDocument();
+    await user.type(screen.getByLabelText(/^名称/), "app-db");
+    await user.type(screen.getByLabelText(/^容器名称/), "app-postgres-1");
+
+    // The single-database dump needs an account even though the type marks it optional.
+    await user.click(screen.getByRole("button", { name: "新增" }));
+    expect(createMock).not.toHaveBeenCalled();
+    expect(screen.getByLabelText(/^用户名/)).toHaveFocus();
+    expect(screen.getByLabelText(/^用户名/)).toHaveAccessibleDescription(/为必填项/);
+
+    await user.type(screen.getByLabelText(/^用户名/), "postgres");
+    await user.click(screen.getByRole("button", { name: "新增" }));
+    expect(createMock).toHaveBeenCalledWith("test-token", expect.objectContaining({
+      type: "docker-postgres", name: "app-db", containerName: "app-postgres-1", user: "postgres", host: undefined,
+    }));
+    expect(onCreated).toHaveBeenCalledTimes(1);
+    expect(onCreated).toHaveBeenCalledWith(created);
+    expect(onSaved).toHaveBeenCalledTimes(1);
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+  });
+
+  it("keeps each type's fields apart and restores them", async () => {
+    const user = userEvent.setup();
+    createMock.mockResolvedValue(mapAppCredential({ id: 9, type: "postgres", name: "db", config: {} }));
+    render(<CredentialEditorDialog {...props} onOpenChange={vi.fn()} onSaved={vi.fn()} />);
+    await user.type(await screen.findByLabelText(/^容器名称/), "app-1");
+    await user.type(screen.getByLabelText(/^密码/), "container-secret");
+    await user.selectOptions(screen.getByLabelText(/^数据库/), "postgres");
+    expect(screen.getByLabelText(/^密码/)).toHaveValue("");
+    await user.selectOptions(screen.getByLabelText(/^数据库/), "docker-postgres");
+    expect(screen.getByLabelText(/^容器名称/)).toHaveValue("app-1");
+    await user.selectOptions(screen.getByLabelText(/^数据库/), "postgres");
+    await user.type(screen.getByLabelText(/^名称/), "db");
+    await user.type(screen.getByLabelText(/^主机地址/), "127.0.0.1");
+    await user.type(screen.getByLabelText(/^用户名/), "postgres");
+    await user.click(screen.getByRole("button", { name: "新增" }));
+    expect(createMock).toHaveBeenCalledWith("test-token", expect.objectContaining({
+      type: "postgres", host: "127.0.0.1", containerName: undefined, password: undefined,
+    }));
+  });
+
+  it.each([
+    ["unknown", new TypeError("network"), /保存结果未知/],
+    ["rejected", new ApiError(400, "名称重复"), /名称重复/],
+  ])("returns nothing for a %s result and keeps the draft", async (_label, error, message) => {
+    const user = userEvent.setup();
+    createMock.mockRejectedValue(error);
+    const onCreated = vi.fn();
+    render(<CredentialEditorDialog {...props} onOpenChange={vi.fn()} onSaved={vi.fn()} onCreated={onCreated} />);
+    await user.type(await screen.findByLabelText(/^容器名称/), "app-1");
+    await user.type(screen.getByLabelText(/^名称/), "db");
+    await user.type(screen.getByLabelText(/^用户名/), "postgres");
+    await user.click(screen.getByRole("button", { name: "新增" }));
+    expect(await screen.findByText(message)).toBeInTheDocument();
+    expect(screen.getByLabelText(/^容器名称/)).toHaveValue("app-1");
+    expect(onCreated).not.toHaveBeenCalled();
+    expect(createMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("drops a reply that arrives after admin access is lost", async () => {
+    const user = userEvent.setup();
+    let resolve!: (value: AppCredential) => void;
+    createMock.mockReturnValue(new Promise<AppCredential>((done) => { resolve = done; }));
+    const onCreated = vi.fn();
+    const onSaved = vi.fn();
+    const element = () => <CredentialEditorDialog {...props} onOpenChange={vi.fn()} onSaved={onSaved} onCreated={onCreated} />;
+    const view = render(element());
+    await user.type(await screen.findByLabelText(/^容器名称/), "app-1");
+    await user.type(screen.getByLabelText(/^名称/), "db");
+    await user.type(screen.getByLabelText(/^用户名/), "postgres");
+    await user.click(screen.getByRole("button", { name: "新增" }));
+    auth.role = "operator";
+    view.rerender(element());
+    await act(async () => resolve(mapAppCredential({ id: 9, type: "docker-postgres", name: "db", config: {} })));
+    expect(onCreated).not.toHaveBeenCalled();
+    expect(onSaved).not.toHaveBeenCalled();
+  });
 });

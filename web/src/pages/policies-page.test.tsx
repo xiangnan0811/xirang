@@ -1,4 +1,5 @@
 import "@testing-library/jest-dom/vitest";
+import { StrictMode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -218,7 +219,7 @@ function createContext(overrides?: Record<string, unknown>) {
         enabled: false,
       },
     ],
-    createPolicy: vi.fn().mockResolvedValue(undefined),
+    createPolicy: vi.fn().mockResolvedValue(77),
     updatePolicy: vi.fn().mockResolvedValue(undefined),
     deletePolicy: vi.fn().mockResolvedValue(undefined),
     togglePolicy: vi.fn().mockResolvedValue(undefined),
@@ -321,18 +322,24 @@ describe("PoliciesPage", () => {
   });
 
   it("渲染策略工作台标题、摘要和数据面", () => {
-    render(
+    const { container } = render(
       <MemoryRouter>
         <PoliciesPage />
       </MemoryRouter>
     );
 
     expect(
-      screen.getByRole("heading", { name: "备份策略" })
+      screen.getByRole("heading", { level: 1, name: "策略" })
     ).toBeInTheDocument();
+    expect(
+      screen.getByRole("heading", { level: 2, name: "每日备份" })
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { level: 3 })).not.toBeInTheDocument();
+    expect(container.querySelector(".sticky-filter")).toBeNull();
     expect(screen.getByText("启用 1")).toBeInTheDocument();
     expect(screen.getByText("停用 1")).toBeInTheDocument();
-    expect(screen.getByText("策略清单")).toBeInTheDocument();
+    expect(screen.queryByText("策略清单")).not.toBeInTheDocument();
+    expect(screen.queryByText(/已选/)).not.toBeInTheDocument();
   });
 
   it("重置筛选时会同时清空全局搜索并恢复策略列表", async () => {
@@ -355,7 +362,7 @@ describe("PoliciesPage", () => {
       </MemoryRouter>
     );
 
-    expect(screen.getAllByText("暂无匹配策略")).toHaveLength(2);
+    expect(screen.getAllByText("没有符合条件的策略")).toHaveLength(2);
 
     await user.click(screen.getAllByRole("button", { name: "重置筛选" })[0]);
 
@@ -435,12 +442,16 @@ describe("PoliciesPage", () => {
       expect(deletePolicy).toHaveBeenCalledWith(1);
     });
     expect(confirmMock).toHaveBeenCalledTimes(1);
+    expect(confirmMock).toHaveBeenCalledWith(expect.objectContaining({
+      confirmText: "删除",
+      tone: "destructive",
+    }));
     expect(toastSuccessMock).toHaveBeenCalled();
   });
 
   it("admin 从桌面和移动空态新增策略会创建记录", async () => {
     const user = userEvent.setup();
-    const createPolicy = vi.fn().mockResolvedValue(undefined);
+    const createPolicy = vi.fn().mockResolvedValue(77);
     createContext({ globalSearch: "does-not-match", createPolicy });
 
     renderPolicies();
@@ -460,7 +471,7 @@ describe("PoliciesPage", () => {
   });
 
   it("仅数据库策略保存时清除已隐藏的源路径", async () => {
-    const createPolicy = vi.fn().mockResolvedValue(undefined);
+    const createPolicy = vi.fn().mockResolvedValue(77);
     createContext({ createPolicy });
     renderPolicies();
 
@@ -482,6 +493,85 @@ describe("PoliciesPage", () => {
       sourcePath: "",
       backupScope: "database_only",
     }));
+  });
+
+  it("新的数据库策略按返回编号指向关联任务，并说明还不能备份", async () => {
+    const createPolicy = vi.fn().mockResolvedValue(77);
+    createContext({ createPolicy });
+    renderPolicies();
+    const save = async (patch: Record<string, unknown>) => {
+      const { onSave } = policyEditorMock.mock.lastCall![0];
+      await act(async () => {
+        await onSave({
+          name: "整库", sourcePath: "/data", cron: "0 2 * * *", criticalThreshold: 1, enabled: true,
+          appProfile: "postgres", appCredentialId: 4, backupScope: "database_only", ...patch,
+        });
+      });
+    };
+
+    await save({ nodeIds: [3] });
+    expect(screen.getByRole("link", { name: "去准备备份目录" })).toHaveAttribute("href", "/app/tasks?policyId=77");
+    expect(screen.getByText("策略 整库 已保存，还不能备份")).toBeInTheDocument();
+
+    // Without nodes no task exists, and file copies need no preparation.
+    await save({ nodeIds: [] });
+    expect(screen.queryByRole("link", { name: "去准备备份目录" })).not.toBeInTheDocument();
+    await save({ nodeIds: [3], backupScope: "database_and_files" });
+    expect(screen.queryByRole("link", { name: "去准备备份目录" })).not.toBeInTheDocument();
+  });
+
+  describe("从其他页面打开新建策略", () => {
+    function StateProbe() {
+      const location = useLocation();
+      return <output data-testid="state">{`${location.search}|${JSON.stringify(location.state)}`}</output>;
+    }
+    const renderIntent = (state: unknown) => render(
+      <StrictMode>
+        <MemoryRouter initialEntries={[{ pathname: "/app/policies", search: "?view=archive", state }]}>
+          <PoliciesPage />
+          <StateProbe />
+        </MemoryRouter>
+      </StrictMode>,
+    );
+
+    it("只打开一次并保留其他状态", async () => {
+      const user = userEvent.setup();
+      renderIntent({ openCreatePolicy: true, keep: "yes" });
+      expect(await screen.findByRole("dialog", { name: "策略编辑器" })).toBeInTheDocument();
+      expect(screen.getByTestId("state")).toHaveTextContent('?view=archive|{"keep":"yes"}');
+      await user.click(screen.getByRole("button", { name: "关闭策略编辑器" }));
+      expect(screen.queryByRole("dialog", { name: "策略编辑器" })).not.toBeInTheDocument();
+    });
+
+    it("非管理员只清除请求", async () => {
+      authRef.current.role = "operator";
+      renderIntent({ openCreatePolicy: true });
+      await waitFor(() => expect(screen.getByTestId("state")).toHaveTextContent("?view=archive|null"));
+      expect(screen.queryByRole("dialog", { name: "策略编辑器" })).not.toBeInTheDocument();
+    });
+
+    it("忽略不是 true 的值", () => {
+      renderIntent({ openCreatePolicy: "true" });
+      expect(screen.queryByRole("dialog", { name: "策略编辑器" })).not.toBeInTheDocument();
+    });
+
+    it("携带 database_only 意图时一次性默认仅数据库，普通新建仍无预设范围", async () => {
+      const user = userEvent.setup();
+      renderIntent({ openCreatePolicy: true, createPolicyScope: "database_only", keep: "yes" });
+      expect(await screen.findByRole("dialog", { name: "策略编辑器" })).toBeInTheDocument();
+      expect(policyEditorMock.mock.lastCall?.[0]).toMatchObject({ initialBackupScope: "database_only" });
+      expect(screen.getByTestId("state")).toHaveTextContent('?view=archive|{"keep":"yes"}');
+      await user.click(screen.getByRole("button", { name: "关闭策略编辑器" }));
+      await user.click(screen.getByRole("button", { name: "新增策略" }));
+      expect(policyEditorMock.mock.lastCall?.[0].initialBackupScope).toBeUndefined();
+    });
+
+    it("非管理员同时清除 createPolicyScope 且不打开编辑器", async () => {
+      authRef.current.role = "operator";
+      renderIntent({ openCreatePolicy: true, createPolicyScope: "database_only" });
+      await waitFor(() => expect(screen.getByTestId("state")).toHaveTextContent("?view=archive|null"));
+      expect(screen.queryByRole("dialog", { name: "策略编辑器" })).not.toBeInTheDocument();
+    });
   });
 
   it.each([new ApiError(500, "sync failed"), new TypeError("fetch failed")])("keeps the editor open for verification after an ambiguous save %s", async (error) => {
@@ -612,7 +702,7 @@ describe("PoliciesPage", () => {
     });
     renderPolicies();
 
-    expect(screen.getAllByText("仅数据库，不备份文件")).toHaveLength(2);
+    expect(screen.getAllByText("整个数据库服务")).toHaveLength(2);
     const links = screen.getAllByRole("link", { name: "查看关联任务 每小时备份" });
     expect(links).toHaveLength(2);
     for (const link of links) expect(link).toHaveAttribute("href", "/app/tasks?policyId=2");
@@ -875,8 +965,9 @@ describe("PoliciesPage", () => {
     expect(screen.getAllByText("策略 21").length).toBeGreaterThan(0);
     expect(screen.queryByText("策略 1")).not.toBeInTheDocument();
     expect(screen.queryByText("策略 20")).not.toBeInTheDocument();
-    expect(screen.queryByText("暂无匹配策略")).not.toBeInTheDocument();
-    expect(screen.getByRole("heading", { name: "已定位策略 策略 21（ID 21）" })).toHaveFocus();
+    expect(screen.queryByText("没有符合条件的策略")).not.toBeInTheDocument();
+    expect(screen.getByRole("heading", { level: 2, name: "已定位策略 策略 21（ID 21）" })).toHaveFocus();
+    expect(screen.getByRole("heading", { level: 3, name: "策略 21" })).toBeInTheDocument();
     expect(screen.queryByRole("dialog", { name: "策略编辑器" })).not.toBeInTheDocument();
     expect(policiesRef.current.createPolicy).not.toHaveBeenCalled();
     expect(policiesRef.current.updatePolicy).not.toHaveBeenCalled();
@@ -951,7 +1042,7 @@ describe("PoliciesPage", () => {
     expect(screen.getAllByText("策略 1").length).toBeGreaterThan(0);
     expect(screen.getAllByText("策略 2").length).toBeGreaterThan(0);
     expect(screen.getAllByText("越界舍入策略").length).toBeGreaterThan(0);
-    expect(screen.queryByText("暂无匹配策略")).not.toBeInTheDocument();
+    expect(screen.queryByText("没有符合条件的策略")).not.toBeInTheDocument();
   });
 
   it("接受唯一的最大安全整数 policyId", () => {
@@ -975,7 +1066,7 @@ describe("PoliciesPage", () => {
     expect(screen.queryByText(/已删除/)).not.toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: /已定位策略/ })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "重试" })).not.toBeInTheDocument();
-    expect(screen.queryByText("暂无匹配策略")).not.toBeInTheDocument();
+    expect(screen.queryByText("没有符合条件的策略")).not.toBeInTheDocument();
     expect(screen.queryByText("每日备份")).not.toBeInTheDocument();
     expect(screen.queryByText("策略数据加载中")).not.toBeInTheDocument();
     expect(screen.getAllByRole("button", { name: "显示全部策略" })).toHaveLength(2);
@@ -996,7 +1087,7 @@ describe("PoliciesPage", () => {
     expect(screen.queryByRole("heading", { name: /已定位策略/ })).not.toBeInTheDocument();
     expect(screen.queryByText("每日备份")).not.toBeInTheDocument();
     expect(screen.queryByText("策略数据加载中")).not.toBeInTheDocument();
-    expect(screen.queryByText("暂无匹配策略")).not.toBeInTheDocument();
+    expect(screen.queryByText("没有符合条件的策略")).not.toBeInTheDocument();
     refreshPolicies.mockClear();
     await user.click(screen.getByRole("button", { name: "重试" }));
     expect(refreshPolicies).toHaveBeenCalledTimes(1);
@@ -1051,7 +1142,7 @@ describe("PoliciesPage", () => {
     expect(screen.queryByRole("heading", { name: /已定位策略/ })).not.toBeInTheDocument();
     expect(screen.queryByText("找不到该策略或当前账户不可见。")).not.toBeInTheDocument();
     expect(screen.queryByText("每日备份")).not.toBeInTheDocument();
-    expect(screen.queryByText("暂无匹配策略")).not.toBeInTheDocument();
+    expect(screen.queryByText("没有符合条件的策略")).not.toBeInTheDocument();
     expect(screen.getByText("策略数据加载中")).toBeInTheDocument();
 
     policiesRef.current = {
@@ -1096,7 +1187,7 @@ describe("PoliciesPage", () => {
     await user.click(screen.getAllByRole("checkbox", { name: "选择策略 每日备份" })[0]);
     expect(screen.getByText("已选 1 个策略")).toBeInTheDocument();
     await user.click(screen.getByRole("link", { name: "定位每小时" }));
-    expect(screen.getByText("已选 0 个策略")).toBeInTheDocument();
+    expect(screen.queryByText(/已选/)).not.toBeInTheDocument();
     expect(screen.queryByRole("checkbox", { name: "选择策略 每日备份" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /批量启用/ })).not.toBeInTheDocument();
 
@@ -1107,5 +1198,62 @@ describe("PoliciesPage", () => {
     await waitFor(() => {
       expect(batchTogglePoliciesMock).toHaveBeenCalledWith("test-token", [2], true);
     });
+  });
+
+  it("加载中或加载失败时统计徽章显示破折号而非 0", () => {
+    createContext({ policies: [], policiesLoaded: false, policiesLoading: true, policiesError: null });
+    const view = renderPolicies();
+    expect(screen.getByText("启用 —")).toBeInTheDocument();
+    expect(screen.getByText("停用 —")).toBeInTheDocument();
+    expect(screen.getByText("筛选 —")).toBeInTheDocument();
+
+    createContext({ policies: [], policiesLoaded: true, policiesLoading: false, policiesError: "网络错误" });
+    view.rerender(<MemoryRouter initialEntries={["/app/policies"]}><PoliciesPage /></MemoryRouter>);
+    expect(screen.getByText("启用 —")).toBeInTheDocument();
+    expect(screen.getByText("停用 —")).toBeInTheDocument();
+    expect(screen.getByText("筛选 —")).toBeInTheDocument();
+  });
+
+  it("空库存显示“还没有策略”且不提供清空筛选，与筛选无结果区分", () => {
+    createContext({ policies: [], policiesLoaded: true, policiesLoading: false, policiesError: null });
+    renderPolicies();
+    expect(screen.getAllByRole("heading", { level: 2, name: "还没有策略" })).toHaveLength(2);
+    expect(screen.queryByRole("heading", { level: 3 })).not.toBeInTheDocument();
+    expect(screen.queryByText("没有符合条件的策略")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "清空筛选" })).not.toBeInTheDocument();
+    expect(screen.getAllByRole("button", { name: "新增策略" })).toHaveLength(3);
+  });
+
+  it("API 映射的 Cron 文案不重复显示同一表达式", () => {
+    createContext({
+      policies: [
+        {
+          id: 1,
+          name: "接口策略",
+          sourcePath: "/data/source",
+          targetPath: "/data/target",
+          cron: "0 2 * * *",
+          naturalLanguage: "按照 0 2 * * * 调度",
+          criticalThreshold: 1,
+          enabled: true,
+        },
+        {
+          id: 2,
+          name: "复杂表达式策略",
+          sourcePath: "/data/complex",
+          targetPath: "/data/target2",
+          cron: "0 2 1 * 1",
+          naturalLanguage: "按照 0 2 1 * 1 调度",
+          criticalThreshold: 1,
+          enabled: true,
+        },
+      ],
+    });
+    renderPolicies();
+    // 桌面表格 + 移动卡片各展示 1 次表达式
+    expect(screen.getAllByText(/0 2 \* \* \*/)).toHaveLength(2);
+    expect(screen.getAllByText("每天 02:00 执行")).toHaveLength(2);
+    expect(screen.getAllByText(/0 2 1 \* 1/)).toHaveLength(2);
+    expect(screen.queryByText(/按照 0 2/)).not.toBeInTheDocument();
   });
 });

@@ -182,7 +182,7 @@ describe("CredentialsPage", () => {
     render(pageSurface());
 
     expect(screen.getByRole("heading", { name: "credentials.pageTitle" })).toBeInTheDocument();
-    expect(screen.getAllByText("credentials.pageDesc").length).toBe(2);
+    expect(screen.getAllByText("credentials.pageDesc")).toHaveLength(1);
     expect(screen.getByText("common.loading")).toBeInTheDocument();
     expect(screen.getByText("credentials.surfaceTitle")).toBeInTheDocument();
     expect(screen.getByRole("status", { name: "common.loading" })).toBeInTheDocument();
@@ -253,6 +253,7 @@ describe("CredentialsPage", () => {
       expect(confirmMock).toHaveBeenCalledWith({
         title: "credentials.confirmDeleteTitle",
         description: "credentials.confirmDeleteDesc:Prod MySQL",
+        tone: "destructive",
       });
       expect(deleteMock).toHaveBeenCalledWith("test-token", 1);
     });

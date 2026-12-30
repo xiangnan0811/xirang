@@ -141,6 +141,7 @@ describe("BackupFileSplitPane", () => {
     );
     await user.click(screen.getByRole("button", { name: /Focused reading|专注阅读/ }));
     expect(screen.getByText("Browser")).not.toBeVisible();
+    expect(screen.getByText("Browser").parentElement).toHaveClass("hidden");
 
     rendered.rerender(
       <BackupFileSplitPane browser={<div>Browser</div>} preview={<div>Preview</div>} previewActive={false} onBack={vi.fn()} />,
@@ -213,6 +214,7 @@ describe("BackupFileSplitPane", () => {
     rerender(pane(false));
     expect(screen.queryByText("Preview")).not.toBeInTheDocument();
     expect(screen.getByTestId("browser-scroll")).toBe(browser);
+    expect(browser.parentElement).toHaveClass("flex", "min-h-0", "flex-col");
     expect(browser.scrollTop).toBe(64);
   });
 });

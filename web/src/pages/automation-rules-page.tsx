@@ -18,12 +18,16 @@ import { Select } from "@/components/ui/select";
 import { toast } from "@/components/ui/toast-sonner";
 import { AccessDeniedRedirect } from "@/components/access-denied-navigation";
 import { useAuth } from "@/context/auth-context.hooks";
+import { usePoliciesContext } from "@/context/policies-context.hooks";
+import { useTasksContext } from "@/context/tasks-context.hooks";
 import { useReadScope } from "@/hooks/use-read-scope";
 import { useConfirm } from "@/hooks/use-confirm";
 import { createAutomationRulesApi } from "@/lib/api/automation-rules";
+import { cn } from "@/lib/utils";
 import { ApiError, getAuthIdentitySnapshot, getAuthSessionGeneration, isAuthTransitionActive } from "@/lib/api/core";
 import type { AutomationRule, AutomationRuleInput } from "@/types/domain";
 import { AutomationRuleHistory } from "./automation-rules-page.history";
+import { ACTION_PARAMETER, describeRule, EVENT_FIELDS, type RuleDefinition, type RuleDescription } from "./automation-rules-page.utils";
 
 const EVENT_TYPES = [
   "anomaly_detected",
@@ -41,36 +45,35 @@ const ACTION_TYPES = [
 
 /** Filter field labels available for each event type. */
 const FILTER_KEYS_BY_EVENT: Record<string, string[]> = {
-  anomaly_detected: ["detector", "metric", "severity"],
-  backup_failed: ["policy_id", "node_id", "executor_type"],
-  backup_succeeded: ["policy_id", "node_id", "executor_type"],
+  anomaly_detected: ["detector", "metric", "severity", "node_id"],
+  backup_failed: ["policy_id", "node_id", "task_id", "executor_type"],
+  backup_succeeded: ["policy_id", "node_id", "task_id", "executor_type"],
   drill_failed: ["policy_id"],
-};
-
-/** Config field labels available for each action type. */
-const CONFIG_KEYS_BY_ACTION: Record<string, string[]> = {
-  pause_policy: ["policy_id"],
-  disable_policy: ["policy_id"],
-  trigger_task: ["task_id"],
-  send_notification: ["message"],
 };
 
 /** Key-value pair helper for filter / config editors. */
 type KV = { key: string; value: string };
 
-function kvToRecord(kvs: KV[]): Record<string, string> {
-  const rec: Record<string, string> = {};
-  for (const kv of kvs) {
-    if (kv.key.trim()) {
-      rec[kv.key.trim()] = kv.value;
-    }
-  }
-  return rec;
+/** Rows that a JSON object would silently drop or merge must be fixed by the user first. */
+function rowProblem(rows: KV[]): "incomplete" | "duplicate" | null {
+  if (rows.some((row) => !row.key || !row.value.trim())) return "incomplete";
+  return new Set(rows.map((row) => row.key)).size < rows.length ? "duplicate" : null;
 }
 
-function recordToKV(rec: Record<string, string> | undefined): KV[] {
-  if (!rec) return [];
-  return Object.entries(rec).map(([key, value]) => ({ key, value }));
+/** What a rule does, in the order it happens. Shared by the cards, the table and the editor. */
+function RuleEffect({ effect, className }: { effect: RuleDescription; className?: string }) {
+  return (
+    <div className={cn("space-y-1 text-xs leading-relaxed [overflow-wrap:anywhere]", className)}>
+      <p className="text-foreground">{effect.scope}</p>
+      <p className="text-muted-foreground">
+        <span aria-hidden="true">→ </span>
+        {effect.outcome}
+      </p>
+      {effect.warnings.map((warning) => (
+        <p key={warning} className="text-[hsl(var(--warning-text))]">{warning}</p>
+      ))}
+    </div>
+  );
 }
 
 export function AutomationRulesPage() {
@@ -128,6 +131,10 @@ function AutomationRulesPageContent() {
   const [actionType, setActionType] = useState("");
   const [filters, setFilters] = useState<KV[]>([]);
   const [configs, setConfigs] = useState<KV[]>([]);
+  // Stored text the rows cannot show. Kept verbatim until the user chooses to rebuild it.
+  const [filterRaw, setFilterRaw] = useState<string | undefined>();
+  const [configRaw, setConfigRaw] = useState<string | undefined>();
+  const [showRowProblems, setShowRowProblems] = useState(false);
   const [enabled, setEnabled] = useState(true);
 
   const isEditing = Boolean(editingRule);
@@ -154,14 +161,29 @@ function AutomationRulesPageContent() {
     return () => controller.abort();
   }, [token, requestVersion, isCurrent]);
 
+  // Names only decorate ids, so a failed read leaves the id on its own.
+  const { policies, refreshPolicies } = usePoliciesContext();
+  const { tasks, refreshTasks } = useTasksContext();
+  useEffect(() => {
+    void refreshPolicies();
+    void refreshTasks();
+  }, [refreshPolicies, refreshTasks]);
+  const targetNames = useMemo(() => ({
+    policies: new Map(policies.map((policy) => [policy.id, policy.name])),
+    tasks: new Map(tasks.map((task) => [task.id, task.name ?? ""])),
+  }), [policies, tasks]);
+
   const resetForm = (editingRule: AutomationRule | null) => {
+    setFilterRaw(editingRule?.eventFilterRaw);
+    setConfigRaw(editingRule?.actionConfigRaw);
+    setShowRowProblems(false);
     if (editingRule) {
       setName(editingRule.name);
       setDescription(editingRule.description ?? "");
       setEventType(editingRule.eventType);
       setActionType(editingRule.actionType);
-      setFilters(recordToKV(editingRule.eventFilter));
-      setConfigs(recordToKV(editingRule.actionConfig));
+      setFilters(Object.entries(editingRule.eventFilter).map(([key, value]) => ({ key, value })));
+      setConfigs(Object.entries(editingRule.actionConfig).map(([key, value]) => ({ key, value })));
       setEnabled(editingRule.enabled);
     } else {
       setName("");
@@ -179,10 +201,21 @@ function AutomationRulesPageContent() {
     [eventType],
   );
 
-  const availableConfigKeys = useMemo(
-    () => CONFIG_KEYS_BY_ACTION[actionType] ?? [],
-    [actionType],
-  );
+  const configKey = ACTION_PARAMETER[actionType];
+  const draft: RuleDefinition = {
+    eventType,
+    eventFilter: Object.fromEntries(filters.map((row) => [row.key, row.value])),
+    eventFilterRaw: filterRaw,
+    actionType,
+    actionConfig: Object.fromEntries(configs.map((row) => [row.key, row.value])),
+    actionConfigRaw: configRaw,
+  };
+  const filterProblem = filterRaw === undefined ? rowProblem(filters) : null;
+  const configProblem = configRaw === undefined ? rowProblem(configs) : null;
+  const explain = (rule: RuleDefinition) => {
+    const { scope, outcome, warnings } = describeRule(rule, t, targetNames);
+    return [scope, outcome, ...warnings].join(" ");
+  };
 
   const openEditor = async (rule: AutomationRule | null, opener: EventTarget | null | undefined) => {
     if (switchingDraftRef.current || !isCurrent()) return;
@@ -242,6 +275,8 @@ function AutomationRulesPageContent() {
       const ok = await confirm({
         title: t("automation.confirmDeleteTitle"),
         description: t("automation.confirmDeleteDesc", { name: rule.name }),
+        confirmText: t("common.delete"),
+        tone: "destructive",
       });
       if (!ok || !isCurrent()) return;
       await createAutomationRulesApi().delete(token, rule.id);
@@ -260,7 +295,9 @@ function AutomationRulesPageContent() {
     try {
       const ok = await confirm({
         title: t(rule.enabled ? "automation.confirmDisableTitle" : "automation.confirmEnableTitle"),
-        description: t(rule.enabled ? "automation.confirmDisableDesc" : "automation.confirmEnableDesc", { name: rule.name }),
+        description: rule.enabled
+          ? t("automation.confirmDisableDesc", { name: rule.name })
+          : `${t("automation.confirmEnableDesc", { name: rule.name })} ${explain(rule)}`,
       });
       if (!ok || !isCurrent()) return;
       await createAutomationRulesApi().update(token, rule.id, {
@@ -269,7 +306,9 @@ function AutomationRulesPageContent() {
         eventType: rule.eventType,
         actionType: rule.actionType,
         eventFilter: rule.eventFilter,
+        eventFilterRaw: rule.eventFilterRaw,
         actionConfig: rule.actionConfig,
+        actionConfigRaw: rule.actionConfigRaw,
         enabled: !rule.enabled,
       });
       if (isCurrent()) fetchRules();
@@ -295,23 +334,25 @@ function AutomationRulesPageContent() {
       return;
     }
 
+    if (filterProblem || configProblem) {
+      setShowRowProblems(true);
+      return;
+    }
+
     if (!beginWrite()) return;
     setSaving(true);
     setSubmitError(null);
     const input: AutomationRuleInput = {
       name: name.trim(),
       description: description.trim() || undefined,
-      eventType: eventType,
-      actionType: actionType,
-      eventFilter: kvToRecord(filters),
-      actionConfig: kvToRecord(configs),
+      ...draft,
       enabled,
     };
 
     try {
       const ok = await confirm({
         title: t("automation.confirmSaveTitle"),
-        description: t(enabled ? "automation.confirmSaveEnabledDesc" : "automation.confirmSaveDisabledDesc", { name: input.name }),
+        description: `${t(enabled ? "automation.confirmSaveEnabledDesc" : "automation.confirmSaveDisabledDesc", { name: input.name })} ${explain(draft)}`,
       });
       if (!ok || !isCurrent()) return;
       const api = createAutomationRulesApi();
@@ -377,31 +418,14 @@ function AutomationRulesPageContent() {
   const configFieldLabel = (key: string) =>
     t(`automation.configFields.${key}`, { defaultValue: key });
 
-  const renderFilterSummary = (rule: AutomationRule) => {
-    const entries = Object.entries(rule.eventFilter ?? {});
-    if (entries.length === 0) return <span className="text-muted-foreground">—</span>;
-    return entries.map(([k, v]) => (
-      <Badge key={k} tone="neutral" className="mr-1">
-        {filterFieldLabel(k)}: {v}
-      </Badge>
-    ));
-  };
-
-  const renderConfigSummary = (rule: AutomationRule) => {
-    const entries = Object.entries(rule.actionConfig ?? {});
-    if (entries.length === 0) return <span className="text-muted-foreground">—</span>;
-    return entries.map(([k, v]) => (
-      <Badge key={k} tone="info" className="mr-1">
-        {configFieldLabel(k)}: {v}
-      </Badge>
-    ));
-  };
+  // Green would read as "running fine"; a disabled rule does nothing at all.
+  const actionTone = (rule: AutomationRule) => (rule.enabled ? "info" : "neutral");
+  const eventTone = (rule: AutomationRule) => (rule.enabled ? "warning" : "neutral");
 
   return (
     <div className="animate-fade-in space-y-5">
       <PageHero
         title={t("automation.pageTitle")}
-        subtitle={t("automation.pageDesc")}
         actions={
           <div className="flex gap-2">
             {retainedDraft && !editorOpen && (
@@ -411,7 +435,7 @@ function AutomationRulesPageContent() {
               }}>{t("automation.resumeDraft")}</Button>
             )}
             <Button onClick={openCreateDialog} disabled={ruleState.status !== "ready" || busy || switchingDraft}>
-              <Zap className="mr-1.5 size-4" />
+              <Zap className="mr-1.5 size-4" aria-hidden="true" />
               {t("automation.createBtn")}
             </Button>
           </div>
@@ -443,60 +467,25 @@ function AutomationRulesPageContent() {
               </Button>
             </div>
           ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full text-sm">
-                <thead>
-                  <tr className="border-b border-border bg-muted/50">
-                    <th className="px-4 py-3 text-left font-medium text-muted-foreground">
-                      {t("automation.colName")}
-                    </th>
-                    <th className="px-4 py-3 text-left font-medium text-muted-foreground">
-                      {t("automation.colEventType")}
-                    </th>
-                    <th className="hidden px-4 py-3 text-left font-medium text-muted-foreground md:table-cell">
-                      {t("automation.eventFilter")}
-                    </th>
-                    <th className="px-4 py-3 text-left font-medium text-muted-foreground">
-                      {t("automation.colActionType")}
-                    </th>
-                    <th className="hidden px-4 py-3 text-left font-medium text-muted-foreground md:table-cell">
-                      {t("automation.actionConfig")}
-                    </th>
-                    <th className="px-4 py-3 text-center font-medium text-muted-foreground">
-                      {t("automation.colEnabled")}
-                    </th>
-                    <th className="px-4 py-3 text-right font-medium text-muted-foreground">
-                      {t("automation.colActions")}
-                    </th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {rules.map((rule) => (
-                    <tr
+            <>
+              <ul
+                aria-label={t("automation.pageTitle")}
+                className="space-y-3 p-3 md:hidden"
+              >
+                {rules.map((rule) => (
+                    <li
                       key={rule.id}
-                      className="border-b border-border transition-colors hover:bg-muted/30"
+                      className="space-y-3 rounded-lg border border-border bg-card p-3.5 text-sm"
                     >
-                      <td className="px-4 py-3 font-medium">
-                        <div>{rule.name}</div>
-                        {rule.description && (
-                          <div className="mt-0.5 text-xs text-muted-foreground">
-                            {rule.description}
-                          </div>
-                        )}
-                      </td>
-                      <td className="px-4 py-3">
-                        <Badge tone="warning">{eventTypeLabel(rule.eventType)}</Badge>
-                      </td>
-                      <td className="hidden px-4 py-3 md:table-cell">
-                        {renderFilterSummary(rule)}
-                      </td>
-                      <td className="px-4 py-3">
-                        <Badge tone="success">{actionTypeLabel(rule.actionType)}</Badge>
-                      </td>
-                      <td className="hidden px-4 py-3 md:table-cell">
-                        {renderConfigSummary(rule)}
-                      </td>
-                      <td className="px-4 py-3 text-center">
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="min-w-0 flex-1">
+                          <p className="break-words font-medium text-foreground">{rule.name}</p>
+                          {rule.description ? (
+                            <p className="mt-0.5 break-words text-xs text-muted-foreground">
+                              {t("automation.notePrefix")}<span>{rule.description}</span>
+                            </p>
+                          ) : null}
+                        </div>
                         <Switch
                           checked={rule.enabled}
                           disabled={busy}
@@ -505,34 +494,133 @@ function AutomationRulesPageContent() {
                             rule.enabled ? t("common.disable") : t("common.enable")
                           }
                         />
-                      </td>
-                      <td className="px-4 py-3 text-right">
-                        <div className="inline-flex items-center gap-1">
-                          <Button
-                            variant="ghost"
-                            size="icon"
-                            aria-label={t("common.edit")}
-                            disabled={busy || switchingDraft}
-                            onClick={(event) => openEditDialog(rule, event.currentTarget)}
-                          >
-                            <Pencil className="size-3.5" />
-                          </Button>
-                          <Button
-                            variant="ghost"
-                            size="icon"
-                            aria-label={t("common.delete")}
-                            disabled={busy}
-                            onClick={() => handleDelete(rule)}
-                          >
-                            <Trash2 className="size-3.5 text-destructive" />
-                          </Button>
-                        </div>
-                      </td>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <Badge tone={eventTone(rule)}>{eventTypeLabel(rule.eventType)}</Badge>
+                        <Badge tone={actionTone(rule)}>{actionTypeLabel(rule.actionType)}</Badge>
+                      </div>
+
+                      {rule.enabled ? null : <p className="text-xs text-muted-foreground">{t("automation.effect.disabled")}</p>}
+                      <RuleEffect effect={describeRule(rule, t, targetNames)} />
+
+                      <div className="flex items-center justify-end gap-1 border-t border-border/70 pt-2">
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          aria-label={t("common.edit")}
+                          disabled={busy || switchingDraft}
+                          onClick={(event) => openEditDialog(rule, event.currentTarget)}
+                        >
+                          <Pencil className="size-3.5" aria-hidden="true" />
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          aria-label={t("common.delete")}
+                          disabled={busy}
+                          onClick={() => handleDelete(rule)}
+                        >
+                          <Trash2 className="size-3.5 text-destructive" aria-hidden="true" />
+                        </Button>
+                      </div>
+                    </li>
+                ))}
+              </ul>
+
+              <div
+                role="region"
+                aria-label={t("automation.pageTitle")}
+                // Keyboard focus enables native horizontal scrolling when the rules table overflows horizontally.
+                // eslint-disable-next-line jsx-a11y/no-noninteractive-tabindex
+                tabIndex={0}
+                className="hidden overflow-x-auto focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring md:block"
+              >
+                <table className="w-full min-w-[820px] text-sm">
+                  <thead>
+                    <tr className="border-b border-border bg-muted/50">
+                      <th scope="col" className="min-w-[180px] whitespace-nowrap px-4 py-3 text-left font-medium text-muted-foreground">
+                        {t("automation.colName")}
+                      </th>
+                      <th scope="col" className="whitespace-nowrap px-4 py-3 text-left font-medium text-muted-foreground">
+                        {t("automation.colEventType")}
+                      </th>
+                      <th scope="col" className="whitespace-nowrap px-4 py-3 text-left font-medium text-muted-foreground">
+                        {t("automation.colActionType")}
+                      </th>
+                      <th scope="col" className="whitespace-nowrap px-4 py-3 text-left font-medium text-muted-foreground">
+                        {t("automation.colEffect")}
+                      </th>
+                      <th scope="col" className="whitespace-nowrap px-4 py-3 text-center font-medium text-muted-foreground">
+                        {t("automation.colEnabled")}
+                      </th>
+                      <th scope="col" className="whitespace-nowrap px-4 py-3 text-right font-medium text-muted-foreground">
+                        {t("automation.colActions")}
+                      </th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+                  </thead>
+                  <tbody>
+                    {rules.map((rule) => (
+                      <tr
+                        key={rule.id}
+                        className="border-b border-border transition-colors hover:bg-muted/30"
+                      >
+                        <td className="min-w-[180px] px-4 py-3 font-medium">
+                          <div className="break-words">{rule.name}</div>
+                          {rule.description && (
+                            <div className="mt-0.5 break-words text-xs font-normal text-muted-foreground">
+                              {t("automation.notePrefix")}<span>{rule.description}</span>
+                            </div>
+                          )}
+                        </td>
+                        <td className="px-4 py-3">
+                          <Badge tone={eventTone(rule)}>{eventTypeLabel(rule.eventType)}</Badge>
+                        </td>
+                        <td className="px-4 py-3">
+                          <Badge tone={actionTone(rule)}>{actionTypeLabel(rule.actionType)}</Badge>
+                        </td>
+                        <td className="min-w-[280px] px-4 py-3">
+                          {rule.enabled ? null : <p className="text-xs text-muted-foreground">{t("automation.effect.disabled")}</p>}
+                          <RuleEffect effect={describeRule(rule, t, targetNames)} />
+                        </td>
+                        <td className="px-4 py-3 text-center">
+                          <Switch
+                            checked={rule.enabled}
+                            disabled={busy}
+                            onCheckedChange={() => handleToggleEnabled(rule)}
+                            aria-label={
+                              rule.enabled ? t("common.disable") : t("common.enable")
+                            }
+                          />
+                        </td>
+                        <td className="px-4 py-3 text-right">
+                          <div className="inline-flex items-center gap-1">
+                            <Button
+                              variant="ghost"
+                              size="icon"
+                              aria-label={t("common.edit")}
+                              disabled={busy || switchingDraft}
+                              onClick={(event) => openEditDialog(rule, event.currentTarget)}
+                            >
+                              <Pencil className="size-3.5" aria-hidden="true" />
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              size="icon"
+                              aria-label={t("common.delete")}
+                              disabled={busy}
+                              onClick={() => handleDelete(rule)}
+                            >
+                              <Trash2 className="size-3.5 text-destructive" aria-hidden="true" />
+                            </Button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </>
           )}
         </CardContent>
       </Card>
@@ -596,7 +684,7 @@ function AutomationRulesPageContent() {
             htmlFor="automation-rule-desc"
             className="mb-1 block text-sm font-medium"
           >
-            {t("common.description")}
+            {t("automation.noteLabel")}
           </label>
           <Input
             id="automation-rule-desc"
@@ -635,69 +723,76 @@ function AutomationRulesPageContent() {
         {eventType && (
           <div>
             <div className="mb-1 flex items-center justify-between">
-              <label className="text-sm font-medium">
-                {t("automation.eventFilter")}
-              </label>
+              <p className="text-sm font-medium">{t("automation.eventFilter")}</p>
               <Button
                 variant="ghost"
                 size="sm"
                 type="button"
+                disabled={filterRaw !== undefined}
                 className="h-auto px-2 py-0.5 text-xs"
                 onClick={addFilter}
               >
                 + {t("automation.addFilterField")}
               </Button>
             </div>
-            <p className="mb-2 text-xs text-muted-foreground">
-              {t("automation.filterHint", {
-                policyVar: "{{.PolicyID}}",
-              })}
-            </p>
-            <div className="space-y-2">
-              {filters.map((kv, idx) => (
-                <div key={idx} className="flex items-center gap-2">
-                  <Select
-                    containerClassName="flex-1"
-                    value={kv.key}
-                    onChange={(event) =>
-                      updateFilter(idx, "key", event.target.value)
-                    }
-                  >
-                    <option value="">
-                      {t("automation.filterKeyPlaceholder")}
-                    </option>
-                    {availableFilterKeys.map((k) => (
-                      <option key={k} value={k}>
-                        {filterFieldLabel(k)}
-                      </option>
-                    ))}
-                  </Select>
-                  <Input
-                    className="flex-1"
-                    placeholder={t("automation.filterValuePlaceholder")}
-                    value={kv.value}
-                    onChange={(event) =>
-                      updateFilter(idx, "value", event.target.value)
-                    }
-                  />
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    type="button"
-                    className="size-8 shrink-0"
-                    aria-label={t("automation.removeFilterField")}
-                    onClick={() => removeFilter(idx)}
-                  >
-                    <Trash2 className="size-3.5 text-muted-foreground" />
-                  </Button>
+            {filterRaw !== undefined ? (
+              <div className="space-y-2 rounded-md border border-border p-3 text-xs">
+                <p className="text-[hsl(var(--warning-text))]">{t("automation.filterUnreadable")}</p>
+                <code className="block whitespace-pre-wrap text-muted-foreground [overflow-wrap:anywhere]">{filterRaw}</code>
+                <Button type="button" variant="outline" size="sm" onClick={() => setFilterRaw(undefined)}>
+                  {t("automation.rebuildFilter")}
+                </Button>
+              </div>
+            ) : (
+              <>
+                <p className="mb-2 text-xs text-muted-foreground">{t("automation.filterHint")}</p>
+                <div className="space-y-2">
+                  {filters.map((kv, idx) => (
+                    <div key={idx} className="flex flex-wrap items-center gap-2 sm:flex-nowrap">
+                      <Select
+                        containerClassName="min-w-0 flex-1 basis-32"
+                        aria-label={t("automation.filterKeyLabel", { index: idx + 1 })}
+                        value={kv.key}
+                        onChange={(event) => updateFilter(idx, "key", event.target.value)}
+                      >
+                        <option value="">{t("automation.filterKeyPlaceholder")}</option>
+                        {availableFilterKeys.map((k) => (
+                          <option key={k} value={k}>{filterFieldLabel(k)}</option>
+                        ))}
+                        {kv.key && !availableFilterKeys.includes(kv.key) ? (
+                          <option value={kv.key}>{t("automation.otherField", { field: kv.key })}</option>
+                        ) : null}
+                      </Select>
+                      <Input
+                        className="min-w-0 flex-1 basis-32"
+                        aria-label={t("automation.filterValueLabel", { index: idx + 1 })}
+                        placeholder={t("automation.filterValuePlaceholder")}
+                        value={kv.value}
+                        onChange={(event) => updateFilter(idx, "value", event.target.value)}
+                      />
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        type="button"
+                        className="size-8 shrink-0"
+                        aria-label={t("automation.removeFilterField")}
+                        onClick={() => removeFilter(idx)}
+                      >
+                        <Trash2 className="size-3.5 text-muted-foreground" aria-hidden="true" />
+                      </Button>
+                    </div>
+                  ))}
+                  {filters.length === 0 && (
+                    <p className="text-xs text-muted-foreground">
+                      {t("automation.availableFields", { fields: availableFilterKeys.map(filterFieldLabel).join(", ") })}
+                    </p>
+                  )}
+                  {showRowProblems && filterProblem ? (
+                    <p role="alert" className="text-xs text-destructive">{t(`automation.validation.filter_${filterProblem}`)}</p>
+                  ) : null}
                 </div>
-              ))}
-              {filters.length === 0 && (
-                <p className="text-xs text-muted-foreground">
-                  {t("automation.filtersByEvent." + eventType, "")}
-                </p>
-              )}
-            </div>
+              </>
+            )}
           </div>
         )}
 
@@ -731,95 +826,89 @@ function AutomationRulesPageContent() {
         {actionType && (
           <div>
             <div className="mb-1 flex items-center justify-between">
-              <label className="text-sm font-medium">
-                {t("automation.actionConfig")}
-              </label>
+              <p className="text-sm font-medium">{t("automation.actionConfig")}</p>
               <Button
                 variant="ghost"
                 size="sm"
                 type="button"
+                disabled={configRaw !== undefined}
                 className="h-auto px-2 py-0.5 text-xs"
                 onClick={addConfig}
               >
                 + {t("automation.addConfigField")}
               </Button>
             </div>
-            <p className="mb-2 text-xs text-muted-foreground">
-              {t("automation.configHint", {
-                policyVar: "{{.PolicyID}}",
-              })}
-            </p>
-            <div className="space-y-2">
-              {configs.map((kv, idx) => (
-                <div key={idx} className="flex items-center gap-2">
-                  <Select
-                    containerClassName="flex-1"
-                    value={kv.key}
-                    onChange={(event) =>
-                      updateConfig(idx, "key", event.target.value)
-                    }
-                  >
-                    <option value="">
-                      {t("automation.filterKeyPlaceholder")}
-                    </option>
-                    {availableConfigKeys.map((k) => (
-                      <option key={k} value={k}>
-                        {configFieldLabel(k)}
-                      </option>
-                    ))}
-                    <option value="__custom__">
-                      {t("common.unknown")}
-                    </option>
-                  </Select>
-                  {kv.key === "__custom__" ? (
-                    <div className="flex flex-1 gap-2">
+            {configRaw !== undefined ? (
+              <div className="space-y-2 rounded-md border border-border p-3 text-xs">
+                <p className="text-[hsl(var(--warning-text))]">{t("automation.configUnreadable")}</p>
+                <code className="block whitespace-pre-wrap text-muted-foreground [overflow-wrap:anywhere]">{configRaw}</code>
+                <Button type="button" variant="outline" size="sm" onClick={() => setConfigRaw(undefined)}>
+                  {t("automation.rebuildConfig")}
+                </Button>
+              </div>
+            ) : (
+              <>
+                {eventType ? (
+                  <p className="mb-2 text-xs text-muted-foreground [overflow-wrap:anywhere]">
+                    {t("automation.configHint", {
+                      fields: (EVENT_FIELDS[eventType] ?? []).map((field) => `{{.${field}}}`).join(" "),
+                    })}
+                  </p>
+                ) : null}
+                <div className="space-y-2">
+                  {configs.map((kv, idx) => (
+                    <div key={idx} className="flex flex-wrap items-center gap-2 sm:flex-nowrap">
+                      <Select
+                        containerClassName="min-w-0 flex-1 basis-32"
+                        aria-label={t("automation.configKeyLabel", { index: idx + 1 })}
+                        value={kv.key}
+                        onChange={(event) => updateConfig(idx, "key", event.target.value)}
+                      >
+                        <option value="">{t("automation.filterKeyPlaceholder")}</option>
+                        {configKey ? <option value={configKey}>{configFieldLabel(configKey)}</option> : null}
+                        {kv.key && kv.key !== configKey ? (
+                          <option value={kv.key}>{t("automation.unusedParameter", { field: kv.key })}</option>
+                        ) : null}
+                      </Select>
                       <Input
-                        className="flex-1"
-                        placeholder={t("automation.filterKeyPlaceholder")}
-                        value=""
-                        onChange={(event) =>
-                          updateConfig(idx, "key", event.target.value)
-                        }
-                      />
-                      <Input
-                        className="flex-1"
+                        className="min-w-0 flex-1 basis-32"
+                        aria-label={t("automation.configValueLabel", { index: idx + 1 })}
                         placeholder={t("automation.configValuePlaceholder")}
                         value={kv.value}
-                        onChange={(event) =>
-                          updateConfig(idx, "value", event.target.value)
-                        }
+                        onChange={(event) => updateConfig(idx, "value", event.target.value)}
                       />
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        type="button"
+                        className="size-8 shrink-0"
+                        aria-label={t("automation.removeFilterField")}
+                        onClick={() => removeConfig(idx)}
+                      >
+                        <Trash2 className="size-3.5 text-muted-foreground" aria-hidden="true" />
+                      </Button>
                     </div>
-                  ) : (
-                    <Input
-                      className="flex-1"
-                      placeholder={t("automation.configValuePlaceholder")}
-                      value={kv.value}
-                      onChange={(event) =>
-                        updateConfig(idx, "value", event.target.value)
-                      }
-                    />
-                  )}
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    type="button"
-                    className="size-8 shrink-0"
-                    aria-label={t("automation.removeFilterField")}
-                    onClick={() => removeConfig(idx)}
-                  >
-                    <Trash2 className="size-3.5 text-muted-foreground" />
-                  </Button>
+                  ))}
+                  {configs.length === 0 && configKey ? (
+                    <p className="text-xs text-muted-foreground">{configFieldLabel(configKey)}</p>
+                  ) : null}
+                  {showRowProblems && configProblem ? (
+                    <p role="alert" className="text-xs text-destructive">{t(`automation.validation.config_${configProblem}`)}</p>
+                  ) : null}
                 </div>
-              ))}
-              {configs.length === 0 && (
-                <p className="text-xs text-muted-foreground">
-                  {availableConfigKeys.map((k) => configFieldLabel(k)).join(", ")}
-                </p>
-              )}
-            </div>
+              </>
+            )}
           </div>
         )}
+
+        {eventType && actionType ? (
+          <section aria-labelledby="automation-rule-effect" className="space-y-1 rounded-md border border-border bg-muted/25 px-3 py-2.5">
+            <h3 id="automation-rule-effect" className="text-sm font-medium">{t("automation.colEffect")}</h3>
+            {filterProblem || configProblem
+              ? <p className="text-xs text-muted-foreground">{t("automation.effect.pending")}</p>
+              : <RuleEffect effect={describeRule(draft, t, targetNames)} />}
+          </section>
+        ) : null}
 
         {/* Enabled */}
         <div className="flex items-center justify-between rounded-md border border-border px-3 py-2.5">

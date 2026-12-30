@@ -459,7 +459,7 @@ describe("SSHKeyRotationWizard", () => {
     if (!(rotationSignal instanceof AbortSignal)) {
       throw new Error("rotation did not receive an abort signal");
     }
-    await user.click(screen.getByRole("button", { name: "Close" }));
+    await user.click(screen.getByRole("button", { name: "关闭" }));
 
     expect(onOpenChange).toHaveBeenCalledTimes(1);
     expect(onOpenChange).toHaveBeenCalledWith(false);

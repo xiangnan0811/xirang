@@ -865,7 +865,7 @@ const WebTerminal: FC<WebTerminalProps> = ({ nodeId, token }) => {
   return (
     <>
       <div data-connection-status={connectionStatus} className="flex h-full min-h-[400px] flex-col gap-2">
-        <StepUpPrerequisiteNotice className="shrink-0" />
+        <StepUpPrerequisiteNotice className="shrink-0" returnTarget={{ kind: "node", id: nodeId }} />
         {showBanner && connectionStatus === "connecting" ? (
           <p role="status" className="shrink-0 text-sm text-muted-foreground">{t("terminal.connecting")}</p>
         ) : null}

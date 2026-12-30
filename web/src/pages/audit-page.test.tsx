@@ -1,6 +1,6 @@
 import "@testing-library/jest-dom/vitest";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { AuditPage } from "./audit-page";
@@ -140,7 +140,55 @@ describe("AuditPage", () => {
       expect(getAuditLogsMock).toHaveBeenCalledTimes(1);
     });
 
-    expect(screen.getByRole("heading", { level: 1, name: "审计" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { level: 1, name: "操作审计" })).toBeInTheDocument();
+  });
+
+  it("describes known methods without hiding them and leaves an unknown one as recorded", async () => {
+    getAuditLogsMock.mockResolvedValue({
+      items: [createAuditLogRecord(1, "DELETE"), { ...createAuditLogRecord(2, "POST"), statusCode: 503 }, createAuditLogRecord(3, "PROPFIND")],
+      total: 3, page: 1, pageSize: 30,
+    });
+    render(<AuditPage />);
+    const table = await screen.findByRole("table");
+    expect(within(table).getByText("删除 · DELETE")).toBeInTheDocument();
+    expect(within(table).getByText("提交 · POST")).toBeInTheDocument();
+    expect(within(table).getByText("PROPFIND")).toBeInTheDocument();
+    expect(screen.getByText("请求返回 503")).toBeInTheDocument();
+  });
+
+  it("starts phones with search, range and one filter button, and keeps focus on it", async () => {
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: query === "(max-width: 767px)", media: query, addEventListener: vi.fn(), removeEventListener: vi.fn(),
+    }));
+    try {
+      const user = userEvent.setup();
+      render(<AuditPage />);
+      const toggle = await screen.findByRole("button", { name: "筛选" });
+      expect(toggle).toHaveAttribute("aria-expanded", "false");
+      expect(document.getElementById(toggle.getAttribute("aria-controls") ?? "")).not.toBeNull();
+      expect(screen.getByRole("textbox", { name: "按路径关键字过滤" })).toBeInTheDocument();
+      expect(screen.getByRole("combobox", { name: "时间范围" })).toHaveValue("24h");
+      expect(screen.queryByRole("group", { name: "任务请求筛选" })).not.toBeInTheDocument();
+      expect(screen.getByText("仅记录请求与状态码，不代表操作最终结果。")).toBeInTheDocument();
+
+      await user.click(toggle);
+      expect(toggle).toHaveAttribute("aria-expanded", "true");
+      await user.selectOptions(screen.getByRole("combobox", { name: "按请求方法过滤" }), "DELETE");
+      await user.click(screen.getByRole("button", { name: "收起筛选" }));
+      expect(screen.getByRole("button", { name: "筛选（1）" })).toHaveFocus();
+      expect(getAuditLogsMock).toHaveBeenLastCalledWith("test-token", expect.objectContaining({ method: "DELETE", page: 1 }));
+
+      await user.selectOptions(screen.getByRole("combobox", { name: "时间范围" }), "all");
+      expect(getAuditLogsMock.mock.lastCall?.[1]).not.toHaveProperty("from");
+
+      await user.click(screen.getByRole("button", { name: "筛选（1）" }));
+      await user.click(screen.getByRole("button", { name: "重置筛选" }));
+      expect(screen.getByRole("combobox", { name: "时间范围" })).toHaveValue("24h");
+      expect(getAuditLogsMock.mock.lastCall?.[1]).toMatchObject({ method: undefined, page: 1 });
+    } finally {
+      cleanup();
+      vi.unstubAllGlobals();
+    }
   });
 
   it("names the scrollable table region with the audit title and accepts focus", async () => {
@@ -223,7 +271,71 @@ describe("AuditPage", () => {
     await waitFor(() => expect(within(table).getByText(label)).toBeInTheDocument());
     expect(within(table).getByText(route)).toBeInTheDocument();
     expect(within(table).getByText("503")).toBeInTheDocument();
-    expect(screen.getByText(/不能证明修复的最终结果/)).toBeInTheDocument();
+    expect(screen.getByText(i18n.t("audit.requestEvidence"))).toBeInTheDocument();
+  });
+
+  it("omits a redundant query button, renders D5 page counts, keeps refresh on current page and resets to page 1 on filter change", async () => {
+    const user = userEvent.setup();
+    getAuditLogsMock.mockImplementation(async (_token: string, options?: { page?: number }) => ({
+      items: [
+        createAuditLogRecord(options?.page === 2 ? 31 : 1, "GET"),
+        { ...createAuditLogRecord(options?.page === 2 ? 32 : 2, "POST"), statusCode: 500 },
+      ],
+      total: 60,
+      page: options?.page ?? 1,
+      pageSize: 30,
+    }));
+
+    render(<AuditPage />);
+    expect(await screen.findByText("第 1 页 · 共 60 条")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "查询" })).not.toBeInTheDocument();
+    expect(screen.getByText(i18n.t("audit.readOps", { count: 1 }))).toBeInTheDocument();
+    expect(screen.getByText(i18n.t("audit.writeOps", { count: 1 }))).toBeInTheDocument();
+    expect(screen.getByText(i18n.t("audit.errorStatus", { count: 1 }))).toBeInTheDocument();
+    expect(screen.getByText(i18n.t("audit.total", { count: 60 }))).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "下一页" }));
+    expect(await screen.findByText("第 2 页 · 共 60 条")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "刷新" }));
+    await waitFor(() => expect(getAuditLogsMock).toHaveBeenLastCalledWith("test-token", expect.objectContaining({ page: 2 })));
+
+    await user.selectOptions(screen.getByRole("combobox", { name: "按请求方法过滤" }), "DELETE");
+    await waitFor(() => expect(getAuditLogsMock).toHaveBeenLastCalledWith("test-token", expect.objectContaining({ method: "DELETE", page: 1 })));
+  });
+
+  it("offers a first-page action from page 2 onward while keeping active filters and refresh semantics", async () => {
+    const user = userEvent.setup();
+    getAuditLogsMock.mockImplementation(async (_token: string, options?: { page?: number; method?: string }) => ({
+      items: [createAuditLogRecord((options?.page ?? 1) * 10, options?.method ?? "GET")],
+      total: 90,
+      page: options?.page ?? 1,
+      pageSize: 30,
+    }));
+
+    render(<AuditPage />);
+    expect(await screen.findByText("第 1 页 · 共 90 条")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "首页" })).not.toBeInTheDocument();
+
+    await user.selectOptions(screen.getByRole("combobox", { name: "按请求方法过滤" }), "POST");
+    await waitFor(() => expect(getAuditLogsMock).toHaveBeenLastCalledWith("test-token", expect.objectContaining({ method: "POST", page: 1 })));
+    expect(await screen.findByText("第 1 页 · 共 90 条")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "首页" })).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "下一页" }));
+    expect(await screen.findByText("第 2 页 · 共 90 条")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "首页" })).toBeEnabled();
+
+    await user.click(screen.getByRole("button", { name: "下一页" }));
+    expect(await screen.findByText("第 3 页 · 共 90 条")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "刷新" }));
+    await waitFor(() => expect(getAuditLogsMock).toHaveBeenLastCalledWith("test-token", expect.objectContaining({ method: "POST", page: 3 })));
+
+    await user.click(await screen.findByRole("button", { name: "首页" }));
+    expect(await screen.findByText("第 1 页 · 共 90 条")).toBeInTheDocument();
+    expect(getAuditLogsMock).toHaveBeenLastCalledWith("test-token", expect.objectContaining({ method: "POST", page: 1 }));
+    expect(screen.queryByRole("button", { name: "首页" })).not.toBeInTheDocument();
   });
 
   it("recognizes historical numeric task paths but does not label previews or unrelated routes", async () => {
@@ -434,7 +546,7 @@ describe("AuditPage", () => {
     expect(await screen.findByText("Overview destination")).toBeInTheDocument();
     expect(getAuditLogsMock).not.toHaveBeenCalled();
     expect(exportAuditLogsCSVMock).not.toHaveBeenCalled();
-    expect(screen.queryByRole("heading", { name: "审计" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "操作审计" })).not.toBeInTheDocument();
   });
 
   it("ignores a superseded load's late success and loading reset", async () => {
@@ -512,7 +624,7 @@ describe("AuditPage", () => {
     authState.role = "viewer";
     view.rerender(pageSurface());
     expect(await screen.findByText("Overview destination")).toBeInTheDocument();
-    expect(screen.queryByRole("heading", { name: "审计" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "操作审计" })).not.toBeInTheDocument();
 
     await act(async () => {
       resolveOld(auditResult(999));

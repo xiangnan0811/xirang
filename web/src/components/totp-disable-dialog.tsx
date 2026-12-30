@@ -11,6 +11,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { useDialogOpenerReturn } from "@/components/ui/dialog-opener";
 import { Input } from "@/components/ui/input";
 import { ApiError, apiClient } from "@/lib/api/client";
 
@@ -28,6 +29,7 @@ export function TOTPDisableDialog({ open, onOpenChange, token, onSuccess }: TOTP
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const passwordInputRef = useRef<HTMLInputElement | null>(null);
+  const opener = useDialogOpenerReturn(open);
 
   useEffect(() => {
     if (!open) return;
@@ -68,7 +70,11 @@ export function TOTPDisableDialog({ open, onOpenChange, token, onSuccess }: TOTP
 
   return (
     <Dialog open={open} onOpenChange={handleClose}>
-      <DialogContent size="sm">
+      <DialogContent
+        size="sm"
+        onOpenAutoFocus={opener.onOpenAutoFocus}
+        onCloseAutoFocus={opener.onCloseAutoFocus}
+      >
         <DialogHeader>
           <DialogTitle>{t("totp.disableTitle")}</DialogTitle>
           <DialogDescription>
@@ -110,7 +116,7 @@ export function TOTPDisableDialog({ open, onOpenChange, token, onSuccess }: TOTP
               />
             </div>
             {error ? (
-              <p role="alert" className="rounded-xl border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive">
+              <p role="alert" className="rounded-xl border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-[hsl(var(--destructive-text))]">
                 {error}
               </p>
             ) : null}
