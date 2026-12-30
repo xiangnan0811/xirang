@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## [0.86.0](https://github.com/xiangnan0811/xirang/compare/v0.85.1...v0.86.0) (2026-12-30)
+
+
+### ✨ Features
+
+* **console:** 完善备份核验、任务调度与告警处置 ([#868](https://github.com/xiangnan0811/xirang/issues/868)) ([882fd77](https://github.com/xiangnan0811/xirang/commit/882fd77ebfe92976c58ef1c3cf2935954a6df6bb))
+
+
+### 🐛 Bug Fixes
+
+* **web:** 更新开发依赖 js-yaml 和 ws 的安全补丁 ([#870](https://github.com/xiangnan0811/xirang/issues/870)) ([59baf72](https://github.com/xiangnan0811/xirang/commit/59baf7251eba61578c5f09b9519180492a4408e3))
+
 ## [0.85.1](https://github.com/xiangnan0811/xirang/compare/v0.85.0...v0.85.1) (2026-12-30)
 
 ### 前端开发依赖安全更新
