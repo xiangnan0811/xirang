@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 	"errors"
+	"reflect"
 
 	"xirang/backend/internal/backupasset/provider"
 	"xirang/backend/internal/fileaccess"
@@ -53,7 +54,9 @@ func pinComposedPoint(ctx context.Context, snapshot rsyncRestoreDurableSnapshot)
 
 type pinnedObservationKey struct{}
 
-func pinnedObservation(ctx context.Context) *repositoryRsyncRestoreSource {
+// The selection stays bound to its plan even when the filesystem cannot
+// support the watched-tree optimization.
+func scopedRecoverySource(ctx context.Context) *repositoryRsyncRestoreSource {
 	if ctx == nil {
 		return nil
 	}
@@ -61,11 +64,19 @@ func pinnedObservation(ctx context.Context) *repositoryRsyncRestoreSource {
 	return source
 }
 
+func pinnedObservation(ctx context.Context) *repositoryRsyncRestoreSource {
+	s := scopedRecoverySource(ctx)
+	if s == nil || s.observation == nil {
+		return nil
+	}
+	return s
+}
+
 func (s *repositoryRsyncRestoreSource) WithPinnedRecoveryObservation(ctx context.Context) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if s.observation == nil {
+	if s.observation == nil && (!s.snapshot.guided || !s.snapshot.composed) {
 		return ctx
 	}
 	return context.WithValue(ctx, pinnedObservationKey{}, s)
@@ -140,7 +151,7 @@ func pinnedPointError(ctx context.Context) error {
 // a manifest for the same point. Existing DB checks still bracket this call.
 func (s *repositoryRsyncRestoreSource) resolveSelection(ctx context.Context, request provider.RsyncComposedSelectionRequest, current provider.RsyncCommittedPointReadRequest, declared []rsyncRestoreDeclaredEntry) ([]provider.RsyncComposedEntry, error) {
 	ref := s.ref
-	if !s.live() || ref.RepositoryID != request.RepositoryID || ref.RecoveryPointID != request.RecoveryPointID || ref.CatalogGenerationID != request.CatalogGenerationID || ref.SelectionDigest != request.SelectionDigest || ref.SourceRevisionDigest != request.SourceRevisionDigest || ref.ManifestDigest != request.ManifestDigest || s.snapshot.requester != request.RequesterID || len(declared) != len(s.snapshot.declared) || !s.observation.tree.Matches(current) {
+	if !s.live() || ref.RepositoryID != request.RepositoryID || ref.RecoveryPointID != request.RecoveryPointID || ref.CatalogGenerationID != request.CatalogGenerationID || ref.SelectionDigest != request.SelectionDigest || ref.SourceRevisionDigest != request.SourceRevisionDigest || ref.ManifestDigest != request.ManifestDigest || s.snapshot.requester != request.RequesterID || len(declared) != len(s.snapshot.declared) {
 		return nil, invalidRsyncRestoreSourceRef()
 	}
 	for i, d := range declared {
@@ -148,6 +159,15 @@ func (s *repositoryRsyncRestoreSource) resolveSelection(ctx context.Context, req
 		if original.restore.AssetRef != d.restore.AssetRef || original.restore.Type != d.restore.Type || original.restore.ExpectedDigest != d.restore.ExpectedDigest || original.physicalSize != d.physicalSize || original.path != d.path || original.name != d.name {
 			return nil, invalidRsyncRestoreSourceRef()
 		}
+	}
+	if s.observation == nil {
+		if !reflect.DeepEqual(s.snapshot.request, current) {
+			return nil, invalidRsyncRestoreSourceRef()
+		}
+		return composedManifestEntries(ctx, current, declared)
+	}
+	if !s.observation.tree.Matches(current) {
+		return nil, invalidRsyncRestoreSourceRef()
 	}
 	if err := s.observation.Revalidate(ctx); err != nil {
 		return nil, pinnedPointError(ctx)

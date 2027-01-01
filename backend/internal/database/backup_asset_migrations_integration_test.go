@@ -8638,8 +8638,7 @@ func (fixture migrationFixture) test069WorkerCancelQueued(t *testing.T) {
 	secure.ResetForTesting()
 	t.Cleanup(secure.ResetForTesting)
 
-	_, sqlDB := fixture.openAt(t, backupAssetRecoveryVersion)
-	db := fixture.recoveryWorkerGorm(t, sqlDB)
+	migrator, sqlDB := fixture.openAt(t, backupAssetRecoveryVersion)
 	now := time.Now().UTC().Truncate(time.Second)
 	aggregate := fixture.seedRecoveryMigrationAggregateWithOptions(
 		t, sqlDB, "g", 176, now,
@@ -8653,6 +8652,9 @@ func (fixture migrationFixture) test069WorkerCancelQueued(t *testing.T) {
 		sourceLeaseID, aggregate.PointID, aggregate.JobID, aggregate.AttemptID,
 		recoveryMigrationDigest(899202), now.Add(time.Hour), now.Add(2*time.Hour), now, now, now,
 	)
+	migrateToBackupAssetVersion(t, migrator, latestMigrationVersion)
+	assertMigrationVersion(t, migrator, latestMigrationVersion)
+	db := fixture.recoveryWorkerGorm(t, sqlDB)
 	sourceLeases, err := backupasset.NewLeaseService(
 		db, func() time.Time { return now },
 		backupasset.LeaseConfig{Duration: 10 * time.Minute, Heartbeat: time.Minute, AbsoluteDeadline: 2 * time.Hour},

@@ -53,6 +53,7 @@ func openStepUpHandlerTestDB(t *testing.T) *gorm.DB {
 		&model.NodeOwner{},
 		&model.Policy{},
 		&model.Task{},
+		&model.TaskBackupSourceNode{},
 		&model.TaskRun{},
 		&model.SSHKey{},
 		&model.SystemSetting{},

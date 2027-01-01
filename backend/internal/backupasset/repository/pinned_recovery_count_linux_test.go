@@ -325,6 +325,10 @@ func TestPinnedRecoveryObservationRejectsDrift(t *testing.T) {
 	defer closePinnedCountSource(t, observed)
 	observedScope := pinnedCountScoped(t, observed, ctx)
 
+	selected, err := f.service.ResolveRsyncComposedSelection(observedScope, f.selection)
+	if err != nil || len(selected) != 1 || selected[0].AssetRef != f.entry.AssetRef {
+		t.Fatalf("authorized selection rejected: %v", err)
+	}
 	bad := f.selection
 	bad.SourceRevisionDigest = "0000000000000000000000000000000000000000000000000000000000000000"
 	if _, err := f.service.ResolveRsyncComposedSelection(observedScope, bad); err == nil {
@@ -336,7 +340,7 @@ func TestPinnedRecoveryObservationRejectsDrift(t *testing.T) {
 	if err := observed.Revalidate(observedScope); err == nil {
 		t.Fatal("closed observation accepted")
 	}
-	if _, err := f.service.ResolveRsyncComposedSelection(observedScope, f.selection); pinnedObservation(observedScope) != nil && err == nil {
+	if _, err := f.service.ResolveRsyncComposedSelection(observedScope, f.selection); err == nil {
 		t.Fatal("closed observation scope accepted")
 	}
 

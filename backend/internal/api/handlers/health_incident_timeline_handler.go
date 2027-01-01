@@ -702,12 +702,9 @@ func (h *HealthIncidentTimelineHandler) recentTaskFailures(db *gorm.DB, since ti
 		Joins("LEFT JOIN policies ON policies.id = tasks.policy_id").
 		Where("tr.status = ? AND tr.created_at >= ?", "failed", since)
 	if needOwnerFilter {
-		visible, err := visibleSourceTaskIDs(db, ownedIDs)
-		if err != nil {
-			return nil, err
-		}
-		query = query.Where("tr.node_id_snapshot IN ?", ownedIDs).Where("tr.task_id IN (?)", visible)
-		query, err = scopeSourceHistory(db, query, "tr.task_id", "tr.id", ownedIDs)
+		query = query.Where("tr.node_id_snapshot IN ?", ownedIDs)
+		var err error
+		query, err = scopeSnapshotHistory(db, query, "tr.task_id", "tr.id", ownedIDs)
 		if err != nil {
 			return nil, err
 		}
@@ -933,12 +930,9 @@ func (h *HealthIncidentTimelineHandler) addDegradedPolicySignals(db *gorm.DB, ac
 		Where("policies.enabled = ? AND policies.is_template = ?", true, false).
 		Where(backuphealth.ClassifiedAttemptPredicate("tr"))
 	if needOwnerFilter {
-		visible, err := visibleSourceTaskIDs(db, ownedIDs)
-		if err != nil {
-			return err
-		}
-		ranked = ranked.Where("tr.node_id_snapshot IN ?", ownedIDs).Where("tr.task_id IN (?)", visible)
-		ranked, err = scopeSourceHistory(db, ranked, "tr.task_id", "tr.id", ownedIDs)
+		ranked = ranked.Where("tr.node_id_snapshot IN ?", ownedIDs)
+		var err error
+		ranked, err = scopeSnapshotHistory(db, ranked, "tr.task_id", "tr.id", ownedIDs)
 		if err != nil {
 			return err
 		}

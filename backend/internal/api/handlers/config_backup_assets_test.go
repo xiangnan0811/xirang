@@ -600,7 +600,7 @@ func TestConfigImportV2DisconnectedBindingsZeroProviderCalls(t *testing.T) {
 
 func TestConfigImportV1Compatibility(t *testing.T) {
 	target := openConfigHandlerTestDB(t)
-	if err := target.AutoMigrate(&model.Node{}, &model.Policy{}, &model.Task{}, &model.SystemSetting{}, &model.SSHKey{}, &model.BackupRepository{}); err != nil {
+	if err := target.AutoMigrate(&model.Node{}, &model.Policy{}, &model.Task{}, &model.TaskBackupSourceNode{}, &model.SystemSetting{}, &model.SSHKey{}, &model.BackupRepository{}); err != nil {
 		t.Fatalf("migrate v1 target: %v", err)
 	}
 	body := `{"version":"1.0","exported_at":"2026-03-24T00:00:00Z","data":{"nodes":[{"name":"v1-node","host":"10.0.0.1","port":22,"username":"root","auth_type":"key"}]}}`

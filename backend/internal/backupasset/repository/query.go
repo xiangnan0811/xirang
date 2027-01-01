@@ -1863,7 +1863,7 @@ func (source *rsyncExecutionSource) FinalizeRecoverySource(ctx context.Context) 
 		return provider.ErrRsyncRestoreUnavailable
 	}
 	// Finalization must read the full tree even if a transfer context escaped.
-	if pinnedObservation(ctx) != nil {
+	if scopedRecoverySource(ctx) != nil {
 		ctx = context.WithValue(ctx, pinnedObservationKey{}, (*repositoryRsyncRestoreSource)(nil))
 	}
 	revalidateErr := source.Revalidate(ctx)
@@ -2648,8 +2648,8 @@ func (service *Service) ResolveRsyncComposedSelection(ctx context.Context, reque
 	}
 	var result []provider.RsyncComposedEntry
 	var err error
-	if pinned := pinnedObservation(ctx); pinned != nil && pinned.owner == service {
-		result, err = pinned.resolveSelection(ctx, request, original.request, declared)
+	if scoped := scopedRecoverySource(ctx); scoped != nil && scoped.owner == service {
+		result, err = scoped.resolveSelection(ctx, request, original.request, declared)
 	} else {
 		result, err = composedManifestEntries(ctx, original.request, declared)
 	}

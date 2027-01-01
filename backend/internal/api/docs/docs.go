@@ -21176,7 +21176,8 @@ const docTemplate = `{
                 },
                 "scan_interest_id": {
                     "description": "Optional completed PNG scan interest for thumbnail continuation; only valid with representation thumbnail. Must be a 32-character lowercase hexadecimal opaque ID; null is not accepted.",
-                    "type": "string"
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{32}$"
                 },
                 "schema_version": {
                     "type": "integer",
