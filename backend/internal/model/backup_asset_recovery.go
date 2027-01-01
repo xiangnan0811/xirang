@@ -15,6 +15,8 @@ type BackupAssetRecoveryPlan struct {
 	IdempotencyKeyDigest          string     `gorm:"size:64;not null" json:"-"`
 	RepositoryID                  string     `gorm:"size:32;not null" json:"repository_id"`
 	RecoveryPointID               string     `gorm:"size:32;not null" json:"recovery_point_id"`
+	WholeTree                     bool       `gorm:"not null;default:false" json:"-"`
+	DatabaseTargetNodeID          uint       `gorm:"not null;default:0" json:"-"`
 	SourceRevisionDigest          string     `gorm:"size:64;not null" json:"-"`
 	SourceRevisionKind            string     `gorm:"size:16;not null" json:"-"`
 	ImmutableLocatorDigest        string     `gorm:"size:64;not null;default:''" json:"-"`
@@ -57,6 +59,24 @@ type BackupAssetRecoveryPlan struct {
 }
 
 func (BackupAssetRecoveryPlan) TableName() string { return "backup_asset_recovery_plans" }
+
+// BackupAssetRecoverySplitTarget contains only the database-side companion
+// of an explicitly split plan. Evidence is sealed by the recovery service.
+type BackupAssetRecoverySplitTarget struct {
+	PlanID        string    `gorm:"primaryKey;size:32" json:"-"`
+	TargetNodeID  uint      `gorm:"not null" json:"-"`
+	BindingDigest string    `gorm:"size:64;not null" json:"-"`
+	Evidence      string    `gorm:"type:text;not null" json:"-"`
+	CreatedAt     time.Time `gorm:"not null" json:"-"`
+}
+
+func (BackupAssetRecoverySplitTarget) TableName() string {
+	return "backup_asset_recovery_split_targets"
+}
+func (BackupAssetRecoverySplitTarget) String() string {
+	return "BackupAssetRecoverySplitTarget{redacted}"
+}
+func (s BackupAssetRecoverySplitTarget) GoString() string { return s.String() }
 
 func (plan *BackupAssetRecoveryPlan) BeforeSave(_ *gorm.DB) error {
 	if err := encryptBackupAssetField(&plan.EncryptedSourceLocator); err != nil {
@@ -236,6 +256,7 @@ func (job *BackupAssetRecoveryJob) AfterFind(_ *gorm.DB) error {
 }
 
 type BackupAssetRecoveryJobItem struct {
+	SourceOnly                     bool      `gorm:"not null;default:false" json:"-"`
 	ID                             string    `gorm:"primaryKey;size:32" json:"id"`
 	PlanID                         string    `gorm:"size:32;not null;index" json:"plan_id"`
 	JobID                          string    `gorm:"size:32;not null;index" json:"job_id"`
@@ -422,6 +443,7 @@ func (result *BackupAssetRecoveryResult) AfterFind(_ *gorm.DB) error {
 }
 
 type BackupAssetRecoveryNodeLease struct {
+	DatabaseNodeID uint       `gorm:"not null;default:0" json:"-"`
 	ID             string     `gorm:"primaryKey;size:32" json:"id"`
 	NodeID         uint       `gorm:"not null;index" json:"node_id"`
 	HolderKind     string     `gorm:"size:32;not null" json:"-"`

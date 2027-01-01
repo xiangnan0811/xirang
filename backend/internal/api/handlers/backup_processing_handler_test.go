@@ -159,7 +159,12 @@ func TestValidBackupProcessingCreateUsesClosedRepresentationProfilePairs(t *test
 }
 
 func TestBackupProcessingCreateRejectsInvalidScanInterest(t *testing.T) {
-	for _, raw := range []string{"null", `""`, "123", `"bad"`} {
+	for _, raw := range []string{
+		"null", `""`, "123", `"bad"`,
+		`"` + strings.Repeat("A", 32) + `"`,
+		`"` + strings.Repeat("a", 31) + `"`,
+		`"` + strings.Repeat("a", 33) + `"`,
+	} {
 		var id optionalScanInterestID
 		if err := json.Unmarshal([]byte(raw), &id); err == nil {
 			t.Fatalf("accepted scan interest JSON %s", raw)

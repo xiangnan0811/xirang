@@ -90,7 +90,7 @@
         "pcre2=10.49-r0",
         "postgresql18-client=18.7-r0",
         "rsync=3.5.2-r1",
-        "sqlite=3.54.1-r1",
+        "sqlite=3.54.1-r2",
         "ssl_client=1.37.0-r34",
         "tiff=4.7.2-r0",
         "tzdata=2026f-r0",

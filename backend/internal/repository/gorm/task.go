@@ -88,6 +88,11 @@ func (r *TaskRepository) SyncBackupSourceCredentials(ctx context.Context, taskID
 	return backupsource.SyncCredentials(r.db.WithContext(ctx), taskID, config)
 }
 
+// ClearBackupSourceNodes removes old v2 references in the task transaction.
+func (r *TaskRepository) ClearBackupSourceNodes(ctx context.Context, taskID uint) error {
+	return backupsource.ClearNodes(r.db.WithContext(ctx), taskID)
+}
+
 // HasTaskRepositoryHistory checks all links, including unlinked history.
 // Call only within a transaction holding the Task row lock.
 func (r *TaskRepository) HasTaskRepositoryHistory(ctx context.Context, taskID uint) (bool, error) {

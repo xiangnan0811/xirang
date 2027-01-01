@@ -55,6 +55,60 @@ func trafficTestRouter(handler *OverviewTrafficHandler) *gin.Engine {
 	return r
 }
 
+func TestOverviewTrafficFiltersRetainedSampleSources(t *testing.T) {
+	db := openOverviewTrafficTestDB(t)
+	if err := db.AutoMigrate(&model.User{}, &model.Node{}, &model.NodeOwner{}, &model.TaskTrafficSample{}, &model.TaskLog{}, &model.Task{}, &model.TaskRun{}, &model.TaskBackupSourceNode{}, &model.TaskRunSourceNode{}, &model.TrafficSampleSourceNode{}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 3, 7, 12, 17, 0, 0, time.UTC)
+	const userID = uint(42)
+	task := model.Task{Name: "retained-traffic", NodeID: 1, ExecutorType: "rsync"}
+	if err := db.Create(&task).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&model.NodeOwner{UserID: userID, NodeID: 1}).Error; err != nil {
+		t.Fatal(err)
+	}
+	at := now.Add(-10 * time.Minute)
+	sample := model.TaskTrafficSample{TaskID: task.ID, NodeID: 1, RunStartedAt: at, SampledAt: at, ThroughputMbps: 42}
+	if err := db.Create(&sample).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&model.TrafficSampleSourceNode{SampleID: sample.ID, NodeID: 2}).Error; err != nil {
+		t.Fatal(err)
+	}
+	router := gin.New()
+	router.Use(func(c *gin.Context) {
+		c.Set(middleware.CtxRole, "operator")
+		c.Set(middleware.CtxUserID, userID)
+		c.Next()
+	})
+	router.GET("/traffic", NewOverviewTrafficHandler(db, func() time.Time { return now }).Get)
+	check := func(want int) {
+		t.Helper()
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/traffic?window=1h", nil))
+		var result struct {
+			Data overviewTrafficResponse `json:"data"`
+		}
+		if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &result) != nil {
+			t.Fatalf("traffic response: %s", response.Body.String())
+		}
+		var count int
+		for _, point := range result.Data.Points {
+			count += point.SampleCount
+		}
+		if count != want {
+			t.Fatalf("sample count=%d want=%d: %s", count, want, response.Body.String())
+		}
+	}
+	check(0)
+	if err := db.Create(&model.NodeOwner{UserID: userID, NodeID: 2}).Error; err != nil {
+		t.Fatal(err)
+	}
+	check(1)
+}
+
 func TestOverviewTrafficRejectsInvalidWindow(t *testing.T) {
 	db := openOverviewTrafficTestDB(t)
 	if err := db.AutoMigrate(&model.TaskTrafficSample{}); err != nil {
@@ -737,7 +791,7 @@ func TestOverviewTrafficSumsConcurrentTasksAndSeparatesSequentialTasksPer10sSlic
 
 func TestOverviewTrafficIncludesTrailingPartialBucketAcrossWindows(t *testing.T) {
 	db := openOverviewTrafficTestDB(t)
-	if err := db.AutoMigrate(&model.User{}, &model.Node{}, &model.NodeOwner{}, &model.TaskTrafficSample{}, &model.TaskLog{}, &model.Task{}, &model.TaskRun{}); err != nil {
+	if err := db.AutoMigrate(&model.User{}, &model.Node{}, &model.NodeOwner{}, &model.TaskTrafficSample{}, &model.TaskLog{}, &model.Task{}, &model.TaskRun{}, &model.TaskBackupSourceNode{}, &model.TaskRunSourceNode{}, &model.TrafficSampleSourceNode{}); err != nil {
 		t.Fatalf("初始化测试数据表失败: %v", err)
 	}
 	seedOverviewTrafficTasks(t, db, 1)
@@ -853,7 +907,7 @@ func TestOverviewTrafficIncludesTrailingPartialBucketAcrossWindows(t *testing.T)
 
 func TestOverviewTrafficScopesEventsByTaskRunNodeSnapshotAfterMigration(t *testing.T) {
 	db := openOverviewTrafficTestDB(t)
-	if err := db.AutoMigrate(&model.User{}, &model.Node{}, &model.NodeOwner{}, &model.TaskTrafficSample{}, &model.TaskLog{}, &model.Task{}, &model.TaskRun{}); err != nil {
+	if err := db.AutoMigrate(&model.User{}, &model.Node{}, &model.NodeOwner{}, &model.TaskTrafficSample{}, &model.TaskLog{}, &model.Task{}, &model.TaskRun{}, &model.TaskBackupSourceNode{}, &model.TaskRunSourceNode{}, &model.TrafficSampleSourceNode{}); err != nil {
 		t.Fatalf("初始化测试数据表失败: %v", err)
 	}
 
@@ -1178,7 +1232,7 @@ func TestOverviewTrafficCapFiltersOwnershipBeforeLimiting(t *testing.T) {
 	trafficSampleCap, trafficTaskRunCap = 1, 1
 	t.Cleanup(func() { trafficSampleCap, trafficTaskRunCap = previousSampleCap, previousRunCap })
 	db := openOverviewTrafficTestDB(t)
-	if err := db.AutoMigrate(&model.User{}, &model.Node{}, &model.NodeOwner{}, &model.TaskTrafficSample{}, &model.TaskLog{}, &model.Task{}, &model.TaskRun{}); err != nil {
+	if err := db.AutoMigrate(&model.User{}, &model.Node{}, &model.NodeOwner{}, &model.TaskTrafficSample{}, &model.TaskLog{}, &model.Task{}, &model.TaskRun{}, &model.TaskBackupSourceNode{}, &model.TaskRunSourceNode{}, &model.TrafficSampleSourceNode{}); err != nil {
 		t.Fatalf("migrate traffic tables: %v", err)
 	}
 	op := model.User{Username: "traffic-cap-op", Role: "operator", PasswordHash: "x"}

@@ -18,6 +18,7 @@ import (
 	"xirang/backend/internal/backupasset"
 	"xirang/backend/internal/backupasset/provider"
 	"xirang/backend/internal/model"
+	"xirang/backend/internal/task"
 
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -108,6 +109,7 @@ type WorkerCoordinatorDependencies struct {
 	Metrics         Metrics
 	Audit           RecoveryAPIAuditWriter
 	SourceLeases    RecoverySourceLeaseCoordinator
+	NodeAdmission   RecoveryNodeAdmission
 	LiveRevalidator RecoveryAuthorityRevalidator
 	WorkspaceKeys   recoveryWorkerKeySource
 	Target          TargetPort
@@ -124,6 +126,7 @@ type WorkerCoordinator struct {
 	audit           RecoveryAPIAuditWriter
 	sourceValidator *SourceValidator
 	sourceLeases    RecoverySourceLeaseCoordinator
+	nodeAdmission   RecoveryNodeAdmission
 	liveRevalidator RecoveryAuthorityRevalidator
 	workspaceKeys   recoveryWorkerKeySource
 	target          TargetPort
@@ -323,6 +326,7 @@ func (coordinator *WorkerCoordinator) withTransactionDB(tx *gorm.DB) *WorkerCoor
 	return &WorkerCoordinator{
 		db: tx.Session(&gorm.Session{DisableNestedTransaction: true}), metrics: coordinator.metrics,
 		sourceValidator: coordinator.sourceValidator, sourceLeases: coordinator.sourceLeases,
+		nodeAdmission:   coordinator.nodeAdmission,
 		liveRevalidator: coordinator.liveRevalidator, workspaceKeys: coordinator.workspaceKeys,
 		target: coordinator.target, guidedDelivery: coordinator.guidedDelivery, sourceResolver: coordinator.sourceResolver,
 		now: coordinator.now, leaseTTL: coordinator.leaseTTL, scanLimit: coordinator.scanLimit,
@@ -376,6 +380,7 @@ func NewWorkerCoordinator(dependencies WorkerCoordinatorDependencies) (*WorkerCo
 	return &WorkerCoordinator{
 		db: dependencies.DB, metrics: dependencies.Metrics, audit: dependencies.Audit,
 		sourceValidator: sourceValidator, sourceLeases: dependencies.SourceLeases,
+		nodeAdmission:   dependencies.NodeAdmission,
 		liveRevalidator: dependencies.LiveRevalidator, workspaceKeys: dependencies.WorkspaceKeys,
 		target: dependencies.Target, guidedDelivery: dependencies.GuidedDelivery, sourceResolver: dependencies.SourceResolver,
 		now: dependencies.Now, leaseTTL: dependencies.LeaseTTL, scanLimit: dependencies.ScanLimit,
@@ -757,6 +762,7 @@ func recoveryCleanupKeyBindingQuery(db *gorm.DB, now time.Time) *gorm.DB {
 		Joins(`JOIN backup_asset_recovery_node_leases AS node_lease
 			ON node_lease.job_id = recovery_job.id
 			AND node_lease.node_id = recovery_job.target_node_id
+			AND node_lease.database_node_id = recovery_plan.database_target_node_id
 			AND node_lease.holder_kind = ?
 			AND node_lease.attempt_id = attempt_row.id
 			AND node_lease.owner_id = attempt_row.owner_id
@@ -909,6 +915,7 @@ func (coordinator *WorkerCoordinator) claimEligibleRecoveryJobs(db *gorm.DB, now
 			AND source_lease.absolute_deadline > ?`, backupasset.LeaseHolderRecoveryJob, backupasset.LeaseActive, now, now).
 		Joins(`JOIN backup_asset_recovery_node_leases AS node_lease
 			ON node_lease.job_id = recovery_job.id AND node_lease.node_id = recovery_job.target_node_id
+			AND node_lease.database_node_id = recovery_plan.database_target_node_id
 			AND node_lease.attempt_id = source_lease.attempt_id AND node_lease.state = ?
 			AND node_lease.lease_expires_at > ?`, "active", now).
 		Joins(`JOIN backup_asset_recovery_attempts AS attempt_row
@@ -932,6 +939,7 @@ func (coordinator *WorkerCoordinator) takeoverEligibleRecoveryAttempts(db *gorm.
 			backupasset.LeaseHolderRecoveryJob, backupasset.LeaseActive, now, now).
 		Joins(`JOIN backup_asset_recovery_node_leases AS node_lease
 			ON node_lease.job_id = recovery_job.id AND node_lease.node_id = recovery_job.target_node_id
+			AND node_lease.database_node_id = recovery_plan.database_target_node_id
 			AND node_lease.attempt_id = attempt_row.id AND node_lease.owner_id = attempt_row.owner_id
 			AND node_lease.fence = attempt_row.fence AND node_lease.state = ?
 			AND node_lease.lease_expires_at <= ?`, "active", now).
@@ -1179,6 +1187,9 @@ func (coordinator *WorkerCoordinator) claimJob(
 			node.NodeID != job.TargetNodeID || !now.Before(node.LeaseExpiresAt.UTC()) {
 			return errRecoveryWorkerClaimConflict
 		}
+		if _, err := recoveryLeasePlanTx(ctx, tx, job, node); err != nil {
+			return err
+		}
 
 		var attempt model.BackupAssetRecoveryAttempt
 		loaded = tx.WithContext(ctx).Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).
@@ -1317,6 +1328,44 @@ func (coordinator *WorkerCoordinator) takeoverJob(
 			job.TransitionRevision == 0 {
 			return errRecoveryWorkerClaimConflict
 		}
+		var plan model.BackupAssetRecoveryPlan
+		loaded = tx.WithContext(ctx).Select("id", "target_node_id", "database_target_node_id").Where("id = ?", job.PlanID).Limit(1).Find(&plan)
+		if loaded.Error != nil {
+			return loaded.Error
+		}
+		if loaded.RowsAffected != 1 || plan.TargetNodeID != job.TargetNodeID ||
+			(plan.DatabaseTargetNodeID != 0 && plan.DatabaseTargetNodeID == plan.TargetNodeID) {
+			return ErrRecoveryWorkerFenceLost
+		}
+		readmittedNodeID := ""
+		if plan.DatabaseTargetNodeID != 0 {
+			loaded = tx.WithContext(ctx).Where("id = ?", job.PlanID).Limit(1).Find(&plan)
+			if loaded.Error != nil {
+				return loaded.Error
+			}
+			if loaded.RowsAffected != 1 || plan.TargetNodeID != job.TargetNodeID ||
+				plan.DatabaseTargetNodeID == 0 || plan.DatabaseTargetNodeID == plan.TargetNodeID {
+				return ErrRecoveryWorkerFenceLost
+			}
+			if coordinator.nodeAdmission == nil {
+				return ErrRecoveryWorkerFenceLost
+			}
+			var reference model.BackupAssetRecoveryNodeLease
+			loaded = tx.WithContext(ctx).Select("id").Where("job_id = ? AND state = ?", job.ID, "active").Limit(1).Find(&reference)
+			if loaded.Error != nil {
+				return loaded.Error
+			}
+			if loaded.RowsAffected != 1 || !validOpaqueID(reference.ID) {
+				return errRecoveryWorkerClaimConflict
+			}
+			if err := readmitSplitNodesTx(ctx, tx, coordinator.nodeAdmission, plan, reference.ID); err != nil {
+				if errors.Is(err, task.ErrNodeWriteConflict) {
+					return errRecoveryWorkerClaimConflict
+				}
+				return err
+			}
+			readmittedNodeID = reference.ID
+		}
 
 		var source model.RecoveryPointLease
 		loaded = tx.WithContext(ctx).Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).
@@ -1354,7 +1403,9 @@ func (coordinator *WorkerCoordinator) takeoverJob(
 			return loaded.Error
 		}
 		if loaded.RowsAffected != 1 || node.AttemptID == nil || *node.AttemptID != oldAttemptID ||
-			node.NodeID != job.TargetNodeID || now.Before(node.LeaseExpiresAt.UTC()) || node.Fence == 0 {
+			node.NodeID != job.TargetNodeID || node.DatabaseNodeID != plan.DatabaseTargetNodeID ||
+			(readmittedNodeID != "" && node.ID != readmittedNodeID) ||
+			now.Before(node.LeaseExpiresAt.UTC()) || node.Fence == 0 {
 			return errRecoveryWorkerClaimConflict
 		}
 
@@ -1488,6 +1539,9 @@ func (coordinator *WorkerCoordinator) Heartbeat(
 			*node.AttemptID != claim.AttemptID || node.OwnerID != claim.WorkerID || node.Fence != claim.NodeFence ||
 			node.State != "active" || !now.Before(node.LeaseExpiresAt.UTC()) {
 			return ErrRecoveryWorkerFenceLost
+		}
+		if _, err := recoveryLeasePlanTx(ctx, tx, job, node); err != nil {
+			return err
 		}
 
 		var attempt model.BackupAssetRecoveryAttempt
@@ -1709,6 +1763,9 @@ func (coordinator *WorkerCoordinator) prepareFirstWrite(
 		}
 		if loaded.RowsAffected != 1 || !matchesCurrentRecoveryNodeFence(node, claim, job, now) {
 			return ErrRecoveryWorkerFenceLost
+		}
+		if _, err := recoveryLeasePlanTx(ctx, tx, job, node); err != nil {
+			return err
 		}
 
 		authorityErr := coordinator.revalidateObservedRecoveryAuthorityTx(
@@ -2043,6 +2100,9 @@ func (coordinator *WorkerCoordinator) markWorkspaceMarkerCreated(
 		if loaded.RowsAffected != 1 || !matchesCurrentRecoveryNodeFence(node, claim, job, now) {
 			return ErrRecoveryWorkerFenceLost
 		}
+		if _, err := recoveryLeasePlanTx(ctx, tx, job, node); err != nil {
+			return err
+		}
 
 		if job.WorkspacePhase == string(WorkspacePhaseMarkerCreated) {
 			if !recoveryMarkerValidationMatchesClaim(job, claim) {
@@ -2222,7 +2282,7 @@ func (coordinator *WorkerCoordinator) FailPristinePrewrite(ctx context.Context, 
 		if loaded.Error != nil {
 			return loaded.Error
 		}
-		if loaded.RowsAffected != 1 || node.JobID != job.ID || node.NodeID != job.TargetNodeID ||
+		if loaded.RowsAffected != 1 || node.JobID != job.ID || !matchesRecoveryLeasePlan(plan, job, node) ||
 			node.HolderKind != "recovery_job" || node.AttemptID == nil || *node.AttemptID != claim.AttemptID ||
 			node.OwnerID != claim.WorkerID || node.Fence != claim.NodeFence || node.State != "active" || node.ReleasedAt != nil {
 			return ErrRecoveryWorkerFenceLost
@@ -2456,7 +2516,9 @@ func (coordinator *WorkerCoordinator) cancelJob(ctx context.Context, request Can
 
 	var transitioned bool
 	var terminalOutcome JobState
-	err := coordinator.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	var drain *splitUpload
+	var draining splitUploadKey
+	cancelTx := func(tx *gorm.DB) error {
 		now := coordinator.now().UTC()
 		sourceScoped := request.sourceLifecycleRequest != nil
 		planID := ""
@@ -2612,12 +2674,44 @@ func (coordinator *WorkerCoordinator) cancelJob(ctx context.Context, request Can
 		if loaded.RowsAffected != 1 || node.OwnerID != attempt.OwnerID || node.Fence != attempt.Fence {
 			return ErrRecoveryWorkerFenceLost
 		}
+		if _, err := recoveryLeasePlanTx(ctx, tx, job, node); err != nil {
+			return err
+		}
 		if request.claim != nil && (node.ID != request.claim.NodeLeaseID || node.NodeID != job.TargetNodeID ||
 			node.AttemptID == nil || *node.AttemptID != request.claim.AttemptID ||
 			node.OwnerID != request.claim.WorkerID || node.Fence != request.claim.NodeFence) {
 			return ErrRecoveryWorkerFenceLost
 		}
 
+		retainLease := false
+		if node.DatabaseNodeID != 0 {
+			key := splitUploadKey{job.ID, attempt.ID, node.ID, attempt.Fence, node.Fence}
+			if drain != nil && key != draining {
+				return ErrRecoveryWorkerFenceLost
+			}
+			if drain == nil {
+				draining = key
+				var stopErr error
+				drain, stopErr = stopSplitUpload(key)
+				if stopErr != nil {
+					return stopErr
+				}
+				// No process-local writer can vouch for a pending file from a
+				// different worker. Stop further permits and renewal now, but
+				// leave both nodes fenced for this lease's remaining lifetime.
+				if node.LeaseExpiresAt.After(now) && attempt.MutationArmed {
+					var delivery model.BackupAssetRecoveryDelivery
+					if err := tx.Where("job_id = ?", job.ID).Take(&delivery).Error; err != nil {
+						return err
+					}
+					receipts, err := readGuidedReceipts(delivery)
+					if err != nil {
+						return err
+					}
+					retainLease = receipts.Split != nil && validDigest(receipts.Split.Pending)
+				}
+			}
+		}
 		var checkpointCount int64
 		if err := tx.WithContext(ctx).Model(&model.BackupAssetRecoveryCheckpoint{}).
 			Where("job_id = ?", job.ID).Count(&checkpointCount).Error; err != nil {
@@ -2673,15 +2767,17 @@ func (coordinator *WorkerCoordinator) cancelJob(ctx context.Context, request Can
 				return ErrRecoveryWorkerFenceLost
 			}
 		}
-		updated = tx.WithContext(ctx).Model(&model.BackupAssetRecoveryNodeLease{}).
-			Where("id = ? AND job_id = ? AND attempt_id = ? AND owner_id = ? AND fence = ? AND state = ?",
-				node.ID, job.ID, attempt.ID, attempt.OwnerID, attempt.Fence, "active").
-			Updates(map[string]any{"state": "released", "released_at": now, "updated_at": now})
-		if updated.Error != nil {
-			return updated.Error
-		}
-		if updated.RowsAffected != 1 {
-			return ErrRecoveryWorkerFenceLost
+		if !retainLease {
+			updated = tx.WithContext(ctx).Model(&model.BackupAssetRecoveryNodeLease{}).
+				Where("id = ? AND job_id = ? AND attempt_id = ? AND owner_id = ? AND fence = ? AND state = ?",
+					node.ID, job.ID, attempt.ID, attempt.OwnerID, attempt.Fence, "active").
+				Updates(map[string]any{"state": "released", "released_at": now, "updated_at": now})
+			if updated.Error != nil {
+				return updated.Error
+			}
+			if updated.RowsAffected != 1 {
+				return ErrRecoveryWorkerFenceLost
+			}
 		}
 		updated = tx.WithContext(ctx).Model(&model.BackupAssetRecoveryJob{}).
 			Where("id = ? AND state = ? AND transition_revision = ? AND workspace_phase = ?",
@@ -2706,7 +2802,21 @@ func (coordinator *WorkerCoordinator) cancelJob(ctx context.Context, request Can
 		transitioned = true
 		terminalOutcome = terminalState
 		return nil
-	})
+	}
+	err := coordinator.db.WithContext(ctx).Transaction(cancelTx)
+	if drain != nil {
+		defer finishSplitDrain(draining, drain)
+		if errors.Is(err, errWaitSplitDrain) {
+			waitCtx, cancel := context.WithTimeout(ctx, recoveryCancellationHandoffTimeout)
+			defer cancel()
+			select {
+			case <-drain.done:
+				err = coordinator.db.WithContext(ctx).Transaction(cancelTx)
+			case <-waitCtx.Done():
+				return ErrRecoveryWorkerUnavailable
+			}
+		}
+	}
 	if err != nil {
 		if errors.Is(err, backupasset.ErrConflict) || errors.Is(err, backupasset.ErrInvalidState) {
 			return err
@@ -3141,7 +3251,8 @@ func (coordinator *WorkerCoordinator) loadInterruptedOperationHandoffTx(
 	if loaded.Error != nil {
 		return interruptedOperationHandoff{}, loaded.Error
 	}
-	if loaded.RowsAffected != 1 || !matchesCurrentRecoveryNodeFence(node, claim, job, now) {
+	if loaded.RowsAffected != 1 || !matchesCurrentRecoveryNodeFence(node, claim, job, now) ||
+		!matchesRecoveryLeasePlan(plan, job, node) {
 		return interruptedOperationHandoff{}, ErrRecoveryWorkerFenceLost
 	}
 	var attempt model.BackupAssetRecoveryAttempt
@@ -4653,6 +4764,9 @@ func (coordinator *WorkerCoordinator) ProjectOperationVerification(
 		if loaded.RowsAffected != 1 || !matchesCurrentRecoveryNodeFence(node, claim, job, now) {
 			return ErrRecoveryWorkerFenceLost
 		}
+		if _, err := recoveryLeasePlanTx(ctx, tx, job, node); err != nil {
+			return err
+		}
 		var attempt model.BackupAssetRecoveryAttempt
 		loaded = tx.WithContext(ctx).Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).
 			Where("id = ? AND job_id = ?", claim.AttemptID, job.ID).Limit(1).Find(&attempt)
@@ -5213,12 +5327,9 @@ func (coordinator *WorkerCoordinator) validateFirstWritePermitAt(
 		return ErrInvalidTargetPermit
 	}
 
-	var plan struct {
-		ID    string `gorm:"column:id"`
-		State string `gorm:"column:state"`
-	}
+	var plan model.BackupAssetRecoveryPlan
 	loaded = coordinator.db.WithContext(ctx).Table((model.BackupAssetRecoveryPlan{}).TableName()).
-		Select("id", "state").Where("id = ? AND state = ?", job.PlanID, PlanStateExecuted).Limit(1).Find(&plan)
+		Select("id", "state", "target_node_id", "database_target_node_id").Where("id = ? AND state = ?", job.PlanID, PlanStateExecuted).Limit(1).Find(&plan)
 	if loaded.Error != nil || loaded.RowsAffected != 1 || plan.ID != job.PlanID || plan.State != string(PlanStateExecuted) {
 		return ErrInvalidTargetPermit
 	}
@@ -5232,7 +5343,8 @@ func (coordinator *WorkerCoordinator) validateFirstWritePermitAt(
 
 	var node model.BackupAssetRecoveryNodeLease
 	loaded = coordinator.db.WithContext(ctx).Where("id = ?", claim.NodeLeaseID).Limit(1).Find(&node)
-	if loaded.Error != nil || loaded.RowsAffected != 1 || !matchesCurrentRecoveryNodeFence(node, claim, job, now) {
+	if loaded.Error != nil || loaded.RowsAffected != 1 || !matchesCurrentRecoveryNodeFence(node, claim, job, now) ||
+		!matchesRecoveryLeasePlan(plan, job, node) {
 		return ErrInvalidTargetPermit
 	}
 
@@ -5404,6 +5516,26 @@ func matchesCurrentRecoverySourceFence(
 		source.OwnerID == fence.OwnerID && source.AttemptID == fence.AttemptID &&
 		source.FenceToken == fence.FenceToken && source.Status == string(backupasset.LeaseActive) &&
 		now.Before(source.LeaseExpiresAt.UTC()) && now.Before(source.AbsoluteDeadline.UTC())
+}
+
+// recoveryLeasePlanTx checks both node identities against the durable plan.
+func recoveryLeasePlanTx(ctx context.Context, tx *gorm.DB, job model.BackupAssetRecoveryJob, node model.BackupAssetRecoveryNodeLease) (model.BackupAssetRecoveryPlan, error) {
+	var plan model.BackupAssetRecoveryPlan
+	loaded := tx.WithContext(ctx).Select("id", "target_node_id", "database_target_node_id").
+		Where("id = ?", job.PlanID).Limit(1).Find(&plan)
+	if loaded.Error != nil {
+		return plan, loaded.Error
+	}
+	if loaded.RowsAffected != 1 || !matchesRecoveryLeasePlan(plan, job, node) {
+		return plan, ErrRecoveryWorkerFenceLost
+	}
+	return plan, nil
+}
+
+func matchesRecoveryLeasePlan(plan model.BackupAssetRecoveryPlan, job model.BackupAssetRecoveryJob, node model.BackupAssetRecoveryNodeLease) bool {
+	return plan.ID == job.PlanID && plan.TargetNodeID == job.TargetNodeID && node.NodeID == job.TargetNodeID &&
+		node.DatabaseNodeID == plan.DatabaseTargetNodeID &&
+		(plan.DatabaseTargetNodeID == 0 || plan.DatabaseTargetNodeID != plan.TargetNodeID)
 }
 
 func matchesCurrentRecoveryNodeFence(

@@ -3,6 +3,7 @@ package ws
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -149,11 +150,7 @@ func (h *Hub) Run(ctx context.Context) {
 						continue
 					}
 				case "operator":
-					node, ok := visible[c.access.UserID]
-					if !ok {
-						continue
-					}
-					if _, ok := c.access.AllowedNodeIDs[node]; !ok {
+					if !c.access.includesSources(visible[c.access.UserID]) {
 						continue
 					}
 				default:
@@ -360,9 +357,13 @@ func (h *Hub) ServeWS(c *gin.Context, authorize func(string) (AccessScope, error
 	backfillEvents := make([]LogEvent, 0)
 	if sinceID > 0 {
 		events, loadErr := h.loadBackfillEvents(sinceID, filterTaskID, access)
-		if loadErr == nil {
-			backfillEvents = events
+		if loadErr != nil {
+			_ = conn.WriteMessage(websocket.CloseMessage,
+				websocket.FormatCloseMessage(websocket.CloseInternalServerErr, "日志回放不可用"))
+			_ = conn.Close()
+			return
 		}
+		backfillEvents = events
 	}
 
 	cl := &client{
@@ -395,22 +396,42 @@ func (h *Hub) ServeWS(c *gin.Context, authorize func(string) (AccessScope, error
 
 func (h *Hub) loadBackfillEvents(sinceID uint, taskID *uint, access AccessScope) ([]LogEvent, error) {
 	if h.db == nil {
-		return nil, nil
+		return nil, errors.New("log database unavailable")
 	}
 
-	query := h.db.Model(&model.TaskLog{}).Where("id > ?", sinceID)
-	if access.Role == "operator" {
-		visibleTasks := h.db.Model(&model.Task{}).Select("id").Where("node_id IN (SELECT node_id FROM node_owners WHERE user_id = ?)", access.UserID)
+	query := h.db.Model(&model.TaskLog{}).Where("task_logs.id > ?", sinceID)
+	var ceiling []uint
+	switch access.Role {
+	case "operator":
+		ids := make([]uint, 0, len(access.AllowedNodeIDs))
+		for id := range access.AllowedNodeIDs {
+			ids = append(ids, id)
+		}
+		ceiling = ids
+		if len(ids) == 0 {
+			return nil, nil
+		}
+		visibleTasks := h.db.Model(&model.Task{}).Select("id").
+			Where("node_id IN ? AND node_id IN (SELECT node_id FROM node_owners WHERE user_id = ?)", ids, access.UserID)
 		visibleRuns := h.db.Model(&model.TaskRun{}).Select("task_runs.id").Where("task_runs.task_id = task_logs.task_id")
 		visibleRuns = middleware.DrillRunVisibility(visibleRuns, "task_runs", access.UserID)
-		query = query.Where("task_id IN (?) AND (task_run_id IS NULL OR task_run_id IN (?))", visibleTasks, visibleRuns)
+		condition, args := model.TaskSourceOwnership("task_logs.task_id", "task_logs.task_run_id", access.UserID)
+		query = query.Where("task_logs.task_id IN (?) AND (task_logs.task_run_id IS NULL OR task_logs.task_run_id IN (?))", visibleTasks, visibleRuns).
+			Where(condition, args...).
+			Where("NOT EXISTS (SELECT 1 FROM task_backup_source_nodes src WHERE src.task_id = task_logs.task_id AND src.node_id NOT IN ?)", ids).
+			Where("NOT EXISTS (SELECT 1 FROM task_run_source_nodes src WHERE src.run_id = task_logs.task_run_id AND src.node_id NOT IN ?)", ids)
+	case "viewer":
+		query = query.Where("task_logs.task_id IN (?)", h.db.Model(&model.Task{}).Select("id"))
+	case "", "admin":
+	default:
+		return nil, nil
 	}
 	if taskID != nil {
-		query = query.Where("task_id = ?", *taskID)
+		query = query.Where("task_logs.task_id = ?", *taskID)
 	}
 
 	var logs []model.TaskLog
-	if err := query.Order("id asc").Limit(500).Find(&logs).Error; err != nil {
+	if err := query.Order("task_logs.id asc").Limit(500).Find(&logs).Error; err != nil {
 		return nil, err
 	}
 
@@ -430,7 +451,16 @@ func (h *Hub) loadBackfillEvents(sinceID uint, taskID *uint, access AccessScope)
 		}
 
 		var tasks []model.Task
-		if err := h.db.Model(&model.Task{}).Select("id", "status", "node_id").Where("id IN ?", ids).Find(&tasks).Error; err != nil {
+		statusQuery := h.db.Model(&model.Task{}).Where("tasks.id IN ?", ids)
+		status := "tasks.status"
+		if access.Role == "operator" {
+			statusQuery = model.JoinTaskStatus(statusQuery, true, access.UserID, ceiling)
+			condition, args := model.TaskSourceOwnership("tasks.id", "", access.UserID)
+			statusQuery = statusQuery.Where(condition, args...).Where("tasks.node_id IN (SELECT node_id FROM node_owners WHERE user_id = ?)", access.UserID).
+				Where("NOT EXISTS (SELECT 1 FROM task_backup_source_nodes src WHERE src.task_id = tasks.id AND src.node_id NOT IN ?)", ceiling)
+			status = model.VisibleTaskStatus
+		}
+		if err := statusQuery.Select("tasks.id, " + status + " AS status, tasks.node_id").Find(&tasks).Error; err != nil {
 			return nil, err
 		}
 		for _, item := range tasks {
@@ -496,19 +526,33 @@ func (h *Hub) canAccessTaskContext(ctx context.Context, access AccessScope, task
 		return false
 	}
 
-	var task struct {
-		NodeID uint
+	ids := make([]uint, 0, len(access.AllowedNodeIDs))
+	for id := range access.AllowedNodeIDs {
+		ids = append(ids, id)
 	}
-	if err := h.db.Model(&model.Task{}).Select("node_id").First(&task, taskID).Error; err != nil {
-		return false
+	condition, args := model.TaskSourceOwnership("tasks.id", "", access.UserID)
+	var count int64
+	err := h.db.WithContext(ctx).Model(&model.Task{}).
+		Where("tasks.id = ? AND tasks.node_id IN ? AND tasks.node_id IN (SELECT node_id FROM node_owners WHERE user_id = ?)", taskID, ids, access.UserID).
+		Where("NOT EXISTS (SELECT 1 FROM task_backup_source_nodes src WHERE src.task_id = tasks.id AND src.node_id NOT IN ?)", ids).
+		Where(condition, args...).Count(&count).Error
+	return err == nil && count > 0
+}
+
+// Two connections of the same operator may have different authorization
+// ceilings. A later grant cannot expand an already authenticated connection.
+func (scope AccessScope) includesSources(nodes []uint) bool {
+	for _, node := range nodes {
+		if _, ok := scope.AllowedNodeIDs[node]; !ok {
+			return false
+		}
 	}
-	_, allowed := access.AllowedNodeIDs[task.NodeID]
-	return allowed
+	return len(nodes) != 0
 }
 
 // visibleEventOwners evaluates all operator ownership in one statement. A failed
 // scan never yields partial authorization, and results live only for this event.
-func (h *Hub) visibleEventOwners(ctx context.Context, event LogEvent, users map[uint]struct{}) map[uint]uint {
+func (h *Hub) visibleEventOwners(ctx context.Context, event LogEvent, users map[uint]struct{}) map[uint][]uint {
 	if h.db == nil || len(users) == 0 {
 		return nil
 	}
@@ -516,13 +560,21 @@ func (h *Hub) visibleEventOwners(ctx context.Context, event LogEvent, users map[
 	for id := range users {
 		ids = append(ids, id)
 	}
-	query := h.db.WithContext(ctx).Table("tasks").Select("tasks.node_id, owner.user_id").
+	query := h.db.WithContext(ctx).Table("tasks").Select("required_nodes.node_id, owner.user_id").
 		Joins("JOIN node_owners AS owner ON owner.node_id = tasks.node_id").
 		Where("tasks.id = ? AND owner.user_id IN ?", event.TaskID, ids)
+	runIDExpr := ""
+	nodes := `SELECT node_id FROM tasks WHERE id = ? UNION SELECT node_id FROM task_backup_source_nodes WHERE task_id = ?`
+	args := []any{event.TaskID, event.TaskID}
 	if event.TaskRunID != nil {
 		query = query.Joins("JOIN task_runs ON task_runs.task_id = tasks.id AND task_runs.id = ?", *event.TaskRunID)
 		query = middleware.DrillRunVisibilityForOwner(query, "task_runs")
+		runIDExpr = "task_runs.id"
+		nodes += ` UNION SELECT node_id FROM task_run_source_nodes WHERE run_id = ?`
+		args = append(args, *event.TaskRunID)
 	}
+	query = query.Joins("CROSS JOIN ("+nodes+") AS required_nodes", args...).
+		Where(model.TaskSourceOwnershipForOwner("tasks.id", runIDExpr, "owner.user_id"))
 	var rows []struct {
 		NodeID uint
 		UserID uint
@@ -530,9 +582,9 @@ func (h *Hub) visibleEventOwners(ctx context.Context, event LogEvent, users map[
 	if err := query.Find(&rows).Error; err != nil {
 		return nil
 	}
-	result := make(map[uint]uint, len(rows))
+	result := make(map[uint][]uint, len(users))
 	for _, row := range rows {
-		result[row.UserID] = row.NodeID
+		result[row.UserID] = append(result[row.UserID], row.NodeID)
 	}
 	return result
 }

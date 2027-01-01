@@ -405,6 +405,7 @@ export function TasksPageDialogs({
             }}
             task={liveComposedSetupTask}
             token={authToken}
+            nodes={nodes}
             justCreated={composedSetup?.justCreated === true}
             onActivated={onComposedActivated ?? (() => undefined)}
             onResume={onResumeTask}

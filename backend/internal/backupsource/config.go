@@ -7,6 +7,7 @@ import (
 	"io"
 	"path"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -14,11 +15,12 @@ import (
 )
 
 const (
-	ExecutorType  = "composed"
-	KindFiles     = "files"
-	KindSQLite    = "sqlite"
-	KindPostgres  = "postgres"
-	InventoryPath = ".xirang-sources.json"
+	ExecutorType      = "composed"
+	KindFiles         = "files"
+	KindSQLite        = "sqlite"
+	KindPostgres      = "postgres"
+	InventoryPath     = ".xirang-sources.json"
+	MaxInventoryBytes = 64 << 20
 )
 
 type Config struct {
@@ -34,6 +36,9 @@ type Source struct {
 	Database     string   `json:"database,omitempty"`
 	Excludes     []string `json:"excludes,omitempty"`
 	CredentialID uint     `json:"credential_id,omitempty"`
+	NodeID       uint     `json:"node_id,omitempty"`
+	PauseWriters bool     `json:"pause_writers,omitempty"`
+	PauseTargets []string `json:"pause_targets,omitempty"`
 }
 
 // Inventory describes the authenticated contents of a composed recovery point.
@@ -43,16 +48,32 @@ type Inventory struct {
 }
 
 type InventoryItem struct {
-	ID         string    `json:"id"`
-	Kind       string    `json:"kind"`
-	Output     string    `json:"output"`
-	CapturedAt time.Time `json:"captured_at"`
-	Verified   bool      `json:"verified"`
+	ID             string         `json:"id"`
+	Kind           string         `json:"kind"`
+	Output         string         `json:"output"`
+	CapturedAt     time.Time      `json:"captured_at"`
+	Verified       bool           `json:"verified"`
+	StartedAt      *time.Time     `json:"started_at,omitempty"`
+	Fidelity       []FileMetadata `json:"fidelity,omitempty"`
+	Generated      []string       `json:"generated,omitempty"`
+	SealedConfigs  []string       `json:"sealed_configs,omitempty"`
+	PGRoleEvidence string         `json:"pg_role_evidence,omitempty"`
+}
+
+// FileMetadata records the source attributes before staging changes ownership.
+type FileMetadata struct {
+	Path          string `json:"path"`
+	Mode          uint32 `json:"mode"`
+	UID           uint32 `json:"uid"`
+	GID           uint32 `json:"gid"`
+	MtimeNS       int64  `json:"mtime_ns"`
+	HardlinkGroup string `json:"hardlink_group,omitempty"`
 }
 
 var sourceID = regexp.MustCompile(`^[a-z0-9-]{1,32}$`)
+var pauseTarget = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
-var jsonFields = map[string]bool{"version": true, "sources": true, "id": true, "kind": true, "path": true, "output": true, "database": true, "excludes": true, "credential_id": true}
+var jsonFields = map[string]bool{"version": true, "sources": true, "id": true, "kind": true, "path": true, "output": true, "database": true, "excludes": true, "credential_id": true, "node_id": true, "pause_writers": true, "pause_targets": true}
 
 // Decode rejects ambiguous JSON, including duplicate or unknown keys and nulls.
 func Decode(raw string) (Config, error) {
@@ -60,7 +81,8 @@ func Decode(raw string) (Config, error) {
 		return Config{}, fmt.Errorf("invalid UTF-8 or Unicode escape")
 	}
 	check := json.NewDecoder(strings.NewReader(raw))
-	if err := checkJSON(check); err != nil {
+	var hasV2Fields bool
+	if err := checkJSON(check, &hasV2Fields); err != nil {
 		return Config{}, err
 	}
 	if _, err := check.Token(); err != io.EOF {
@@ -71,6 +93,9 @@ func Decode(raw string) (Config, error) {
 	var c Config
 	if err := decoder.Decode(&c); err != nil {
 		return Config{}, fmt.Errorf("invalid backup sources: %w", err)
+	}
+	if c.Version == 1 && hasV2Fields {
+		return Config{}, fmt.Errorf("version 2 source fields require version 2")
 	}
 	return Normalize(c)
 }
@@ -109,7 +134,7 @@ func validUnicode(raw string) bool {
 	return true
 }
 
-func checkJSON(dec *json.Decoder) error {
+func checkJSON(dec *json.Decoder, hasV2Fields *bool) error {
 	t, err := dec.Token()
 	if err != nil {
 		return err
@@ -134,7 +159,10 @@ func checkJSON(dec *json.Decoder) error {
 				return fmt.Errorf("duplicate or invalid JSON field")
 			}
 			seen[name] = true
-			if err := checkJSON(dec); err != nil {
+			if name == "node_id" || name == "pause_writers" || name == "pause_targets" {
+				*hasV2Fields = true
+			}
+			if err := checkJSON(dec, hasV2Fields); err != nil {
 				return err
 			}
 		}
@@ -144,7 +172,7 @@ func checkJSON(dec *json.Decoder) error {
 		}
 	case '[':
 		for dec.More() {
-			if err := checkJSON(dec); err != nil {
+			if err := checkJSON(dec, hasV2Fields); err != nil {
 				return err
 			}
 		}
@@ -160,13 +188,35 @@ func checkJSON(dec *json.Decoder) error {
 
 // Normalize validates source identities and unambiguous output mappings.
 func Normalize(c Config) (Config, error) {
-	if c.Version != 1 || len(c.Sources) == 0 || len(c.Sources) > 128 {
+	if (c.Version != 1 && c.Version != 2) || len(c.Sources) == 0 || len(c.Sources) > 128 {
 		return Config{}, fmt.Errorf("invalid backup sources version or count")
 	}
 	c.Sources = append([]Source(nil), c.Sources...)
 	ids := map[string]bool{}
 	for i := range c.Sources {
 		s := &c.Sources[i]
+		if (c.Version == 2) != (s.NodeID != 0) || s.PauseWriters && (c.Version != 2 || s.Kind != KindFiles) {
+			return Config{}, fmt.Errorf("invalid source node or writer policy")
+		}
+		// Older configurations may request a pause without confirmed targets.
+		// The executor must match the confirmed set before signaling a writer.
+		if s.PauseTargets != nil {
+			if !s.PauseWriters || len(s.PauseTargets) > 128 {
+				return Config{}, fmt.Errorf("invalid pause target scope or count")
+			}
+			for _, target := range s.PauseTargets {
+				if !pauseTarget.MatchString(target) {
+					return Config{}, fmt.Errorf("invalid pause target")
+				}
+			}
+			s.PauseTargets = slices.Clone(s.PauseTargets)
+			slices.Sort(s.PauseTargets)
+			for j := 1; j < len(s.PauseTargets); j++ {
+				if s.PauseTargets[j] == s.PauseTargets[j-1] {
+					return Config{}, fmt.Errorf("duplicate pause target")
+				}
+			}
+		}
 		if !sourceID.MatchString(s.ID) || ids[s.ID] {
 			return Config{}, fmt.Errorf("invalid or duplicate source id")
 		}
@@ -223,7 +273,7 @@ func overlaps(a, b string) bool {
 	return a == b || strings.HasPrefix(a, b+"/") || strings.HasPrefix(b, a+"/")
 }
 func replacement(files, sqlite Source) bool {
-	if files.Kind != KindFiles || sqlite.Kind != KindSQLite || !strings.HasPrefix(sqlite.Path, strings.TrimSuffix(files.Path, "/")+"/") {
+	if files.NodeID != sqlite.NodeID || files.Kind != KindFiles || sqlite.Kind != KindSQLite || !strings.HasPrefix(sqlite.Path, strings.TrimSuffix(files.Path, "/")+"/") {
 		return false
 	}
 	rel := strings.TrimPrefix(sqlite.Path, strings.TrimSuffix(files.Path, "/")+"/")
@@ -254,7 +304,7 @@ func FileExcludes(source Source, sources []Source) []string {
 	}
 	prefix := strings.TrimSuffix(source.Path, "/") + "/"
 	for _, db := range sources {
-		if db.Kind != KindSQLite || !strings.HasPrefix(db.Path, prefix) {
+		if db.NodeID != source.NodeID || db.Kind != KindSQLite || !strings.HasPrefix(db.Path, prefix) {
 			continue
 		}
 		rel := strings.TrimPrefix(db.Path, prefix)

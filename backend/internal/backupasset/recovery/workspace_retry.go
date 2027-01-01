@@ -44,11 +44,20 @@ type workspaceCleanupView struct {
 	RetryAt *time.Time `json:"retry_at,omitempty"`
 }
 
+// Only a repeated missing observation before ownership was established leaves
+// a reason without a next check. Legacy pending jobs have neither field.
+func workspaceRecheckStopped(reason string, retryAt *time.Time) bool {
+	return reason == "workspace_missing" && retryAt == nil
+}
+
 func (row recoveryAPIJobRow) workspaceCleanupView() *workspaceCleanupView {
 	switch WorkspacePhase(row.WorkspacePhase) {
 	case WorkspacePhaseCleaned:
 		return &workspaceCleanupView{Status: "cleaned"}
 	case WorkspacePhaseCleanupDue:
+		if workspaceRecheckStopped(row.WorkspaceCleanupReason, row.WorkspaceCleanupRetryAt) {
+			return &workspaceCleanupView{Status: "stopped", Reason: row.WorkspaceCleanupReason}
+		}
 		if row.WorkspaceCleanupRetryAt == nil {
 			return &workspaceCleanupView{Status: "pending"}
 		}

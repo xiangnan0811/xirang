@@ -342,7 +342,7 @@ func (adapter *managedRecoveryEligibilitySecurityAdapter) ObserveRecoveryPlanSec
 	var bundleFingerprint string
 	err = adapter.runtime.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var loadErr error
-		rows, bundleFingerprint, loadErr = adapter.loadManagedRecoveryEligibilitySecurityEvidenceTx(ctx, tx, items, false)
+		rows, bundleFingerprint, loadErr = adapter.loadManagedRecoveryEligibilitySecurityEvidenceTx(ctx, tx, items, nil, false)
 		return loadErr
 	})
 	if err != nil || len(rows) != len(assets) || bundleFingerprint != observedBundle {
@@ -513,7 +513,7 @@ func (adapter *managedRecoveryEligibilitySecurityAdapter) ObserveRecoveryEligibi
 	err = adapter.runtime.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var captureErr error
 		rows, bundleFingerprint, captureErr = adapter.loadManagedRecoveryEligibilitySecurityEvidenceTx(
-			ctx, tx, snapshot.items, false,
+			ctx, tx, snapshot.items, nil, false,
 		)
 		return captureErr
 	})
@@ -578,7 +578,7 @@ func (adapter *managedRecoveryEligibilitySecurityAdapter) RevalidateRecoveryElig
 		return adapter.revalidateComposedSecurityTx(ctx, tx, binding, snapshot, observation, private)
 	}
 	rows, bundleFingerprint, err := adapter.loadManagedRecoveryEligibilitySecurityEvidenceTx(
-		ctx, tx, snapshot.items, true,
+		ctx, tx, snapshot.items, nil, true,
 	)
 	if err != nil || len(rows) != len(snapshot.items) ||
 		managedRecoveryEligibilitySecurityDigest(binding, bundleFingerprint, rows) != observation.FindingSetDigest {
@@ -668,6 +668,7 @@ func (adapter *managedRecoveryEligibilitySecurityAdapter) loadManagedRecoveryEli
 	ctx context.Context,
 	tx *gorm.DB,
 	items []model.BackupAssetRecoveryPlanItem,
+	boundScans map[string]*recoveryScanBinding,
 	lock bool,
 ) ([]managedRecoveryEligibilitySecurityEvidenceRow, string, error) {
 	if adapter == nil || adapter.runtime == nil || tx == nil || len(items) == 0 {
@@ -686,8 +687,8 @@ func (adapter *managedRecoveryEligibilitySecurityAdapter) loadManagedRecoveryEli
 	rows := make([]managedRecoveryEligibilitySecurityEvidenceRow, 0, len(items))
 	for _, item := range items {
 		var current []managedRecoveryEligibilitySecurityEvidenceRow
-		query := tx.WithContext(ctx).Table("backup_asset_processing_jobs AS jobs").
-			Select(`jobs.id AS job_id, jobs.transition_revision AS job_transition_revision,
+		base, policy := boundScans[item.EntryID].restrictEvidence(tx.WithContext(ctx).Table("backup_asset_processing_jobs AS jobs"))
+		query := base.Select(`jobs.id AS job_id, jobs.transition_revision AS job_transition_revision,
 				jobs.source_fingerprint AS source_fingerprint, jobs.entry_fingerprint AS entry_fingerprint,
 				jobs.provider_capability_revision AS provider_capability_revision,
 				jobs.pipeline_fingerprint AS pipeline_fingerprint,
@@ -711,7 +712,7 @@ func (adapter *managedRecoveryEligibilitySecurityAdapter) loadManagedRecoveryEli
 				AND attempts.state = ? AND attempts.is_current = ? AND attempts.finished_at IS NOT NULL`,
 				item.RecoveryPointID, item.CatalogGenerationID, item.EntryID,
 				profile.Capability, profile.CapabilitySchema, pipeline,
-				profile.OutputProfile, processingSecurityPolicyRevision,
+				profile.OutputProfile, policy,
 				processing.ProcessingSucceeded, false, "succeeded", false).
 			Where(`artifact_sets.recovery_point_id = ? AND artifact_sets.catalog_generation_id = ?
 				AND artifact_sets.entry_id = ? AND artifact_sets.source_fingerprint = jobs.source_fingerprint
@@ -725,7 +726,7 @@ func (adapter *managedRecoveryEligibilitySecurityAdapter) loadManagedRecoveryEli
 				AND refs.recovery_point_id = ? AND refs.catalog_generation_id = ? AND refs.entry_id = ?
 				AND refs.source_fingerprint = jobs.source_fingerprint AND refs.state = ? AND refs.revoked_at IS NULL`,
 				item.RecoveryPointID, item.CatalogGenerationID, item.EntryID,
-				processingSecurityPolicyRevision, "active", processing.ArtifactComplete, 1, false,
+				policy, "active", processing.ArtifactComplete, 1, false,
 				0, processing.ArtifactRoleMetadata, "application/json", processing.ArtifactComplete,
 				malwareResultMaxBytes, "active", item.RecoveryPointID, item.CatalogGenerationID, item.EntryID, "active").
 			Order("jobs.updated_at DESC, jobs.id ASC").Limit(2)
@@ -823,9 +824,10 @@ var _ managedRecoveryEligibilitySourceDurable = (*repository.Service)(nil)
 // managedComposedSecurityEvidence carries only authenticated shape between
 // external observation and caller-owned transaction revalidation.
 type managedComposedSecurityEvidence struct {
-	request provider.RsyncComposedSelectionRequest
-	entries []provider.RsyncComposedEntry
-	items   []recovery.RecoveryPlanSourceItemEvidence
+	boundScans map[string]*recoveryScanBinding
+	request    provider.RsyncComposedSelectionRequest
+	entries    []provider.RsyncComposedEntry
+	items      []recovery.RecoveryPlanSourceItemEvidence
 }
 
 type managedComposedSecurityArtifactWriter struct{ bytes.Buffer }
@@ -975,13 +977,23 @@ func (adapter *managedRecoveryEligibilitySecurityAdapter) observeComposedSecurit
 		return recovery.RecoveryPlanSecurityEvidence{}, nil, recovery.ErrComposedSourceNamespaceMissing
 	}
 	// Resolve and authorize the entire bounded set before requesting any work.
+	boundScans, err := adapter.runtime.recoveryScanBindings(ctx, assets, byRef)
+	if err != nil {
+		return recovery.RecoveryPlanSecurityEvidence{}, nil, err
+	}
 	var pending bool
 	if requestMissingScans && planItems == nil && guidedScanOwnerKey != "" {
 		verifiedItems := make([]model.BackupAssetRecoveryPlanItem, 0, len(scanItems))
 		verifiedAssets := make([]content.AuthorizedAsset, 0, len(assets))
 		var admissionErr error
 		for i, asset := range assets {
-			waiting, err := adapter.runtime.guidedMalwareAdmission(ctx, asset, guidedScanOwnerKey)
+			var waiting bool
+			var err error
+			if scan := boundScans[asset.Ref.EntryID]; scan != nil {
+				waiting, err = adapter.runtime.admitBoundRecoveryScan(ctx, asset, scan, guidedScanOwnerKey)
+			} else {
+				waiting, err = adapter.runtime.guidedMalwareAdmission(ctx, asset, guidedScanOwnerKey)
+			}
 			if err != nil {
 				if admissionErr == nil {
 					admissionErr = err
@@ -1008,7 +1020,12 @@ func (adapter *managedRecoveryEligibilitySecurityAdapter) observeComposedSecurit
 	} else if requestMissingScans && planItems == nil {
 		var continuationErr error
 		for _, asset := range assets {
-			_, err := adapter.runtime.malwareSafetyForAsset(ctx, asset)
+			var err error
+			if scan := boundScans[asset.Ref.EntryID]; scan != nil {
+				_, err = adapter.runtime.admitBoundRecoveryScan(ctx, asset, scan, "")
+			} else {
+				_, err = adapter.runtime.malwareSafetyForAsset(ctx, asset)
+			}
 			if err != nil && continuationErr == nil {
 				continuationErr = err
 			}
@@ -1020,13 +1037,13 @@ func (adapter *managedRecoveryEligibilitySecurityAdapter) observeComposedSecurit
 	if len(assets) != 0 && adapter.runtime.malwareEvidence == nil {
 		return recovery.RecoveryPlanSecurityEvidence{}, nil, managedRecoveryEligibilityUnavailable()
 	}
-	private := &managedComposedSecurityEvidence{request: request, entries: ordered, items: items}
+	private := &managedComposedSecurityEvidence{request: request, entries: ordered, items: items, boundScans: boundScans}
 	var beforeRows []managedRecoveryEligibilitySecurityEvidenceRow
 	var beforeBundle string
 	if len(scanItems) != 0 {
 		err = adapter.runtime.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 			var loadErr error
-			beforeRows, beforeBundle, loadErr = adapter.loadManagedRecoveryEligibilitySecurityEvidenceTx(ctx, tx, scanItems, false)
+			beforeRows, beforeBundle, loadErr = adapter.loadManagedRecoveryEligibilitySecurityEvidenceTx(ctx, tx, scanItems, boundScans, false)
 			return loadErr
 		})
 		if err != nil || len(beforeRows) != len(assets) {
@@ -1045,10 +1062,14 @@ func (adapter *managedRecoveryEligibilitySecurityAdapter) observeComposedSecurit
 			}, &payload); err != nil {
 				return recovery.RecoveryPlanSecurityEvidence{}, nil, managedRecoveryEligibilityDependencyError(ctx, err)
 			}
+			scannedSize := asset.Size
+			if scan := boundScans[asset.Ref.EntryID]; scan != nil && scan.descriptor.FinalSHA256V1 != "" {
+				scannedSize = scan.descriptor.FinalSizeV1
+			}
 			sum := sha256.Sum256(payload.Bytes())
 			result, err := processing.DecodeCanonicalMalwareResult(payload.Bytes())
 			if err != nil || int64(payload.Len()) != row.ArtifactPlaintextSize || hex.EncodeToString(sum[:]) != row.ArtifactPlaintextDigest ||
-				result.Completeness != capabilityspec.CoverageComplete || result.ScannedBytes != asset.Size ||
+				result.Completeness != capabilityspec.CoverageComplete || result.ScannedBytes != scannedSize ||
 				result.SignatureBundleFingerprint != beforeBundle ||
 				(result.Result != capabilityspec.ScanNoFinding && result.Result != capabilityspec.ScanFinding) {
 				return recovery.RecoveryPlanSecurityEvidence{}, nil, managedRecoveryEligibilityUnavailable()
@@ -1065,7 +1086,7 @@ func (adapter *managedRecoveryEligibilitySecurityAdapter) observeComposedSecurit
 		var bundle string
 		if len(scanItems) != 0 {
 			var err error
-			rows, bundle, err = adapter.loadManagedRecoveryEligibilitySecurityEvidenceTx(ctx, tx, scanItems, false)
+			rows, bundle, err = adapter.loadManagedRecoveryEligibilitySecurityEvidenceTx(ctx, tx, scanItems, boundScans, false)
 			if err != nil || len(rows) != len(beforeRows) || bundle != beforeBundle {
 				return managedRecoveryEligibilityUnavailable()
 			}
@@ -1126,7 +1147,7 @@ func (adapter *managedRecoveryEligibilitySecurityAdapter) revalidateComposedSecu
 	var bundle string
 	var err error
 	if len(scanItems) != 0 {
-		rows, bundle, err = adapter.loadManagedRecoveryEligibilitySecurityEvidenceTx(ctx, tx, scanItems, true)
+		rows, bundle, err = adapter.loadManagedRecoveryEligibilitySecurityEvidenceTx(ctx, tx, scanItems, private.boundScans, true)
 		if err != nil || len(rows) != len(scanItems) {
 			return managedRecoveryEligibilityRevalidationError(ctx, err)
 		}
@@ -1234,6 +1255,14 @@ func managedComposedSecurityDigestTx(ctx context.Context, tx *gorm.DB, private *
 		c.Int64(catalogEntry.Size)
 		c.String(catalogEntry.Fingerprint)
 		c.String(catalogEntry.FingerprintStrength)
+		scan := private.boundScans[item.AssetRef.EntryID]
+		if (entry.SealedConfig != nil || recovery.IsManagedImageArchive(entry)) != (scan != nil) {
+			return "", "", managedRecoveryEligibilityUnavailable()
+		}
+		if scan != nil {
+			c.String(scan.descriptor.SecurityPolicyRevision)
+			c.String(scan.workKey)
+		}
 	}
 	fileCount := 0
 	for _, entry := range private.entries {

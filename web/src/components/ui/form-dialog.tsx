@@ -118,7 +118,7 @@ export function FormDialog({
             <DialogTitle className="[overflow-wrap:anywhere]">{title}</DialogTitle>
           )}
           <DialogDescription className="[overflow-wrap:anywhere]">{description}</DialogDescription>
-          <DialogCloseButton disabled={dismissLocked} />
+          <DialogCloseButton className="right-2 top-2 grid size-8 place-items-center" disabled={dismissLocked} />
         </DialogHeader>
 
         <form noValidate onSubmit={handleSubmit} className="flex min-h-0 flex-1 flex-col">

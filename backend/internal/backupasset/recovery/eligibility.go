@@ -99,6 +99,7 @@ type RecoveryEligibilitySecurityPort interface {
 // RecoveryEligibilityTargetRootSnapshot is the exact private v2 registry,
 // node, credential, and policy snapshot captured in the first short tx.
 type RecoveryEligibilityTargetRootSnapshot struct {
+	splitBytes, splitInodes int64
 	NodeID                  uint                              `json:"-"`
 	RootID                  string                            `json:"-"`
 	Locator                 string                            `json:"-"`
@@ -108,6 +109,21 @@ type RecoveryEligibilityTargetRootSnapshot struct {
 	Policy                  settings.RecoveryTargetRootPolicy `json:"-"`
 	NodeRevision            string                            `json:"-"`
 	CredentialRevision      string                            `json:"-"`
+}
+
+// Preserve the whole-point authority and item counts. Only storage pressure
+// is destination-specific. A completed checkpoint need not reserve it twice.
+func (root RecoveryEligibilityTargetRootSnapshot) applicationRequirements(bytes, inodes int64) (int64, int64) {
+	if root.splitInodes == 0 {
+		return bytes, inodes
+	}
+	if bytes > 0 {
+		bytes = root.splitBytes
+	}
+	if inodes > 0 {
+		inodes = root.splitInodes
+	}
+	return bytes, inodes
 }
 
 func (RecoveryEligibilityTargetRootSnapshot) String() string {
@@ -353,6 +369,9 @@ func (authority *RecoveryEligibilityAuthority) ObserveRecoveryAuthority(
 			resultErr = diagnosePreflightFailure(ctx, "external_source", "source_close", closeErr, recoveryEligibilityObservationError(ctx, closeErr))
 		}
 	}()
+	// The namespace and security observations are part of this single proof.
+	// Never publish the scope to the caller or outlive the source capability.
+	ctx = provider.WithPinnedRecoveryObservation(ctx, sourceCapability)
 	if err := sourceCapability.Revalidate(ctx); err != nil {
 		return RecoveryAuthorityObservation{}, diagnosePreflightFailure(ctx, "external_source", "source_revalidation", err, recoveryEligibilityObservationError(ctx, err))
 	}
@@ -387,6 +406,9 @@ func (authority *RecoveryEligibilityAuthority) ObserveRecoveryAuthority(
 		envelope, decodeErr := backupsource.DecodeNamespaceEnvelope(sourceNamespace.observation.captured.namespaceEnvelope)
 		if decodeErr != nil || targetObservation.targetFilesystemID == 0 {
 			return RecoveryAuthorityObservation{}, diagnosePreflightFailure(ctx, "external_source_overlap", "source_evidence", decodeErr, ErrRecoveryTargetUnavailable)
+		}
+		if selected, ok := securityObservation.PrivateEvidence.(guidedComposedSelection); ok && !guidedEntriesMatchNamespace(selected.GuidedComposedEntries(), envelope.Evidence) {
+			return RecoveryAuthorityObservation{}, diagnosePreflightFailure(ctx, "external_source_overlap", "source_evidence", nil, ErrRecoverySourceChanged)
 		}
 		overlapsSourceRoot = composedNamespaceOverlaps(envelope.Evidence, targetObservation.CanonicalRoot, targetObservation.targetFilesystemID)
 		if overlapsSourceRoot {
@@ -506,15 +528,22 @@ func (authority *RecoveryEligibilityAuthority) RevalidateRecoveryAuthorityTx(
 		!observation.expiresAt.Equal(observation.binding.target.ExpiresAt) {
 		return ErrRecoveryTargetChanged
 	}
+	requiredBytes, requiredInodes := observation.binding.targetRoot.applicationRequirements(binding.RequiredBytes, binding.RequiredInodes)
+	if remaining := binding.targetExpectation.splitRemaining; remaining.bound {
+		if observation.binding.targetRoot.splitInodes == 0 || remaining.bytes > requiredBytes || remaining.inodes > requiredInodes {
+			return ErrRecoveryTargetChanged
+		}
+		requiredBytes, requiredInodes = remaining.bytes, remaining.inodes
+	}
 	now := authority.now().UTC()
 	if now.IsZero() || now.Before(observation.observedAt.UTC()) ||
 		!observation.binding.sourceAccessible || observation.binding.reservedBytes < 0 ||
 		observation.binding.reservedInodes < 0 || observation.binding.overlapsXirangRoot ||
 		observation.binding.overlapsSourceRoot || !observation.binding.findingDisposition.valid() ||
 		!recoveryEligibilityCapacityAvailable(
-			observation.binding.target.FreeBytes, binding.RequiredBytes, observation.binding.reservedBytes,
+			observation.binding.target.FreeBytes, requiredBytes, observation.binding.reservedBytes,
 		) || !recoveryEligibilityCapacityAvailable(
-		observation.binding.target.FreeInodes, binding.RequiredInodes, observation.binding.reservedInodes,
+		observation.binding.target.FreeInodes, requiredInodes, observation.binding.reservedInodes,
 	) {
 		return ErrRecoveryTargetChanged
 	}
@@ -764,8 +793,12 @@ func recoveryEligibilityBindingDigest(binding recoveryEligibilityBinding) string
 	}
 	namespace := binding.sourceNamespace.observation
 	proof := namespace.proof
+	domain := "xirang/recovery/eligibility-authority/v2"
+	if binding.targetRoot.splitInodes != 0 {
+		domain = framedDigest("xirang/recovery/split-eligibility/v1", strconv.FormatInt(binding.targetRoot.splitBytes, 10), strconv.FormatInt(binding.targetRoot.splitInodes, 10))
+	}
 	return framedDigest(
-		"xirang/recovery/eligibility-authority/v2",
+		domain,
 		string(binding.authority.Operation), string(binding.authority.Provider), binding.authority.PlanID,
 		binding.authority.PlanBindingDigest, strconv.FormatUint(binding.authority.PlanTransitionRevision, 10),
 		binding.authority.RepositoryID, binding.authority.RecoveryPointID, binding.authority.CatalogGenerationID,

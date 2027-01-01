@@ -108,7 +108,7 @@ func TestBundledProcessingRegistryAndRecoveryUseImageEvidence(t *testing.T) {
 		if err != nil || identity.PipelineFingerprint != pipeline || identity.SecurityPolicyRevision != processingSecurityPolicyRevision {
 			return fmt.Errorf("publication identity=%+v: %v", identity, err)
 		}
-		rows, bundle, err := adapter.loadManagedRecoveryEligibilitySecurityEvidenceTx(context.Background(), tx, []model.BackupAssetRecoveryPlanItem{item}, true)
+		rows, bundle, err := adapter.loadManagedRecoveryEligibilitySecurityEvidenceTx(context.Background(), tx, []model.BackupAssetRecoveryPlanItem{item}, nil, true)
 		if err != nil || len(rows) != 1 || bundle != fingerprint || rows[0].PipelineFingerprint != pipeline {
 			return fmt.Errorf("recovery evidence=%+v bundle=%q: %v", rows, bundle, err)
 		}
@@ -117,7 +117,7 @@ func TestBundledProcessingRegistryAndRecoveryUseImageEvidence(t *testing.T) {
 		t.Fatal(err)
 	}
 	other := &managedRecoveryEligibilitySecurityAdapter{runtime: &managedProcessingRuntime{db: db, bundledProcessingFingerprint: strings.Repeat("b", 64)}}
-	if _, _, err := other.loadManagedRecoveryEligibilitySecurityEvidenceTx(context.Background(), db, []model.BackupAssetRecoveryPlanItem{item}, false); err == nil {
+	if _, _, err := other.loadManagedRecoveryEligibilitySecurityEvidenceTx(context.Background(), db, []model.BackupAssetRecoveryPlanItem{item}, nil, false); err == nil {
 		t.Fatal("recovery accepted evidence from a different image bundle")
 	}
 }

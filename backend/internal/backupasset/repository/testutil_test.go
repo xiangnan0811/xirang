@@ -93,6 +93,9 @@ func newRepositoryTestDB(t *testing.T) *gorm.DB {
 	if err := db.AutoMigrate(&model.User{}, &model.Node{}, &model.Task{}, &model.TaskRun{}, &model.TaskCronOccurrence{}, &model.BackupRepository{}, &model.RepositoryAccessBinding{}, &model.TaskRepositoryLink{}, &model.RecoveryPoint{}, &model.DatabaseBackupArtifact{}, &model.RecoveryPointRcloneNativeVersion{}, &model.RecoveryPointManifest{}, &model.RecoveryPointLease{}, &model.RecoveryPointLifecycleAttempt{}, &model.BackupAssetManagedHistoryLatch{}, &model.CatalogGeneration{}, &model.CatalogEntry{}, &model.CatalogCandidateSweep{}, &model.NodeOwner{}, &model.WrappedDomainKey{}); err != nil {
 		t.Fatal(err)
 	}
+	if err := db.AutoMigrate(&model.TaskBackupSourceNode{}, &model.TaskCacheSourceNode{}, &model.TaskRunSourceNode{}); err != nil {
+		t.Fatal(err)
+	}
 	if err := db.Create(&model.CatalogCandidateSweep{ID: 1, Revision: 1}).Error; err != nil {
 		t.Fatal(err)
 	}

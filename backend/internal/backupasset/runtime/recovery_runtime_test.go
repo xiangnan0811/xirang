@@ -1211,7 +1211,7 @@ func TestRecoveryProductionAuthorityBuildRequiresAuthoritiesAndBindsServices(t *
 		&model.BackupAssetRecoveryJob{}, &model.BackupAssetRecoveryJobItem{},
 		&model.BackupAssetRecoveryAttempt{}, &model.BackupAssetRecoveryCheckpoint{},
 		&model.BackupAssetRecoveryEvidence{}, &model.BackupAssetRecoveryResultSet{},
-		&model.BackupAssetRecoveryResult{}, &model.BackupAssetRecoveryNodeLease{}, &model.TaskRun{},
+		&model.BackupAssetRecoveryResult{}, &model.BackupAssetRecoveryNodeLease{}, &model.TaskRun{}, &model.TaskRunSourceNode{},
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -1601,7 +1601,7 @@ func TestManagedRecoveryEnabledGraphRunsLogicalReconciliationImmediatelyAndOnCad
 		&model.BackupAssetRecoveryJob{}, &model.BackupAssetRecoveryJobItem{},
 		&model.BackupAssetRecoveryAttempt{}, &model.BackupAssetRecoveryCheckpoint{},
 		&model.BackupAssetRecoveryEvidence{}, &model.BackupAssetRecoveryResultSet{},
-		&model.BackupAssetRecoveryResult{}, &model.BackupAssetRecoveryNodeLease{}, &model.TaskRun{},
+		&model.BackupAssetRecoveryResult{}, &model.BackupAssetRecoveryNodeLease{}, &model.TaskRun{}, &model.TaskRunSourceNode{},
 	); err != nil {
 		t.Fatal(err)
 	}

@@ -1,8 +1,13 @@
 import { describe, expect, it } from "vitest";
 import {
+  classifyComposedCheckStatus,
+  composedDraftFingerprint,
+  composedProbeFingerprint,
   draftsToConfig,
   hasComposedErrors,
+  hasValidPauseTargets,
   newSourceDraft,
+  sameComposedDrafts,
   sourcesToDrafts,
   validateComposedSources,
   type ComposedSourceDraft,
@@ -10,7 +15,7 @@ import {
 import type { AppCredential } from "@/types/domain";
 
 function draft(patch: Partial<ComposedSourceDraft> & Pick<ComposedSourceDraft, "id" | "kind">): ComposedSourceDraft {
-  return { path: "", output: "", excludes: "", credentialId: "", database: "", ...patch };
+  return { nodeId: "", path: "", output: "", excludes: "", credentialId: "", database: "", pauseWriters: false, pauseTargets: [], ...patch };
 }
 
 const credential = (id: number, type: string): AppCredential => ({
@@ -130,5 +135,165 @@ describe("composed source drafts", () => {
     expect(drafts[1]).toMatchObject({ excludes: "x\ny", credentialId: "", database: "" });
     expect(draftsToConfig(drafts)).toEqual(config);
     expect(sourcesToDrafts(null)).toEqual([]);
+  });
+
+  it("enforces v2 explicit nodeId, same-node-only sqlite replacement, and pauseTargets rules", () => {
+    const tokenA = "a".repeat(64);
+    const tokenB = "b".repeat(64);
+    const missingNode = [draft({ id: "files-1", kind: "files", path: "/srv/app", output: "files/app" })];
+    expect(validateComposedSources(missingNode, null, 2).sourceErrors["files-1"]?.nodeId).toBe("composedSources.errors.nodeRequired");
+
+    const legacyWithoutTargets = [draft({ id: "files-1", kind: "files", nodeId: "1", path: "/srv/app", output: "node1/app", pauseWriters: true })];
+    expect(validateComposedSources(legacyWithoutTargets, null, 2).sourceErrors["files-1"]?.pauseTargets)
+      .toBe("composedSources.errors.pauseWritersNeedsTarget");
+
+    const crossNodeSamePath = [
+      draft({ id: "files-1", kind: "files", nodeId: "1", path: "/srv/app", output: "node1/app", pauseWriters: true, pauseTargets: [tokenB, tokenA] }),
+      draft({ id: "sqlite-1", kind: "sqlite", nodeId: "2", path: "/srv/app/app.db", output: "node2/app.db" }),
+    ];
+    expect(hasComposedErrors(validateComposedSources(crossNodeSamePath, null, 2))).toBe(false);
+    expect(draftsToConfig(crossNodeSamePath, 2)).toEqual({
+      version: 2,
+      sources: [
+        { id: "files-1", kind: "files", nodeId: 1, path: "/srv/app", output: "node1/app", excludes: [], pauseWriters: true, pauseTargets: [tokenA, tokenB] },
+        { id: "sqlite-1", kind: "sqlite", nodeId: 2, path: "/srv/app/app.db", output: "node2/app.db" },
+      ],
+    });
+
+    const crossNodeReplacement = [
+      draft({ id: "files-1", kind: "files", nodeId: "1", path: "/srv/app", output: "files/app" }),
+      draft({ id: "sqlite-1", kind: "sqlite", nodeId: "2", path: "/srv/app/app.db", output: "files/app/app.db" }),
+    ];
+    expect(validateComposedSources(crossNodeReplacement, null, 2).sourceErrors["sqlite-1"]?.output)
+      .toBe("composedSources.errors.outputOverlapCrossNode");
+
+    const sameNodeReplacement = [
+      draft({ id: "files-1", kind: "files", nodeId: "1", path: "/srv/app", output: "files/app" }),
+      draft({ id: "sqlite-1", kind: "sqlite", nodeId: "1", path: "/srv/app/app.db", output: "files/app/app.db" }),
+    ];
+    expect(hasComposedErrors(validateComposedSources(sameNodeReplacement, null, 2))).toBe(false);
+
+    const changedPause = [{ ...crossNodeSamePath[0], pauseWriters: false, pauseTargets: [] }, crossNodeSamePath[1]];
+    expect(sameComposedDrafts(crossNodeSamePath, changedPause, 2)).toBe(false);
+    expect(sameComposedDrafts(crossNodeSamePath, [{ ...crossNodeSamePath[0], pauseTargets: [tokenA, tokenB] }, crossNodeSamePath[1]], 2)).toBe(true);
+    expect(composedProbeFingerprint(1, crossNodeSamePath, 2)).toBe(composedProbeFingerprint(1, changedPause, 2));
+    expect(composedDraftFingerprint(1, crossNodeSamePath, 2)).not.toBe(composedDraftFingerprint(1, changedPause, 2));
+    expect(composedDraftFingerprint(1, crossNodeSamePath, 1)).not.toBe(composedDraftFingerprint(1, crossNodeSamePath, 2));
+  });
+
+  it("classifies composed check status without ever passing unresolved pause states", () => {
+    const tokenA = "a".repeat(64);
+    const tokenB = "b".repeat(64);
+    expect(hasValidPauseTargets({ pauseTargets: [] })).toBe(false);
+    expect(hasValidPauseTargets({ pauseTargets: ["not-hex"] })).toBe(false);
+    expect(hasValidPauseTargets({ pauseTargets: [tokenA, tokenA] })).toBe(false);
+    expect(hasValidPauseTargets({ pauseTargets: [tokenA, tokenB] })).toBe(true);
+
+    const files = draft({ id: "files-1", kind: "files", nodeId: "1", path: "/srv/app", output: "files/app" });
+    const readyWithCandidates = {
+      ready: true,
+      sources: [{
+        id: "files-1",
+        status: "ready" as const,
+        compose: { projects: 1, services: 1, namedVolumes: 0, images: 1, ready: true, pauseCandidates: [{ service: "web", token: tokenB }] },
+      }],
+    };
+    const readyNoCandidates = {
+      ready: true,
+      sources: [{ id: "files-1", status: "ready" as const }],
+    };
+
+    expect(classifyComposedCheckStatus({
+      result: readyWithCandidates,
+      sources: [files],
+      version: 2,
+      clearedPauseSourceIds: [],
+      pauseSelectionChanged: false,
+    })).toEqual({ kind: "all_ready" });
+
+    expect(classifyComposedCheckStatus({
+      result: readyWithCandidates,
+      sources: [{ ...files, pauseWriters: true, pauseTargets: [] }],
+      version: 2,
+      clearedPauseSourceIds: ["files-1"],
+      pauseSelectionChanged: true,
+    })).toEqual({ kind: "pause_reconfirm_required", count: 1 });
+
+    expect(classifyComposedCheckStatus({
+      result: readyWithCandidates,
+      sources: [{ ...files, pauseWriters: true, pauseTargets: [tokenA] }],
+      version: 2,
+      clearedPauseSourceIds: ["files-1"],
+      pauseSelectionChanged: true,
+    })).toEqual({ kind: "pause_reconfirm_required", count: 1 });
+
+    expect(classifyComposedCheckStatus({
+      result: readyNoCandidates,
+      sources: [{ ...files, pauseWriters: true, pauseTargets: [] }],
+      version: 2,
+      clearedPauseSourceIds: ["files-1"],
+      pauseSelectionChanged: true,
+    })).toEqual({ kind: "pause_no_candidates", count: 1 });
+
+    expect(classifyComposedCheckStatus({
+      result: readyWithCandidates,
+      sources: [{ ...files, pauseWriters: true, pauseTargets: [tokenB] }],
+      version: 2,
+      clearedPauseSourceIds: ["files-1"],
+      pauseSelectionChanged: true,
+    })).toEqual({ kind: "pause_selection_updated", count: 1 });
+
+    expect(classifyComposedCheckStatus({
+      result: readyNoCandidates,
+      sources: [{ ...files, pauseWriters: false, pauseTargets: [] }],
+      version: 2,
+      clearedPauseSourceIds: ["files-1"],
+      pauseSelectionChanged: false,
+    })).toEqual({ kind: "pause_disabled_ready" });
+
+    const partialFailure = {
+      ready: false,
+      sources: [
+        { id: "files-1", status: "ready" as const },
+        { id: "postgres-1", status: "blocked" as const, code: "source_unavailable" as const },
+      ],
+    };
+    expect(classifyComposedCheckStatus({
+      result: partialFailure,
+      sources: [{ ...files, pauseWriters: true, pauseTargets: [] }],
+      version: 2,
+      clearedPauseSourceIds: ["files-1"],
+      pauseSelectionChanged: true,
+    })).toEqual({ kind: "some_blocked", blockedCount: 1, unresolvedPauseCount: 1, pauseDisabled: false });
+
+    expect(classifyComposedCheckStatus({
+      result: partialFailure,
+      sources: [{ ...files, pauseWriters: false, pauseTargets: [] }],
+      version: 2,
+      clearedPauseSourceIds: ["files-1"],
+      pauseSelectionChanged: false,
+    })).toEqual({ kind: "some_blocked", blockedCount: 1, unresolvedPauseCount: 0, pauseDisabled: true });
+
+    const mixedUnresolved = {
+      ready: true,
+      sources: [
+        {
+          id: "files-1",
+          status: "ready" as const,
+          compose: { projects: 1, services: 1, namedVolumes: 0, images: 1, ready: true, pauseCandidates: [{ service: "web", token: tokenB }] },
+        },
+        { id: "files-2", status: "ready" as const },
+      ],
+    };
+    expect(classifyComposedCheckStatus({
+      result: mixedUnresolved,
+      sources: [
+        { ...files, pauseWriters: true, pauseTargets: [] },
+        { ...files, id: "files-2", output: "files/app-2", pauseWriters: true, pauseTargets: [] },
+      ],
+      version: 2,
+      clearedPauseSourceIds: ["files-1", "files-2"],
+      pauseSelectionChanged: true,
+    })).toEqual({ kind: "pause_reconfirm_required", count: 2 });
   });
 });

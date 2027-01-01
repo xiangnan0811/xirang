@@ -6,6 +6,7 @@ import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { TaskEditorDialog } from "@/components/task-create-dialog";
 import { TaskComposedSetupDialog } from "@/components/task-composed-setup-dialog";
+import { ComposedSourceCheck } from "@/components/task-composed-source-status";
 import { ApiError } from "@/lib/api/core";
 import { runAxe } from "@/test/a11y-helpers";
 import type { AppCredential, BackupSourcesConfig, NodeRecord, TaskRecord } from "@/types/domain";
@@ -154,6 +155,7 @@ describe("composed task editor", () => {
 
   it("offers the composed executor only to source writers on create", () => {
     renderCreate(vi.fn(), false);
+    expect(screen.getByRole("radio", { name: "一个应用" })).toBeDisabled();
     expect(screen.getByRole("radio", { name: "文件和数据库一起" })).toBeDisabled();
     expect(screen.getByRole("radio", { name: "数据库" })).toBeDisabled();
   });
@@ -483,6 +485,602 @@ describe("composed task editor", () => {
     expect(mocks.preflight).not.toHaveBeenCalled();
   });
 
+  it("creates a v2 cross-node task with preflight-driven per-service pause targets and keeps candidates visible", async () => {
+    const user = userEvent.setup();
+    const onCreate = vi.fn().mockResolvedValue(undefined);
+    const tokenA = "a".repeat(64);
+    const tokenB = "b".repeat(64);
+    mocks.preflight
+      .mockResolvedValueOnce({
+        ready: false,
+        sources: [
+          {
+            id: "files-1",
+            status: "blocked",
+            code: "application_incomplete",
+            compose: {
+              projects: 1,
+              services: 2,
+              namedVolumes: 1,
+              images: 2,
+              ready: false,
+              imageBytes: 900712,
+              imageBytesScope: "project_images",
+              imageStatus: "download_required",
+              configFiles: 2,
+              secretFiles: 1,
+              encryptionAvailable: true,
+              configStatus: "seal_planned",
+              missing: ["config", "secret", "mount", "image", "architecture", "dependency", "encryption", "project"],
+            },
+          },
+          { id: "postgres-1", status: "ready" },
+        ],
+      })
+      .mockResolvedValueOnce({
+        ready: true,
+        sources: [
+          {
+            id: "files-1",
+            status: "ready",
+            compose: {
+              projects: 1,
+              services: 2,
+              namedVolumes: 1,
+              images: 2,
+              ready: true,
+              pauseCandidates: [
+                { service: "web", token: tokenB },
+                { service: "worker", token: tokenA },
+              ],
+            },
+          },
+          { id: "postgres-1", status: "ready" },
+        ],
+      });
+    render(
+      <TaskEditorDialog
+        open
+        onOpenChange={vi.fn()}
+        nodes={[createNode(1, "node-1"), createNode(2, "node-2")]}
+        policies={[]}
+        onCreate={onCreate}
+        authToken="token"
+        canEditComposedSources
+      />,
+    );
+
+    await user.type(screen.getByLabelText("任务名称"), "multi-node-app");
+    await user.selectOptions(screen.getByLabelText("数据在哪台节点上"), "1");
+    await user.click(screen.getByRole("radio", { name: "一个应用" }));
+    expect(screen.getByRole("radio", { name: "一个应用" })).toBeChecked();
+    expect(screen.getByRole("radio", { name: "文件和数据库一起" })).not.toBeChecked();
+    expect(screen.queryByRole("checkbox", { name: /跨节点与停写设置/ })).toBeNull();
+
+    await user.click(screen.getByRole("button", { name: "添加文件" }));
+    const fileRow = screen.getByRole("listitem", { name: /来源 1：文件/ });
+    await user.type(within(fileRow).getByRole("textbox", { name: "文件或目录" }), "/srv/app");
+    // Old one-click pause checkbox must not exist before preflight.
+    expect(within(fileRow).queryByRole("checkbox", { name: /备份时短暂停写/ })).toBeNull();
+
+    await user.click(screen.getByRole("button", { name: "添加 PostgreSQL" }));
+    const pgRow = screen.getByRole("listitem", { name: /来源 2：PostgreSQL/ });
+    await user.selectOptions(within(pgRow).getByLabelText("所属节点"), "2");
+    const credentialSelect = within(pgRow).getByLabelText("数据库连接凭据");
+    await waitFor(() => expect(within(credentialSelect).getByRole("option", { name: /app-db/ })).toBeInTheDocument());
+    await user.selectOptions(credentialSelect, "4");
+    await user.type(within(pgRow).getByLabelText("数据库名称"), "app");
+
+    await user.click(screen.getByRole("button", { name: "检查来源" }));
+    expect(await screen.findByText("Compose 应用摘要")).toBeInTheDocument();
+    expect(screen.getByText(/应用完整性检查未通过/)).toBeInTheDocument();
+    expect(screen.getByText(/仅估算镜像大小/)).toBeInTheDocument();
+    expect(screen.getByText(/缺本地镜像，须先补取/)).toBeInTheDocument();
+    expect(screen.getByText(/仅统计环境文件数量/)).toBeInTheDocument();
+    expect(screen.getByText("备份时加密保存")).toBeInTheDocument();
+    expect(screen.getByText("加密和解密检查通过")).toBeInTheDocument();
+    expect(screen.queryByText("已确认加密")).toBeNull();
+    expect(screen.queryByText("未加密保全")).toBeNull();
+    for (const label of ["配置", "环境文件/密钥", "挂载", "镜像", "架构", "依赖", "加密能力", "项目"]) {
+      expect(screen.getByText(label)).toBeInTheDocument();
+    }
+
+    // Second check succeeds with pause_candidates; tokens must never appear in DOM.
+    await user.click(screen.getByRole("button", { name: "检查来源" }));
+    expect(await screen.findByText("只选择由此任务独占、允许短暂停止的应用服务。不要选择数据库或共享服务。容器重建后须重新确认。")).toBeInTheDocument();
+    expect(document.body.innerHTML).not.toContain(tokenA);
+    expect(document.body.innerHTML).not.toContain(tokenB);
+
+    const webBox = within(fileRow).getByRole("checkbox", { name: "web" });
+    const workerBox = within(fileRow).getByRole("checkbox", { name: "worker" });
+    expect(webBox).not.toBeChecked();
+    expect(workerBox).not.toBeChecked();
+
+    // Checking one service must NOT hide the remaining candidates.
+    await user.click(webBox);
+    expect(webBox).toBeChecked();
+    expect(workerBox).toBeVisible();
+    await user.click(workerBox);
+    expect(workerBox).toBeChecked();
+    expect(screen.getByText(/已更新短暂停写服务选择（共 2 个）/)).toBeInTheDocument();
+
+    // Switching back to legacy composed (v1) warns and preserves v2 cross-node/pause settings on return.
+    await user.click(screen.getByRole("radio", { name: "文件和数据库一起" }));
+    expect(screen.getByRole("radio", { name: "文件和数据库一起" })).toBeChecked();
+    expect(screen.getByText(/已保留跨节点或停写设置/)).toBeInTheDocument();
+    await user.click(screen.getByRole("radio", { name: "一个应用" }));
+    expect(screen.getByRole("radio", { name: "一个应用" })).toBeChecked();
+    expect(within(screen.getByRole("listitem", { name: /来源 2：PostgreSQL/ })).getByLabelText("所属节点")).toHaveValue("2");
+    expect(within(screen.getByRole("listitem", { name: /来源 1：文件/ })).getByRole("checkbox", { name: "web" })).toBeChecked();
+
+    await user.click(screen.getByRole("button", { name: "创建任务" }));
+    expect(onCreate).toHaveBeenCalledTimes(1);
+    expect(onCreate.mock.calls[0][0].backupSources).toEqual({
+      version: 2,
+      sources: [
+        {
+          id: "files-1",
+          kind: "files",
+          nodeId: 1,
+          path: "/srv/app",
+          output: "files/files-1",
+          excludes: [],
+          pauseWriters: true,
+          pauseTargets: [tokenA, tokenB],
+        },
+        { id: "postgres-1", kind: "postgres", nodeId: 2, credentialId: 4, database: "app", output: "postgres/postgres-1" },
+      ],
+    });
+  });
+
+  it("handles legacy pause_writers without targets and clears selection on re-probe without auto-confirm", async () => {
+    const user = userEvent.setup();
+    const tokenC = "c".repeat(64);
+    const onUpdate = vi.fn().mockResolvedValue(undefined);
+    const legacyV2: BackupSourcesConfig = {
+      version: 2,
+      sources: [
+        { id: "files-1", kind: "files", nodeId: 1, path: "/srv/app", output: "files/app", excludes: [], pauseWriters: true },
+      ],
+    };
+    mocks.preflight.mockResolvedValue({
+      ready: true,
+      sources: [
+        {
+          id: "files-1",
+          status: "ready",
+          compose: {
+            projects: 1,
+            services: 1,
+            namedVolumes: 0,
+            images: 1,
+            ready: true,
+            pauseCandidates: [{ service: "api", token: tokenC }],
+          },
+        },
+      ],
+    });
+
+    render(
+      <TaskEditorDialog
+        open
+        onOpenChange={vi.fn()}
+        nodes={[createNode(1, "node-1")]}
+        policies={[]}
+        onUpdate={onUpdate}
+        editingTask={composedTask({ backupSources: legacyV2 })}
+        authToken="token"
+        canEditComposedSources
+      />,
+    );
+
+    expect(screen.getByText(/旧停写设置缺少服务目标/)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "检查来源" }));
+    expect(mocks.preflight).toHaveBeenCalledWith(
+      "token",
+      {
+        nodeId: 1,
+        backupSources: {
+          version: 2,
+          sources: [{ id: "files-1", kind: "files", nodeId: 1, path: "/srv/app", output: "files/app", excludes: [] }],
+        },
+      },
+      expect.any(AbortSignal),
+    );
+    const apiBox = await screen.findByRole("checkbox", { name: "api" });
+    expect(apiBox).not.toBeChecked();
+    expect(screen.queryByText("所有来源均已通过检查。")).toBeNull();
+    expect(screen.queryByText("就绪")).toBeNull();
+    expect(screen.queryByText("已就绪")).toBeNull();
+    expect(screen.getByText("待重新确认停写")).toBeInTheDocument();
+    expect(screen.getByText("待确认停写目标")).toBeInTheDocument();
+    expect(screen.getByText("项目数")).toBeInTheDocument();
+    expect(screen.getByText(/候选服务已刷新.*须逐项重新确认或关闭停写后才能保存/)).toBeInTheDocument();
+    expect(screen.getByText(/停写目标尚未确认：请重新检查来源并逐项确认服务，或明确关闭停写后再保存。/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "保存修改" })).toBeDisabled();
+    expect(document.body.innerHTML).not.toContain(tokenC);
+    await user.click(screen.getByRole("button", { name: "关闭停写" }));
+    expect(screen.getByText("已关闭停写，所有来源均已通过检查。")).toBeInTheDocument();
+    expect(screen.getByText("就绪")).toBeInTheDocument();
+    expect(screen.getByText("已就绪")).toBeInTheDocument();
+    expect(screen.queryByText(/停写目标尚未确认/)).toBeNull();
+    expect(screen.queryByText(/缺少已确认的服务目标/)).toBeNull();
+    expect(screen.getByRole("button", { name: "保存修改" })).toBeEnabled();
+    await user.click(screen.getByRole("button", { name: "保存修改" }));
+    expect(onUpdate).toHaveBeenCalledWith({
+      expectedRevision: "12",
+      backupSources: {
+        version: 2,
+        sources: [{ id: "files-1", kind: "files", nodeId: 1, path: "/srv/app", output: "files/app", excludes: [] }],
+      },
+    });
+  });
+
+  it("clears existing pause targets on re-probe with refreshed candidates, blocks unconfirmed save, and never auto-replaces", async () => {
+    const user = userEvent.setup();
+    const tokenA = "a".repeat(64);
+    const tokenB = "b".repeat(64);
+    const onUpdate = vi.fn().mockResolvedValue(undefined);
+    const savedV2: BackupSourcesConfig = {
+      version: 2,
+      sources: [
+        { id: "files-1", kind: "files", nodeId: 1, path: "/srv/app", output: "files/app", excludes: [], pauseWriters: true, pauseTargets: [tokenA] },
+      ],
+    };
+    mocks.preflight.mockResolvedValueOnce({
+      ready: true,
+      sources: [
+        {
+          id: "files-1",
+          status: "ready",
+          compose: {
+            projects: 1,
+            services: 2,
+            namedVolumes: 0,
+            images: 1,
+            imageBytes: 2048,
+            imageBytesScope: "project_images",
+            ready: true,
+            pauseCandidates: [
+              { service: "old-web", token: tokenA },
+              { service: "new-web", token: tokenB },
+            ],
+          },
+        },
+      ],
+    });
+
+    render(
+      <TaskEditorDialog
+        open
+        onOpenChange={vi.fn()}
+        nodes={[createNode(1, "node-1")]}
+        policies={[]}
+        onUpdate={onUpdate}
+        editingTask={composedTask({ backupSources: savedV2 })}
+        authToken="token"
+        canEditComposedSources
+      />,
+    );
+
+    await user.click(screen.getByRole("button", { name: "检查来源" }));
+    const oldBox = await screen.findByRole("checkbox", { name: "old-web" });
+    const newBox = screen.getByRole("checkbox", { name: "new-web" });
+    expect(oldBox).not.toBeChecked();
+    expect(newBox).not.toBeChecked();
+    expect(screen.getByText(/已重新探测并清空原停写选择/)).toBeInTheDocument();
+    expect(screen.queryByText("所有来源均已通过检查。")).toBeNull();
+    expect(screen.queryByText("就绪")).toBeNull();
+    expect(screen.queryByText("已就绪")).toBeNull();
+    expect(screen.getByText("待重新确认停写")).toBeInTheDocument();
+    expect(screen.getByText("待确认停写目标")).toBeInTheDocument();
+    expect(screen.getByText("镜像容量估算")).toBeInTheDocument();
+    expect(screen.getByText(/候选服务已刷新.*须逐项重新确认或关闭停写后才能保存/)).toBeInTheDocument();
+    expect(screen.getByText(/停写目标尚未确认：请重新检查来源并逐项确认服务，或明确关闭停写后再保存。/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "保存修改" })).toBeDisabled();
+    expect(document.body.innerHTML).not.toContain(tokenA);
+    expect(document.body.innerHTML).not.toContain(tokenB);
+
+    await user.click(newBox);
+    expect(screen.getByText(/已更新短暂停写服务选择（共 1 个）/)).toBeInTheDocument();
+    expect(screen.getByText("就绪")).toBeInTheDocument();
+    expect(screen.getByText("已就绪")).toBeInTheDocument();
+    expect(screen.queryByText(/停写目标尚未确认/)).toBeNull();
+    expect(screen.getByRole("button", { name: "保存修改" })).toBeEnabled();
+    await user.click(screen.getByRole("button", { name: "保存修改" }));
+    expect(onUpdate).toHaveBeenCalledWith({
+      expectedRevision: "12",
+      backupSources: {
+        version: 2,
+        sources: [
+          { id: "files-1", kind: "files", nodeId: 1, path: "/srv/app", output: "files/app", excludes: [], pauseWriters: true, pauseTargets: [tokenB] },
+        ],
+      },
+    });
+  });
+
+  it("blocks save and never reports all ready when re-probe returns no candidates for existing pause targets", async () => {
+    const user = userEvent.setup();
+    const tokenA = "a".repeat(64);
+    const onUpdate = vi.fn().mockResolvedValue(undefined);
+    const savedV2: BackupSourcesConfig = {
+      version: 2,
+      sources: [
+        { id: "files-1", kind: "files", nodeId: 1, path: "/srv/app", output: "files/app", excludes: [], pauseWriters: true, pauseTargets: [tokenA] },
+      ],
+    };
+    mocks.preflight.mockResolvedValueOnce({
+      ready: true,
+      sources: [
+        {
+          id: "files-1",
+          status: "ready",
+          compose: {
+            projects: 1,
+            services: 1,
+            namedVolumes: 0,
+            images: 1,
+            imageBytes: 4096,
+            imageBytesScope: "project_images",
+            ready: true,
+            pauseCandidates: [],
+          },
+        },
+      ],
+    });
+
+    render(
+      <TaskEditorDialog
+        open
+        onOpenChange={vi.fn()}
+        nodes={[createNode(1, "node-1")]}
+        policies={[]}
+        onUpdate={onUpdate}
+        editingTask={composedTask({ backupSources: savedV2 })}
+        authToken="token"
+        canEditComposedSources
+      />,
+    );
+
+    await user.click(screen.getByRole("button", { name: "检查来源" }));
+    expect(await screen.findByText(/本次检查未返回可暂停的候选服务，已清空原停写选择/)).toBeInTheDocument();
+    expect(screen.queryByText("所有来源均已通过检查。")).toBeNull();
+    expect(screen.queryByText("就绪")).toBeNull();
+    expect(screen.queryByText("已就绪")).toBeNull();
+    expect(screen.getByText("无可用停写候选")).toBeInTheDocument();
+    expect(screen.getByText("停写目标未确认")).toBeInTheDocument();
+    expect(screen.getByText("镜像容量估算")).toBeInTheDocument();
+    expect(screen.getByText(/未返回可用候选且已清空原选择.*目前无法保存/)).toBeInTheDocument();
+    expect(screen.getByText(/停写目标尚未确认：请重新检查来源并逐项确认服务，或明确关闭停写后再保存。/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "保存修改" })).toBeDisabled();
+
+    await user.click(screen.getByRole("button", { name: "关闭停写" }));
+    expect(screen.getByText("停写已关闭。")).toBeInTheDocument();
+    expect(screen.getByText("已关闭停写，所有来源均已通过检查。")).toBeInTheDocument();
+    expect(screen.getByText("就绪")).toBeInTheDocument();
+    expect(screen.getByText("已就绪")).toBeInTheDocument();
+    expect(screen.queryByText(/停写目标尚未确认/)).toBeNull();
+    expect(screen.queryByText(/缺少已确认的服务目标/)).toBeNull();
+    expect(screen.getByRole("button", { name: "保存修改" })).toBeEnabled();
+
+    await user.click(screen.getByRole("button", { name: "保存修改" }));
+    expect(onUpdate).toHaveBeenCalledWith({
+      expectedRevision: "12",
+      backupSources: {
+        version: 2,
+        sources: [{ id: "files-1", kind: "files", nodeId: 1, path: "/srv/app", output: "files/app", excludes: [] }],
+      },
+    });
+  });
+
+  it("clears existing pause targets even on partial preflight failure so stale authorization cannot be saved", async () => {
+    const user = userEvent.setup();
+    const tokenA = "a".repeat(64);
+    const tokenB = "b".repeat(64);
+    const onUpdate = vi.fn().mockResolvedValue(undefined);
+    const savedV2: BackupSourcesConfig = {
+      version: 2,
+      sources: [
+        { id: "files-1", kind: "files", nodeId: 1, path: "/srv/app-1", output: "files/app-1", excludes: [], pauseWriters: true, pauseTargets: [tokenA] },
+        { id: "files-2", kind: "files", nodeId: 1, path: "/srv/app-2", output: "files/app-2", excludes: [], pauseWriters: true, pauseTargets: [tokenB] },
+      ],
+    };
+    mocks.preflight.mockResolvedValueOnce({
+      ready: false,
+      sources: [
+        { id: "files-1", status: "blocked", code: "source_unavailable" },
+        {
+          id: "files-2",
+          status: "ready",
+          compose: {
+            projects: 1,
+            services: 1,
+            namedVolumes: 0,
+            images: 1,
+            imageBytes: 1024,
+            imageBytesScope: "project_images",
+            ready: true,
+            pauseCandidates: [{ service: "worker", token: tokenB }],
+          },
+        },
+      ],
+    });
+
+    render(
+      <TaskEditorDialog
+        open
+        onOpenChange={vi.fn()}
+        nodes={[createNode(1, "node-1")]}
+        policies={[]}
+        onUpdate={onUpdate}
+        editingTask={composedTask({ backupSources: savedV2 })}
+        authToken="token"
+        canEditComposedSources
+      />,
+    );
+
+    await user.click(screen.getByRole("button", { name: "检查来源" }));
+    expect(await screen.findByText(/本次检查未通过，已清空原停写选择/)).toBeInTheDocument();
+    expect(screen.getByText(/受阻来源：1 个。2 个文件来源的停写选择已清空或待重新确认/)).toBeInTheDocument();
+    expect(screen.getByRole("checkbox", { name: "worker" })).not.toBeChecked();
+    expect(screen.queryByText("所有来源均已通过检查。")).toBeNull();
+    expect(screen.queryByText("就绪")).toBeNull();
+    expect(screen.queryByText("已就绪")).toBeNull();
+    expect(screen.getByText("待重新确认停写")).toBeInTheDocument();
+    expect(screen.getByText("待确认停写目标")).toBeInTheDocument();
+    expect(screen.getByText("镜像容量估算")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "保存修改" })).toBeDisabled();
+
+    const disableButtons = screen.getAllByRole("button", { name: "关闭停写" });
+    expect(disableButtons).toHaveLength(2);
+    await user.click(disableButtons[0]);
+    expect(screen.getByText(/受阻来源：1 个。1 个文件来源的停写选择已清空或待重新确认/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "保存修改" })).toBeDisabled();
+    await user.click(screen.getByRole("button", { name: "关闭停写" }));
+    expect(screen.getByText("已关闭停写。受阻来源：1 个，修正后请重新检查。")).toBeInTheDocument();
+    expect(screen.getByText("就绪")).toBeInTheDocument();
+    expect(screen.getByText("已就绪")).toBeInTheDocument();
+    expect(screen.queryByText(/停写目标尚未确认/)).toBeNull();
+    expect(screen.getByRole("button", { name: "保存修改" })).toBeEnabled();
+  });
+
+  it("keeps create enabled without preflight for a new v2 application task with pausing off", async () => {
+    const user = userEvent.setup();
+    renderCreate();
+    await user.type(screen.getByLabelText("任务名称"), "no-check-needed");
+    await user.selectOptions(screen.getByLabelText("数据在哪台节点上"), "1");
+    await user.click(screen.getByRole("radio", { name: "一个应用" }));
+    await user.click(screen.getByRole("button", { name: "添加文件" }));
+    await user.type(screen.getByRole("textbox", { name: "文件或目录" }), "/srv/app");
+    expect(screen.queryByText(/停写目标尚未确认/)).toBeNull();
+    expect(screen.getByRole("button", { name: "创建任务" })).toBeEnabled();
+    expect(mocks.preflight).not.toHaveBeenCalled();
+  });
+
+  it("preserves incomplete Compose warning while overriding green ready badge for unresolved pause status", () => {
+    const { rerender } = render(
+      <ComposedSourceCheck
+        sourceKind="files"
+        showComposeEvidence
+        pauseStatus="reconfirm"
+        result={{
+          id: "files-1",
+          status: "ready",
+          compose: {
+            projects: 1,
+            services: 1,
+            namedVolumes: 0,
+            images: 1,
+            imageBytes: 1024,
+            imageBytesScope: "project_images",
+            ready: false,
+            missing: ["image"],
+          },
+        }}
+      />,
+    );
+    expect(screen.getByText("待重新确认停写")).toBeInTheDocument();
+    expect(screen.queryByText("就绪")).toBeNull();
+    expect(screen.getByText("存在缺项")).toBeInTheDocument();
+    expect(screen.getByText("镜像容量估算")).toBeInTheDocument();
+
+    rerender(
+      <ComposedSourceCheck
+        sourceKind="files"
+        showComposeEvidence
+        pauseStatus="no_candidates"
+        result={{
+          id: "files-1",
+          status: "ready",
+          compose: {
+            projects: 1,
+            services: 1,
+            namedVolumes: 0,
+            images: 1,
+            imageBytes: 2048,
+            imageBytesScope: "project_images",
+            ready: true,
+          },
+        }}
+      />,
+    );
+    expect(screen.getByText("无可用停写候选")).toBeInTheDocument();
+    expect(screen.getByText("停写目标未确认")).toBeInTheDocument();
+    expect(screen.queryByText("就绪")).toBeNull();
+    expect(screen.queryByText("已就绪")).toBeNull();
+    expect(screen.getByText("镜像容量估算")).toBeInTheDocument();
+  });
+
+  it("preserves existing valid pause targets after a failed probe when saving unrelated edits", async () => {
+    const user = userEvent.setup();
+    const tokenA = "a".repeat(64);
+    const onUpdate = vi.fn().mockResolvedValue(undefined);
+    const savedV2: BackupSourcesConfig = {
+      version: 2,
+      sources: [
+        { id: "files-1", kind: "files", nodeId: 1, path: "/srv/app", output: "files/app", excludes: [], pauseWriters: true, pauseTargets: [tokenA] },
+      ],
+    };
+    render(
+      <TaskEditorDialog
+        open
+        onOpenChange={vi.fn()}
+        nodes={[createNode(1, "node-1")]}
+        policies={[]}
+        onUpdate={onUpdate}
+        editingTask={composedTask({ backupSources: savedV2 })}
+        authToken="token"
+        canEditComposedSources
+      />,
+    );
+
+    mocks.preflight.mockRejectedValueOnce(new ApiError(503, "unavailable"));
+    await user.click(screen.getByRole("button", { name: "检查来源" }));
+    expect(await screen.findByText(/本次检查失败，未清空已保存的停写目标/)).toBeInTheDocument();
+    expect(screen.getByText(/已选定 1 个独占应用服务/)).toBeInTheDocument();
+    expect(screen.queryByText("所有来源均已通过检查。")).toBeNull();
+    expect(document.body.innerHTML).not.toContain(tokenA);
+    await user.type(screen.getByLabelText("任务名称"), "-renamed");
+    await user.click(screen.getByRole("button", { name: "保存修改" }));
+    expect(onUpdate).toHaveBeenCalledWith({ expectedRevision: "12", name: "app-sources-renamed" });
+    expect(mocks.preflight).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the v2 upgrade checkbox when editing an existing v1 composed task", async () => {
+    const user = userEvent.setup();
+    const onUpdate = vi.fn().mockResolvedValue(undefined);
+    render(
+      <TaskEditorDialog
+        open
+        onOpenChange={vi.fn()}
+        nodes={[createNode(1, "node-1"), createNode(2, "node-2")]}
+        policies={[]}
+        onUpdate={onUpdate}
+        editingTask={composedTask()}
+        authToken="token"
+        canEditComposedSources
+      />,
+    );
+
+    const upgradeToggle = screen.getByRole("checkbox", { name: /跨节点与停写设置/ });
+    expect(upgradeToggle).not.toBeChecked();
+    await user.click(upgradeToggle);
+    expect(upgradeToggle).toBeChecked();
+    expect(within(screen.getByRole("listitem", { name: /来源 1：文件/ })).getByLabelText("所属节点")).toHaveValue("1");
+    expect(within(screen.getByRole("listitem", { name: /来源 2：PostgreSQL/ })).getByLabelText("所属节点")).toHaveValue("1");
+    await user.click(screen.getByRole("button", { name: "保存修改" }));
+    expect(onUpdate).toHaveBeenCalledWith({
+      expectedRevision: "12",
+      backupSources: {
+        version: 2,
+        sources: [
+          { id: "files-1", kind: "files", nodeId: 1, path: "/srv/app", output: "files/app", excludes: ["*.tmp"] },
+          { id: "postgres-1", kind: "postgres", nodeId: 1, credentialId: 4, database: "app", output: "postgres/app.sql" },
+        ],
+      },
+    });
+  });
+
   it("has no axe violations with composed rows and errors", async () => {
     const user = userEvent.setup();
     renderCreate();
@@ -631,5 +1229,173 @@ describe("composed setup dialog", () => {
     await user.click(screen.getByRole("button", { name: "检查来源" }));
     await user.click(await screen.findByRole("button", { name: "激活" }));
     expect(await screen.findByText(expected)).toBeInTheDocument();
+  });
+
+  it("shows per-source nodes, selected pause count without false drift, and unconfirmed Compose evidence for v2 tasks", async () => {
+    const user = userEvent.setup();
+    const tokenA = "a".repeat(64);
+    const tokenB = "b".repeat(64);
+    const sourcesV2: BackupSourcesConfig = {
+      version: 2,
+      sources: [
+        {
+          id: "files-1",
+          kind: "files",
+          nodeId: 1,
+          path: "/srv/app",
+          output: "files/app",
+          excludes: [],
+          pauseWriters: true,
+          pauseTargets: [tokenA, tokenB],
+        },
+        { id: "postgres-1", kind: "postgres", nodeId: 2, credentialId: 4, database: "app", output: "postgres/app.sql" },
+      ],
+    };
+    mocks.preflight.mockResolvedValue({
+      ready: true,
+      sources: [
+        { id: "files-1", status: "ready" },
+        { id: "postgres-1", status: "ready" },
+      ],
+    });
+    renderInRouter(
+      <TaskComposedSetupDialog
+        open
+        onOpenChange={vi.fn()}
+        task={composedTask({ backupSources: sourcesV2 })}
+        token="token"
+        nodes={[createNode(1, "node-1"), createNode(2, "node-2")]}
+        onActivated={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText(/node-1 \(node-1\.example\.com\)/)).toBeInTheDocument();
+    expect(screen.getByText(/node-2 \(node-2\.example\.com\)/)).toBeInTheDocument();
+    expect(screen.getByText("短暂停写 2 个已选服务")).toBeInTheDocument();
+    expect(document.body.innerHTML).not.toContain(tokenA);
+    expect(document.body.innerHTML).not.toContain(tokenB);
+
+    await user.click(screen.getByRole("button", { name: "检查来源" }));
+    expect(await screen.findByText(/未返回 Compose 探测摘要/)).toBeInTheDocument();
+    expect(screen.queryByText(/已失效/)).toBeNull();
+    expect(screen.queryByText(/请先编辑任务/)).toBeNull();
+    expect(await runAxe(document.body)).toHaveNoViolations();
+  });
+
+  it("warns on legacy pause_writers without targets in setup dialog", () => {
+    const legacyV2: BackupSourcesConfig = {
+      version: 2,
+      sources: [
+        { id: "files-1", kind: "files", nodeId: 1, path: "/srv/app", output: "files/app", excludes: [], pauseWriters: true },
+      ],
+    };
+    renderInRouter(
+      <TaskComposedSetupDialog
+        open
+        onOpenChange={vi.fn()}
+        task={composedTask({ backupSources: legacyV2 })}
+        token="token"
+        nodes={[createNode(1, "node-1")]}
+        onActivated={vi.fn()}
+      />,
+    );
+    expect(screen.getByText(/旧停写设置（缺少服务目标/)).toBeInTheDocument();
+    expect(screen.getByText(/请先编辑任务：重新检查来源并逐项确认独占应用服务/)).toBeInTheDocument();
+  });
+
+  it("shows unconfirmed values when Compose summary omits optional 10.md fields", async () => {
+    const user = userEvent.setup();
+    const sourcesV2: BackupSourcesConfig = {
+      version: 2,
+      sources: [
+        { id: "files-1", kind: "files", nodeId: 1, path: "/srv/app", output: "files/app", excludes: [] },
+      ],
+    };
+    mocks.preflight.mockResolvedValue({
+      ready: true,
+      sources: [
+        {
+          id: "files-1",
+          status: "ready",
+          compose: {
+            projects: 1,
+            services: 2,
+            namedVolumes: 1,
+            images: 2,
+            ready: true,
+          },
+        },
+      ],
+    });
+    renderInRouter(
+      <TaskComposedSetupDialog
+        open
+        onOpenChange={vi.fn()}
+        task={composedTask({ backupSources: sourcesV2 })}
+        token="token"
+        nodes={[createNode(1, "node-1")]}
+        onActivated={vi.fn()}
+      />,
+    );
+
+    await user.click(screen.getByRole("button", { name: "检查来源" }));
+    expect(await screen.findByText("Compose 应用摘要")).toBeInTheDocument();
+    expect(screen.getAllByText("未确认").length).toBeGreaterThanOrEqual(6);
+    expect(screen.getByText(/未提供配置、环境文件\/密钥、挂载、镜像、架构、依赖、加密能力或项目缺项证据/)).toBeInTheDocument();
+    expect(screen.queryByText("已确认加密")).toBeNull();
+    expect(screen.queryByText("备份时加密保存")).toBeNull();
+  });
+
+  it("renders copy_planned, unavailable sealing, false encryption probe, and unconfirmed image scope", async () => {
+    const user = userEvent.setup();
+    const sourcesV2: BackupSourcesConfig = {
+      version: 2,
+      sources: [
+        { id: "files-1", kind: "files", nodeId: 1, path: "/srv/app", output: "files/app", excludes: [] },
+      ],
+    };
+    mocks.preflight.mockResolvedValue({
+      ready: false,
+      sources: [
+        {
+          id: "files-1",
+          status: "blocked",
+          code: "application_incomplete",
+          compose: {
+            projects: 1,
+            services: 1,
+            namedVolumes: 0,
+            images: 1,
+            ready: false,
+            imageBytes: 1024,
+            imageBytesScope: "unknown",
+            imageStatus: "copy_planned",
+            configFiles: 1,
+            secretFiles: 0,
+            encryptionAvailable: false,
+            configStatus: "unavailable",
+            missing: [],
+          },
+        },
+      ],
+    });
+    renderInRouter(
+      <TaskComposedSetupDialog
+        open
+        onOpenChange={vi.fn()}
+        task={composedTask({ backupSources: sourcesV2 })}
+        token="token"
+        nodes={[createNode(1, "node-1")]}
+        onActivated={vi.fn()}
+      />,
+    );
+
+    await user.click(screen.getByRole("button", { name: "检查来源" }));
+    expect(await screen.findByText("源端本地可取，计划随备份保全")).toBeInTheDocument();
+    expect(screen.getByText("镜像容量估算范围未确认。")).toBeInTheDocument();
+    expect(screen.getByText("无法加密保存")).toBeInTheDocument();
+    expect(screen.getByText("无法确认配置可加密和解密")).toBeInTheDocument();
+    expect(screen.getByText("无缺项")).toBeInTheDocument();
+    expect(screen.getByText(/尚未保存镜像或加密配置/)).toBeInTheDocument();
   });
 });

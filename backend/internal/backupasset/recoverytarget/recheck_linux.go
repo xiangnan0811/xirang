@@ -48,7 +48,19 @@ func recheck(req Request, rootFD, parentFD int, ids IdentitySet, openEngine func
 	image := recoverydocker.ImageID(command.ImageID)
 	network := recoverydocker.NetworkID(command.NetworkID)
 	ctx := context.Background()
-	status = engine.InspectContainerExpected(ctx, container, image, network)
+	inspect := func() recoverydocker.Status {
+		if command.BridgeID == "" {
+			return engine.InspectContainerExpected(ctx, container, image, network)
+		}
+		checker, ok := engine.(interface {
+			InspectBridgedApplication(context.Context, recoverydocker.ContainerID, recoverydocker.ImageID, recoverydocker.NetworkID, recoverydocker.NetworkID) recoverydocker.Status
+		})
+		if !ok {
+			return recoverydocker.Unknown
+		}
+		return checker.InspectBridgedApplication(ctx, container, image, network, recoverydocker.NetworkID(command.BridgeID))
+	}
+	status = inspect()
 	ready := status == recoverydocker.Running
 	if ready && command.Ports != nil {
 		checker, ok := engine.(interface {
@@ -69,7 +81,7 @@ func recheck(req Request, rootFD, parentFD int, ids IdentitySet, openEngine func
 		status = engine.ProbeContainerHTTP(ctx, container, recoverydocker.Port{HostIP: port.HostIP, HostPort: port.HostPort, ContainerPort: port.ContainerPort, Protocol: port.Protocol})
 		ready = status == recoverydocker.Running
 		if ready {
-			status = engine.InspectContainerExpected(ctx, container, image, network)
+			status = inspect()
 			ready = status == recoverydocker.Running
 		}
 	}

@@ -1,8 +1,9 @@
 import { ChevronRight, Copy, ExternalLink, Loader2, RefreshCw } from "lucide-react";
-import type { ReactNode } from "react";
+import { Fragment, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
 
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { InlineAlert } from "@/components/ui/inline-alert";
 import { toast } from "@/components/ui/toast-sonner";
@@ -21,6 +22,9 @@ import {
   guidedAppAccess,
   guidedDurationParts,
   guidedManagementCommands,
+  guidedSplitManagementCommands,
+  type GuidedEvidenceItem,
+  type GuidedEvidenceStatus,
   type GuidedTiming,
 } from "./guided-recovery-model";
 import type { GuidedRecheckState } from "./use-guided-recovery-progress";
@@ -54,6 +58,47 @@ function Disclosure({ title, children }: { title: string; children: ReactNode })
 
 /** Label/value list layout shared by the facts and the detail sections. */
 export const GUIDED_DL = "grid min-w-0 gap-x-4 gap-y-1 text-xs sm:grid-cols-[auto_minmax(0,1fr)] sm:gap-y-1.5";
+
+const GUIDED_EVIDENCE_TONE: Record<GuidedEvidenceStatus, "info" | "success" | "warning" | "destructive" | "neutral"> = {
+  delivered: "success",
+  imported: "success",
+  started: "success",
+  ready: "success",
+  pending: "info",
+  failed: "destructive",
+  unknown: "warning",
+  not_ready: "warning",
+  unverified: "warning",
+  not_requested: "neutral",
+  not_started: "neutral",
+  canceled: "neutral",
+  not_reported: "neutral",
+};
+
+export function GuidedEvidenceBadge({ status }: { status: GuidedEvidenceStatus }) {
+  const { t } = useTranslation();
+  return <Badge tone={GUIDED_EVIDENCE_TONE[status]}>{t(`${P}.evidence.status.${status}`)}</Badge>;
+}
+
+/** Five independent proof rows; never collapses file delivery, database, startup, readiness and business verification. */
+export function GuidedEvidenceSection({ items }: { items: readonly GuidedEvidenceItem[] }) {
+  const { t } = useTranslation();
+  return (
+    <div data-testid="guided-evidence" className="grid min-w-0 gap-2 rounded-lg border border-border p-3">
+      <h4 className="text-xs font-semibold">{t(`${P}.evidence.title`)}</h4>
+      <dl className={GUIDED_DL}>
+        {items.map(({ key, status }) => (
+          <Fragment key={key}>
+            <dt className="text-muted-foreground sm:self-center">{t(`${P}.evidence.${key}`)}</dt>
+            <dd className="min-w-0">
+              <GuidedEvidenceBadge status={status} />
+            </dd>
+          </Fragment>
+        ))}
+      </dl>
+    </div>
+  );
+}
 
 function Row({ label, hint, children, mono = false }: {
   label: string; hint?: string; children: ReactNode; mono?: boolean;
@@ -343,30 +388,179 @@ function CommandLine({ label, command }: { label: string; command: string }) {
   );
 }
 
+export interface GuidedManagementSplitOptions {
+  appNodeLabel: string;
+  databaseNodeLabel: string;
+  appPublished: boolean;
+  appStartConfirmed: boolean;
+}
+
 export interface GuidedManagementSectionProps {
   jobId: string;
-  info: GuidedManagementInfo;
+  info: GuidedManagementInfo | null;
+  /** Confirmed imported PostgreSQL container IDs; switches management commands strictly to container IDs. */
+  databaseContainerIds?: readonly string[];
   /** Where the files were delivered, as shown above. */
   folder: string;
   /** The delivered folder's absolute path when the restore was planned by path. */
   absoluteFolder: string | null;
+  /** When set, keeps X service commands and Y database container-ID commands in separate node groups. */
+  split?: GuidedManagementSplitOptions;
+}
+
+function ServiceList({ services }: { services: GuidedManagementInfo["services"] }) {
+  const { t } = useTranslation();
+  return (
+    <div className="grid gap-2">
+      <h5 className="text-xs font-medium">{t(`${P}.manage.services`)}</h5>
+      <ul className="grid gap-2">
+        {services.map((service) => (
+          <li key={service.containerId} className="grid min-w-0 gap-1 rounded-md bg-muted/40 p-2">
+            <span className="font-mono text-xs font-medium [overflow-wrap:anywhere]">{service.name}</span>
+            <dl className={GUIDED_DL}>
+              <Row label={t(`${P}.manage.container`)} mono>
+                <span title={service.containerId} className="select-all">{service.containerId.slice(0, 12)}</span>
+              </Row>
+              {service.image !== null ? (
+                <Row label={t(`${P}.manage.image`)} mono>
+                  <span className="[overflow-wrap:anywhere]">{service.image}</span>
+                </Row>
+              ) : null}
+              <Row label={t(`${P}.manage.ports`)} mono>
+                {service.ports.length === 0 ? t(`${P}.manage.none`) : (
+                  <span className="grid">
+                    {service.ports.map((port) => {
+                      const host = port.hostIp !== null
+                        ? `${port.hostIp.includes(":") ? `[${port.hostIp}]` : port.hostIp}:${port.hostPort}`
+                        : String(port.hostPort);
+                      const local = port.hostIp !== null && LOOPBACK.test(port.hostIp);
+                      return (
+                        <span key={`${host}-${port.containerPort}`}>
+                          {t(local ? `${P}.manage.portLocal` : `${P}.manage.port`, { host, container: port.containerPort })}
+                        </span>
+                      );
+                    })}
+                  </span>
+                )}
+              </Row>
+              {service.restart !== null ? (
+                <Row label={t(`${P}.manage.restart`)} mono>{service.restart}</Row>
+              ) : null}
+              {service.mounts.length > 0 ? (
+                <Row label={t(`${P}.manage.mounts`)} mono>
+                  <span className="grid">
+                    {service.mounts.map((mount) => (
+                      <span key={`${mount.source}-${mount.target}`} className="[overflow-wrap:anywhere]">
+                        {t(`${P}.manage.mount`, { source: mount.source, target: mount.target })}
+                      </span>
+                    ))}
+                  </span>
+                </Row>
+              ) : null}
+            </dl>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
 }
 
 /** Management detail recorded by the start, with copyable commands, closed by default; nothing here acts on the target. */
-export function GuidedManagementSection({ jobId, info, folder, absoluteFolder }: GuidedManagementSectionProps) {
+export function GuidedManagementSection({
+  jobId,
+  info,
+  databaseContainerIds = [],
+  folder,
+  absoluteFolder,
+  split,
+}: GuidedManagementSectionProps) {
   const { t } = useTranslation();
-  const commands = guidedManagementCommands(jobId, info, absoluteFolder);
+  const hasDatabaseContainers = databaseContainerIds.length > 0;
+  if (split !== undefined) {
+    const splitCommands = guidedSplitManagementCommands(
+      jobId, info, absoluteFolder, databaseContainerIds, split.appStartConfirmed,
+    );
+    const dbSet = new Set(databaseContainerIds);
+    const appServices = info?.services.filter((service) => !dbSet.has(service.containerId)) ?? [];
+    const showApp = split.appPublished && info !== null && splitCommands.app !== null;
+    if (!showApp && !hasDatabaseContainers) return null;
+    const appHint = info?.management === "compose"
+      ? t(absoluteFolder !== null ? `${P}.manage.splitAppHintCompose` : `${P}.manage.splitAppHintComposeRel`, {
+        node: split.appNodeLabel, folder, manifest: `.xirang-compose-${jobId}.json`,
+      })
+      : t(`${P}.manage.splitAppHintEngine`, { node: split.appNodeLabel });
+    return (
+      <Disclosure title={t(`${P}.manage.title`)}>
+        {showApp ? (
+          <section data-testid="guided-manage-app" className="grid min-w-0 gap-2 rounded-md border border-border p-2.5">
+            <h5 className="text-xs font-semibold [overflow-wrap:anywhere]">
+              {t(`${P}.split.appCardTitle`, { node: split.appNodeLabel })}
+            </h5>
+            {splitCommands.app !== null ? (
+              <div className="grid gap-2">
+                <p className="text-xs text-muted-foreground">{appHint}</p>
+                <ul className="grid gap-2">
+                  {splitCommands.app.map(({ key, command }) => (
+                    <CommandLine key={key} label={t(`${P}.manage.command.${key}`)} command={command} />
+                  ))}
+                </ul>
+              </div>
+            ) : null}
+            <dl className={GUIDED_DL}>
+              {info.management !== null ? (
+                <Row label={t(`${P}.manage.method`)}>{t(`${P}.manage.methods.${info.management}`)}</Row>
+              ) : null}
+              {info.projectName !== null ? (
+                <Row label={t(`${P}.manage.project`)} mono>{info.projectName}</Row>
+              ) : null}
+            </dl>
+            {appServices.length > 0 ? <ServiceList services={appServices} /> : null}
+          </section>
+        ) : null}
+        {hasDatabaseContainers ? (
+          <section data-testid="guided-manage-database" className="grid min-w-0 gap-2 rounded-md border border-border p-2.5">
+            <h5 className="text-xs font-semibold [overflow-wrap:anywhere]">
+              {t(`${P}.split.databaseCardTitle`, { node: split.databaseNodeLabel })}
+            </h5>
+            {splitCommands.database !== null ? (
+              <div className="grid gap-2">
+                <p className="text-xs text-muted-foreground">
+                  {t(`${P}.manage.splitDatabaseHint`, { node: split.databaseNodeLabel })}
+                </p>
+                <ul className="grid gap-2">
+                  {splitCommands.database.map(({ key, command }) => (
+                    <CommandLine key={key} label={t(`${P}.manage.command.${key}`)} command={command} />
+                  ))}
+                </ul>
+              </div>
+            ) : null}
+            <dl className={GUIDED_DL}>
+              <Row label={t(`${P}.manage.databaseContainers`)} mono>
+                <span className="grid">
+                  {databaseContainerIds.map((id) => (
+                    <span key={id} title={id} className="select-all">{id.slice(0, 12)}</span>
+                  ))}
+                </span>
+              </Row>
+            </dl>
+          </section>
+        ) : null}
+      </Disclosure>
+    );
+  }
+  const commands = guidedManagementCommands(jobId, info, absoluteFolder, databaseContainerIds);
+  const managementHint = hasDatabaseContainers
+    ? t(`${P}.manage.commandsDatabaseContainers`)
+    : info?.management === "compose"
+      ? t(absoluteFolder !== null ? `${P}.manage.commandsComposePath` : `${P}.manage.commandsCompose`, {
+        folder, manifest: `.xirang-compose-${jobId}.json`,
+      })
+      : t(`${P}.manage.commandsEngine`);
   return (
     <Disclosure title={t(`${P}.manage.title`)}>
       {commands !== null ? (
         <div className="grid gap-2">
-          <p className="text-xs text-muted-foreground">
-            {info.management === "compose"
-              ? t(absoluteFolder !== null ? `${P}.manage.commandsComposePath` : `${P}.manage.commandsCompose`, {
-                folder, manifest: `.xirang-compose-${jobId}.json`,
-              })
-              : t(`${P}.manage.commandsEngine`)}
-          </p>
+          <p className="text-xs text-muted-foreground">{managementHint}</p>
           <ul className="grid gap-2">
             {commands.map(({ key, command }) => (
               <CommandLine key={key} label={t(`${P}.manage.command.${key}`)} command={command} />
@@ -374,67 +568,26 @@ export function GuidedManagementSection({ jobId, info, folder, absoluteFolder }:
           </ul>
         </div>
       ) : null}
-      <dl className={GUIDED_DL}>
-        {info.management !== null ? (
-          <Row label={t(`${P}.manage.method`)}>{t(`${P}.manage.methods.${info.management}`)}</Row>
-        ) : null}
-        {info.projectName !== null ? (
-          <Row label={t(`${P}.manage.project`)} mono>{info.projectName}</Row>
-        ) : null}
-      </dl>
-      {info.services.length > 0 ? (
-        <div className="grid gap-2">
-          <h5 className="text-xs font-medium">{t(`${P}.manage.services`)}</h5>
-          <ul className="grid gap-2">
-            {info.services.map((service) => (
-              <li key={service.containerId} className="grid min-w-0 gap-1 rounded-md bg-muted/40 p-2">
-                <span className="font-mono text-xs font-medium [overflow-wrap:anywhere]">{service.name}</span>
-                <dl className={GUIDED_DL}>
-                  <Row label={t(`${P}.manage.container`)} mono>
-                    <span title={service.containerId} className="select-all">{service.containerId.slice(0, 12)}</span>
-                  </Row>
-                  {service.image !== null ? (
-                    <Row label={t(`${P}.manage.image`)} mono>
-                      <span className="[overflow-wrap:anywhere]">{service.image}</span>
-                    </Row>
-                  ) : null}
-                  <Row label={t(`${P}.manage.ports`)} mono>
-                    {service.ports.length === 0 ? t(`${P}.manage.none`) : (
-                      <span className="grid">
-                        {service.ports.map((port) => {
-                          const host = port.hostIp !== null
-                            ? `${port.hostIp.includes(":") ? `[${port.hostIp}]` : port.hostIp}:${port.hostPort}`
-                            : String(port.hostPort);
-                          const local = port.hostIp !== null && LOOPBACK.test(port.hostIp);
-                          return (
-                            <span key={`${host}-${port.containerPort}`}>
-                              {t(local ? `${P}.manage.portLocal` : `${P}.manage.port`, { host, container: port.containerPort })}
-                            </span>
-                          );
-                        })}
-                      </span>
-                    )}
-                  </Row>
-                  {service.restart !== null ? (
-                    <Row label={t(`${P}.manage.restart`)} mono>{service.restart}</Row>
-                  ) : null}
-                  {service.mounts.length > 0 ? (
-                    <Row label={t(`${P}.manage.mounts`)} mono>
-                      <span className="grid">
-                        {service.mounts.map((mount) => (
-                          <span key={`${mount.source}-${mount.target}`} className="[overflow-wrap:anywhere]">
-                            {t(`${P}.manage.mount`, { source: mount.source, target: mount.target })}
-                          </span>
-                        ))}
-                      </span>
-                    </Row>
-                  ) : null}
-                </dl>
-              </li>
-            ))}
-          </ul>
-        </div>
+      {info !== null || hasDatabaseContainers ? (
+        <dl className={GUIDED_DL}>
+          {info?.management !== null && info?.management !== undefined ? (
+            <Row label={t(`${P}.manage.method`)}>{t(`${P}.manage.methods.${info.management}`)}</Row>
+          ) : null}
+          {info?.projectName !== null && info?.projectName !== undefined ? (
+            <Row label={t(`${P}.manage.project`)} mono>{info.projectName}</Row>
+          ) : null}
+          {hasDatabaseContainers ? (
+            <Row label={t(`${P}.manage.databaseContainers`)} mono>
+              <span className="grid">
+                {databaseContainerIds.map((id) => (
+                  <span key={id} title={id} className="select-all">{id.slice(0, 12)}</span>
+                ))}
+              </span>
+            </Row>
+          ) : null}
+        </dl>
       ) : null}
+      {info !== null && info.services.length > 0 ? <ServiceList services={info.services} /> : null}
     </Disclosure>
   );
 }

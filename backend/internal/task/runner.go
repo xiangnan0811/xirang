@@ -343,8 +343,10 @@ func (m *Manager) triggerCoreWithAdmission(requestCtx context.Context, taskID ui
 	// Keep the process-local restore marker check atomic with the durable
 	// admission plus TaskRun reservation. Cross-process exclusion is provided
 	// by the coordinator's shared node-row boundary inside reserveTaskRun.
-	nLock := m.nodeLock(taskEntity.NodeID)
-	nLock.Lock()
+	nLock, err := m.lockTaskNodes(runCtx, taskEntity)
+	if err != nil {
+		return 0, err
+	}
 	conflicted, err := m.hasRunningConflict(taskEntity)
 	if err != nil {
 		nLock.Unlock()
@@ -361,7 +363,7 @@ func (m *Manager) triggerCoreWithAdmission(requestCtx context.Context, taskID ui
 		return 0, fmt.Errorf("同节点有任务正在运行，请稍候再试")
 	}
 	// 检查同节点是否有恢复任务正在运行（恢复是破坏性操作，需要节点级互斥）
-	if m.isNodeRestoring(taskEntity.NodeID) {
+	if nLock.restoring {
 		nLock.Unlock()
 		if linked {
 			return 0, ErrManualBackupLinkedConflict
@@ -764,8 +766,12 @@ func (m *Manager) runTaskWithContext(
 
 	// 使用 nodeLock 保证 isNodeRestoring 检查与 updateStatus(running) 的原子性，
 	// 与 TriggerRestore() 中的 hasNodeConflictForRestore+restoreNodes.Store 互斥。
-	nLock := m.nodeLock(taskEntity.NodeID)
-	if !acquireLockWithContext(runCtx, nLock) {
+	nLock, lockErr := m.lockTaskNodes(runCtx, taskEntity)
+	if lockErr != nil {
+		if runCtx.Err() == nil {
+			m.logDispatcher.Dispatch(taskID, runIDPtr, "error", "无法确认任务来源节点", taskEntity.Status)
+			return
+		}
 		if err := m.cancelTaskRunBeforeExecutorWithOwnership(taskID, runID, "任务已取消", ownership); err != nil {
 			logger.Module("task").Warn().Uint("task_id", taskID).Uint("task_run_id", runID).Err(err).Msg("取消等待节点锁的 TaskRun 失败")
 		} else {
@@ -785,7 +791,7 @@ func (m *Manager) runTaskWithContext(
 		m.logDispatcher.Dispatch(taskID, runIDPtr, "warn", "同节点有任务正在运行，忽略重复执行", taskEntity.Status)
 		return
 	}
-	if m.isNodeRestoring(taskEntity.NodeID) {
+	if nLock.restoring {
 		nLock.Unlock()
 		m.logDispatcher.Dispatch(taskID, runIDPtr, "warn", "同节点有恢复任务正在运行，忽略执行", taskEntity.Status)
 		return
@@ -1242,8 +1248,8 @@ func (m *Manager) runTaskWithContext(
 			persistDiagnostic(diagnostic.Stage, "timeout")
 		}
 		errorMsg := fmt.Sprintf("任务执行超时（>%s），已强制中止", execTimeout)
-		if taskEntity.ExecutorType == "composed" && remoteExecutionUnknown {
-			errorMsg = fmt.Sprintf("任务执行超时（>%s），远端数据库进程及暂存清理未确认", execTimeout)
+		if composedUnknown {
+			errorMsg = composedCleanupMessage(fmt.Sprintf("任务执行超时（>%s）", execTimeout), err)
 		}
 		m.logDispatcher.Dispatch(taskID, runIDPtr, "error", errorMsg, taskEntity.Status)
 		failedAt := time.Now().UTC()
@@ -1267,8 +1273,8 @@ func (m *Manager) runTaskWithContext(
 		}
 		message := "任务已取消"
 		logMessage := "任务执行已取消，进程已中断"
-		if taskEntity.ExecutorType == "composed" && remoteExecutionUnknown {
-			message = "任务已取消，远端数据库进程及暂存清理未确认"
+		if composedUnknown {
+			message = composedCleanupMessage(message, err)
 			logMessage = message
 		}
 		canceledStatus := StatusCanceled
@@ -1529,7 +1535,9 @@ func (m *Manager) runTaskWithContext(
 	}
 
 	var errorMsg string
-	if err != nil {
+	if composedUnknown && errors.Is(err, executor.ErrWriterRestorationUnknown) {
+		errorMsg = composedCleanupMessage("任务执行失败", err)
+	} else if err != nil {
 		errorMsg = sanitizeTaskLastError(err.Error())
 	} else {
 		errorMsg = fmt.Sprintf("任务执行失败，退出码=%d", exitCode)
@@ -2145,7 +2153,12 @@ func (m *Manager) updateStatus(taskEntity *model.Task, to TaskStatus, updates ma
 	}
 	payload["status"] = string(to)
 
-	if err := m.db.Model(taskEntity).Updates(payload).Error; err != nil {
+	if err := m.db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Model(taskEntity).Updates(payload).Error; err != nil {
+			return err
+		}
+		return updateCacheWriter(tx, *taskEntity, 0, payload)
+	}); err != nil {
 		return err
 	}
 	taskEntity.Status = string(to)
@@ -2188,19 +2201,22 @@ func (m *Manager) skipTask(taskEntity model.Task, chainRunID string, upstreamRun
 			ChainRunID: chainRunID, UpstreamTaskRunID: upstreamRunID, SkipReason: skipReason,
 			StartedAt: &now,
 		}
-		if err := tx.Create(&run).Error; err != nil {
+		if err := freezeChildSources(tx, locked, &run); err != nil {
 			return err
 		}
 		created = true
 		if ParseStatus(locked.Status) != StatusSkipped {
 			if err := m.stateMachine.ValidateTransition(ParseStatus(locked.Status), StatusSkipped); err == nil {
-				taskResult := tx.Model(&model.Task{}).Where("id = ? AND status = ?", locked.ID, locked.Status).
-					Updates(map[string]interface{}{"status": string(StatusSkipped), "last_error": skipReason})
+				updates := map[string]interface{}{"status": string(StatusSkipped), "last_error": skipReason}
+				taskResult := tx.Model(&model.Task{}).Where("id = ? AND status = ?", locked.ID, locked.Status).Updates(updates)
 				if taskResult.Error != nil {
 					return taskResult.Error
 				}
 				if taskResult.RowsAffected != 1 {
 					return errTaskRunCASLost
+				}
+				if err := updateCacheWriter(tx, locked, run.ID, updates); err != nil {
+					return err
 				}
 			}
 			// A task can already have a terminal outcome (or an active

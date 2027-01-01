@@ -1,6 +1,6 @@
-import { createBackupRecoveryApi, lookupRecoveryPlan, type RecoveryPlan } from "@/lib/api/backup-recovery-api";
+import { createBackupRecoveryApi, lookupRecoveryPlan, sameDatabaseTarget, type RecoveryPlan } from "@/lib/api/backup-recovery-api";
 import { createGuidedRecoveryApi, readGuidedPreflight } from "@/lib/api/guided-recovery-api";
-import { beginPlanCancellation, releaseRejectedCancellation, type PlanRequest } from "./recovery-plan-requests";
+import { beginPlanCancellation, matchesPlanTargets, releaseRejectedCancellation, type PlanRequest } from "./recovery-plan-requests";
 
 export type Receipt = { plan: RecoveryPlan; status: "controlled" | "resume" | "blocked" | "expired" | "retired" }
   | { plan: RecoveryPlan; status: "job"; jobId: string };
@@ -16,7 +16,8 @@ export async function readReceipt(token: string, item: PlanRequest, signal: Abor
 // must not repeat it, even if the service still reports the old revision.
 export async function reconcilePlanReceipt(token: string, item: PlanRequest, id: string,
   signal: AbortSignal, live: () => boolean, retire?: RecoveryPlan): Promise<Receipt | null> {
-  if ((retire && retire.id !== id) || (item.cancelPlanId && item.cancelPlanId !== id)) return null;
+  if ((retire && retire.id !== id) || (item.cancelPlanId && item.cancelPlanId !== id) ||
+    (item.splitRefusedPlanId && item.splitRefusedPlanId !== id)) return null;
   const api = createBackupRecoveryApi();
   // Cancellation can race Start or lose its response. Only the subsequent reads
   // decide what happened. A second iteration can never issue another mutation.
@@ -25,6 +26,9 @@ export async function reconcilePlanReceipt(token: string, item: PlanRequest, id:
     if (!live() || read.status !== "available") return null;
     const plan = read.value;
     if (plan.id !== id || plan.recoveryPointId !== item.recoveryPointId || plan.repositoryId !== item.repositoryId) return null;
+    if (!matchesPlanTargets(item, plan) ||
+      (retire && (!sameDatabaseTarget(retire.databaseTarget, plan.databaseTarget) ||
+        retire.absoluteDestination !== plan.absoluteDestination))) return null;
     if (item.kind === "controlled") return { plan, status: "controlled" };
     if (plan.targetMode !== "isolated" || plan.conflictPolicy !== "fail_on_conflict" ||
       (retire && (plan.targetNodeId !== retire.targetNodeId || plan.targetRootId !== retire.targetRootId))) return null;
@@ -32,6 +36,7 @@ export async function reconcilePlanReceipt(token: string, item: PlanRequest, id:
     if (!live() || job.status !== "available") return null;
     if (job.value.jobId) return { plan, status: "job", jobId: job.value.jobId };
     if (["expired", "canceled", "superseded"].includes(plan.state)) return { plan, status: "retired" };
+    if (item.splitRefusedRevision && item.splitRefusedRevision !== plan.revision) return null;
     if (plan.state !== "draft" && plan.state !== "preflight_ready") return null;
     if (item.cancelPlanId) return null;
     if (retire && pass === 0) {

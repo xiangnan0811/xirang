@@ -25,6 +25,16 @@ func captureGuidedEligibilityRootTx(ctx context.Context, tx *gorm.DB, binding Re
 		plan.RootLocatorDigest != binding.RootLocatorDigest {
 		return RecoveryEligibilityTargetRootSnapshot{}, true, ErrRecoveryTargetChanged
 	}
+	var split *splitTarget
+	if plan.DatabaseTargetNodeID != 0 {
+		if err := lockSplitNodesTx(ctx, tx, plan); err != nil {
+			return RecoveryEligibilityTargetRootSnapshot{}, true, err
+		}
+		split, err = readSplitTarget(ctx, tx, plan.ID, plan.DatabaseTargetNodeID)
+		if err != nil || split.X.Bytes == 0 || split.X.Bytes > uint64(plan.EstimatedBytes) || split.X.Inodes == 0 || split.X.Inodes > uint64(exactSelectionMaxItems+1) {
+			return RecoveryEligibilityTargetRootSnapshot{}, true, ErrRecoveryTargetChanged
+		}
+	}
 	candidate, err := capturePersistedGuidedCredentialTx(ctx, tx, plan.ID, plan.TargetNodeID, TargetPurposePreflight, now)
 	if err != nil {
 		return RecoveryEligibilityTargetRootSnapshot{}, true, err
@@ -34,6 +44,14 @@ func captureGuidedEligibilityRootTx(ctx context.Context, tx *gorm.DB, binding Re
 		AuthorityRevision: plan.RootRevision, RootObservationRevision: plan.RootRevision,
 		Policy: settings.RecoveryTargetRootPolicy{OverlapPolicyBinding: "guided-direct-v1"}}
 	snapshot := recoveryEligibilityTargetRootSnapshot(root, candidate.revisions)
+	if split != nil {
+		registry, policy, err := splitRegistry(ctx, tx, plan.TargetNodeID, plan.EncryptedTargetRootLocator)
+		if err != nil || registry != split.X.Registry {
+			return RecoveryEligibilityTargetRootSnapshot{}, true, ErrRecoveryTargetChanged
+		}
+		snapshot.splitBytes, snapshot.splitInodes = int64(split.X.Bytes), int64(split.X.Inodes)
+		snapshot.Policy.ReserveBytes, snapshot.Policy.ReserveInodes = policy.ReserveBytes, policy.ReserveInodes
+	}
 	if !recoveryEligibilityTargetRootSnapshotValid(snapshot) || !recoveryEligibilityTargetRootMatchesBinding(binding, snapshot) {
 		return RecoveryEligibilityTargetRootSnapshot{}, true, ErrRecoveryTargetChanged
 	}

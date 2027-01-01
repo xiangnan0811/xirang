@@ -14,10 +14,11 @@ import (
 )
 
 const (
-	configExportVersion3                             = "3.0"
-	configImportWarningComposedCredentialUnavailable = "composed_credential_unavailable"
-	configImportWarningComposedExistingBinding       = "composed_existing_binding"
-	configImportWarningComposedRebindRequired        = "composed_rebind_required"
+	configExportVersion3                              = "3.0"
+	configImportWarningComposedCredentialUnavailable  = "composed_credential_unavailable"
+	configImportWarningComposedExistingBinding        = "composed_existing_binding"
+	configImportWarningComposedRebindRequired         = "composed_rebind_required"
+	configImportWarningComposedNodeMappingUnavailable = "composed_node_mapping_unavailable"
 )
 
 // The source document's credential IDs are not trusted as local identities.

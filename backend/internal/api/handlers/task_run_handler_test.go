@@ -610,14 +610,14 @@ func (spy *taskRunComposedLookupSpy) BrowsableRsyncPointForRun(ctx context.Conte
 
 func TestTaskRunHandlerComposedPointDetail(t *testing.T) {
 	db := openTaskHandlerTestDB(t)
-	if err := db.AutoMigrate(&model.Node{}, &model.Task{}, &model.TaskRun{}, &model.NodeOwner{}, &model.RestoreDrillEvidence{}); err != nil {
+	if err := db.AutoMigrate(&model.Node{}, &model.Task{}, &model.TaskRun{}, &model.NodeOwner{}, &model.RestoreDrillEvidence{}, &model.TaskBackupSourceNode{}, &model.TaskRunSourceNode{}); err != nil {
 		t.Fatal(err)
 	}
 	node := model.Node{Name: "composed-node", Host: "10.0.0.8", Username: "root", AuthType: "key", BackupDir: "composed-node"}
 	if err := db.Create(&node).Error; err != nil {
 		t.Fatal(err)
 	}
-	taskEntity := model.Task{Name: "composed-task", NodeID: node.ID, ExecutorType: "composed", Status: "success"}
+	taskEntity := model.Task{Name: "composed-task", NodeID: node.ID, ExecutorType: "composed", Status: "success", BackupSourcesJSON: composedTestSources}
 	if err := db.Create(&taskEntity).Error; err != nil {
 		t.Fatal(err)
 	}

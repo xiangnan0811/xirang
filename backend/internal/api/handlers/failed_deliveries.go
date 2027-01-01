@@ -28,6 +28,7 @@ func (h *AlertHandler) visibleDeliveries(c *gin.Context, from time.Time) (*gorm.
 	if needFilter {
 		visibleAlerts := h.db.Model(&model.Alert{}).Select("id").Where("node_id IN ?", nodeIDs)
 		visibleAlerts = middleware.DrillAlertVisibility(visibleAlerts, "alerts", middleware.CurrentUserID(c))
+		visibleAlerts = alertTaskVisibility(visibleAlerts, middleware.CurrentUserID(c))
 		query = query.Where("ad.alert_id IN (?)", visibleAlerts)
 	}
 	// Start each consumer with a fresh statement, including the two aggregates.

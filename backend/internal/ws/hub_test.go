@@ -340,8 +340,11 @@ func TestLoadBackfillEventsFiltersOperatorScope(t *testing.T) {
 
 func TestClientCanAccessTaskUsesOperatorScope(t *testing.T) {
 	db := openHubTestDB(t)
-	if err := db.AutoMigrate(&model.Task{}); err != nil {
+	if err := db.AutoMigrate(&model.Task{}, &model.NodeOwner{}); err != nil {
 		t.Fatalf("初始化任务表失败: %v", err)
+	}
+	if err := db.Create(&model.NodeOwner{NodeID: 1, UserID: 77}).Error; err != nil {
+		t.Fatal(err)
 	}
 
 	task1 := model.Task{Name: "task-1", NodeID: 1, ExecutorType: "rsync", Status: "running"}
@@ -356,7 +359,7 @@ func TestClientCanAccessTaskUsesOperatorScope(t *testing.T) {
 	hub := NewHub(db, nil, false)
 	cl := &client{
 		access: AccessScope{
-			Role: "operator",
+			Role: "operator", UserID: 77,
 			AllowedNodeIDs: map[uint]struct{}{
 				1: {},
 			},
@@ -371,9 +374,54 @@ func TestClientCanAccessTaskUsesOperatorScope(t *testing.T) {
 	}
 }
 
+func TestServeWSFailsClosedWhenSourceQueryFails(t *testing.T) {
+	db := openHubTestDB(t)
+	if err := db.AutoMigrate(&model.Task{}, &model.TaskRun{}, &model.TaskLog{}, &model.RestoreDrillEvidence{}, &model.NodeOwner{}); err != nil {
+		t.Fatal(err)
+	}
+	task := model.Task{Name: "task", NodeID: 1, ExecutorType: "rsync"}
+	if err := db.Create(&task).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&model.NodeOwner{NodeID: 1, UserID: 77}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Migrator().RenameTable("task_backup_source_nodes", "unavailable_source_nodes"); err != nil {
+		t.Fatal(err)
+	}
+	hub := NewHub(db, nil, true)
+	access := AccessScope{Role: "operator", UserID: 77, AllowedNodeIDs: map[uint]struct{}{1: {}}}
+	server := newRawLogsServer(t, hub, func(string) (AccessScope, error) { return access, nil })
+	for _, tc := range []struct {
+		query string
+		code  int
+	}{
+		{fmt.Sprintf("?task_id=%d", task.ID), websocket.ClosePolicyViolation},
+		{"?since_id=1", websocket.CloseInternalServerErr},
+	} {
+		conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/ws/logs"+tc.query, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"auth","token":"test"}`)); err != nil {
+			t.Fatal(err)
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		_, _, err = conn.ReadMessage()
+		_ = conn.Close()
+		var closeErr *websocket.CloseError
+		if !errors.As(err, &closeErr) || closeErr.Code != tc.code {
+			t.Fatalf("query %s: close=%v, want code %d", tc.query, err, tc.code)
+		}
+	}
+}
+
 func TestClientCanAccessTaskRechecksTaskNode(t *testing.T) {
 	db := openHubTestDB(t)
-	if err := db.AutoMigrate(&model.Task{}); err != nil {
+	if err := db.AutoMigrate(&model.Task{}, &model.NodeOwner{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&model.NodeOwner{NodeID: 1, UserID: 77}).Error; err != nil {
 		t.Fatal(err)
 	}
 	task := model.Task{Name: "task-node", NodeID: 1, ExecutorType: "rsync"}
@@ -381,7 +429,7 @@ func TestClientCanAccessTaskRechecksTaskNode(t *testing.T) {
 		t.Fatal(err)
 	}
 	hub := NewHub(db, nil, false)
-	access := AccessScope{Role: "operator", AllowedNodeIDs: map[uint]struct{}{1: {}}}
+	access := AccessScope{Role: "operator", UserID: 77, AllowedNodeIDs: map[uint]struct{}{1: {}}}
 	if !hub.canAccessTask(access, task.ID) {
 		t.Fatal("initial task access denied")
 	}
@@ -444,6 +492,9 @@ func openHubTestDB(t *testing.T) *gorm.DB {
 	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{})
 	if err != nil {
 		t.Fatalf("打开测试数据库失败: %v", err)
+	}
+	if err := db.AutoMigrate(&model.TaskBackupSourceNode{}, &model.TaskCacheSourceNode{}, &model.TaskRunSourceNode{}); err != nil {
+		t.Fatalf("初始化来源节点表失败: %v", err)
 	}
 	sqlDB, err := db.DB()
 	if err != nil {

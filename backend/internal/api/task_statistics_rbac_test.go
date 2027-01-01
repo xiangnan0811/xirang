@@ -34,6 +34,7 @@ func setupTaskStatisticsRouterRBACFixture(t *testing.T) taskStatisticsRouterRBAC
 	if err := db.AutoMigrate(
 		&model.User{}, &model.TokenRevocation{}, &model.AuditLog{}, &model.NodeOwner{},
 		&model.Task{}, &model.TaskRun{}, &model.TaskTrafficSample{},
+		&model.TaskBackupSourceNode{}, &model.TaskRunSourceNode{}, &model.TrafficSampleSourceNode{},
 	); err != nil {
 		t.Fatalf("migrate test db: %v", err)
 	}

@@ -58,6 +58,60 @@ func TestRepositoryPublicReadsFollowBusinessLive(t *testing.T) {
 	}
 }
 
+func TestVisibilityRequiresCurrentAndProducingSourceNodes(t *testing.T) {
+	db := newRepositoryTestDB(t)
+	now := time.Now().UTC()
+	primary := seedTask(t, db, "restic", "sftp:user@example.invalid:/multi", `{}`)
+	other := seedTask(t, db, "restic", "sftp:user@example.invalid:/other", `{}`)
+	scope := VisibilityScope{Role: "operator", UserID: 739}
+	repo := seedVisibilityRepository(t, db, strings.Repeat("1", 32), "visible", now)
+	linkID := strings.Repeat("2", 32)
+	seedVisibilityLink(t, db, linkID, repo.ID, &primary.ID, "link", primary.NodeID, now)
+	point := seedVisibilityPoint(t, db, strings.Repeat("3", 32), repo.ID, &primary.ID, "point", primary.NodeID, now)
+	for _, row := range []any{
+		&model.User{ID: scope.UserID, Username: "asset-operator", Role: "operator"},
+		&model.NodeOwner{NodeID: primary.NodeID, UserID: scope.UserID},
+		&model.TaskBackupSourceNode{TaskID: primary.ID, NodeID: other.NodeID},
+		&model.TaskRunSourceNode{RunID: *point.ProducingTaskRunID, NodeID: other.NodeID},
+	} {
+		if err := db.Create(row).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	service := newVisibilityServiceForTest(t, db, now)
+	check := func(lineageCount int) {
+		t.Helper()
+		page, err := service.List(context.Background(), RepositoryListRequest{Limit: 1}, scope, RequestContext{})
+		if err != nil || (len(page.Items) == 0) != (lineageCount == 0) {
+			t.Fatalf("list visibility=%d err=%v", len(page.Items), err)
+		}
+		view, err := service.Detail(context.Background(), repo.ID, scope, RequestContext{})
+		if lineageCount == 0 {
+			if !errors.Is(err, backupasset.ErrNotFound) {
+				t.Fatalf("partial owner got repository: %v", err)
+			}
+			return
+		}
+		if err != nil || len(view.Lineages) != lineageCount || view.Lineages[0].TaskRepositoryLinkID != linkID {
+			t.Fatalf("lineages=%+v err=%v", view.Lineages, err)
+		}
+	}
+	check(0)
+	secondary := model.NodeOwner{NodeID: other.NodeID, UserID: scope.UserID}
+	if err := db.Create(&secondary).Error; err != nil {
+		t.Fatal(err)
+	}
+	check(2)
+	if err := db.Where("node_id = ? AND user_id = ?", other.NodeID, scope.UserID).Delete(&model.NodeOwner{}).Error; err != nil {
+		t.Fatal(err)
+	}
+	check(0)
+	if err := db.Where("task_id = ?", primary.ID).Delete(&model.TaskBackupSourceNode{}).Error; err != nil {
+		t.Fatal(err)
+	}
+	check(1)
+}
+
 func TestVisibilityFiltersSharedRepositoryByLiveCurrentTaskOwnership(t *testing.T) {
 	db := newRepositoryTestDB(t)
 	now := time.Date(2026, 7, 13, 10, 0, 0, 0, time.UTC)

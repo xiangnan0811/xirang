@@ -28,9 +28,9 @@ func prepare(req Request, op operations, rootFD, parentFD int, ids IdentitySet) 
 			!w.stable(req, rootFD, parentFD, ids) || !childMatches(w.jobFD, "payload", id) {
 			return response(SourceDrift)
 		}
-		result := response(Prepared)
-		result.PayloadIdentity = &id
-		return result
+		// A prior receipt authorizes resuming this payload, never reclaiming
+		// a destination created while the worker was disconnected.
+		return preparedIfVacant(parentFD, req.Name, id)
 	}
 
 	if !w.stable(req, rootFD, parentFD, ids) {
@@ -68,6 +68,17 @@ func prepare(req Request, op operations, rootFD, parentFD int, ids IdentitySet) 
 	if payloadSyncErr != nil || parentSyncErr != nil || !privateDirectory(fd) || !matchesFD(fd, id) ||
 		!w.stable(req, rootFD, parentFD, ids) || !childMatches(w.jobFD, "payload", id) {
 		return response(Unknown)
+	}
+	return preparedIfVacant(parentFD, req.Name, id)
+}
+
+func preparedIfVacant(parentFD int, name string, id Identity) Response {
+	present, err := entryPresent(parentFD, name)
+	if err != nil {
+		return response(Unavailable)
+	}
+	if present {
+		return response(Conflict)
 	}
 	result := response(Prepared)
 	result.PayloadIdentity = &id

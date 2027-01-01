@@ -1,7 +1,8 @@
 import { useSyncExternalStore } from "react";
 
 import { ApiError, RECOVERY_PLAN_REQUESTS_KEY, subscribeAuthSessionGeneration } from "@/lib/api/core";
-import type { RecoveryPlan } from "@/lib/api/backup-recovery-api";
+import { sameDatabaseTarget, type RecoveryDatabaseTarget, type RecoveryPlan } from "@/lib/api/backup-recovery-api";
+import { isGuidedAbsoluteDestination } from "@/lib/api/guided-destination";
 import { validGuidedSource, type GuidedRecoverySource } from "./guided-recovery-model";
 
 // Never spread a form or an API input into storage. In particular no target, token,
@@ -12,7 +13,10 @@ export interface PlanRequest extends GuidedRecoverySource {
   key: string;
   expires: number;
   direct: boolean;
+  split?: true;
   cancelPlanId?: string;
+  splitRefusedPlanId?: string;
+  splitRefusedRevision?: string;
 }
 
 const lifetime = 30 * 60 * 1000;
@@ -22,11 +26,24 @@ function subscribe(listener: () => void) {
   return () => { listeners.delete(listener); };
 }
 
-const fields = new Set(["owner", "kind", "key", "expires", "direct", "repositoryId", "recoveryPointId", "catalogGenerationId", "entryIds", "cancelPlanId"]);
+const fields = new Set([
+  "owner", "kind", "key", "expires", "direct", "split", "repositoryId",
+  "recoveryPointId", "catalogGenerationId", "entryIds", "cancelPlanId",
+  "splitRefusedPlanId", "splitRefusedRevision",
+]);
 function validHandle(item: PlanRequest, now: number) {
+  const hasRefusedPlan = item?.splitRefusedPlanId !== undefined;
+  const hasRefusedRevision = item?.splitRefusedRevision !== undefined;
+  const validSplitRefusal = (!hasRefusedPlan && !hasRefusedRevision) || (
+    hasRefusedPlan && hasRefusedRevision && item.split === true &&
+    typeof item.splitRefusedPlanId === "string" && /^[0-9a-f]{32}$/.test(item.splitRefusedPlanId) &&
+    typeof item.splitRefusedRevision === "string" && /^[1-9][0-9]*$/.test(item.splitRefusedRevision)
+  );
   return item && Object.keys(item).every((key) => fields.has(key)) && Number.isSafeInteger(item.owner) && item.owner > 0 &&
     (item.kind === "controlled" || item.kind === "guided") && typeof item.direct === "boolean" &&
+    (item.split === undefined || (item.split === true && item.direct && item.kind === "guided" && item.entryIds === undefined)) &&
     (item.cancelPlanId === undefined || (item.kind === "guided" && typeof item.cancelPlanId === "string" && /^[0-9a-f]{32}$/.test(item.cancelPlanId))) &&
+    validSplitRefusal &&
     typeof item.key === "string" && /^[A-Za-z0-9_.~-]{16,256}$/.test(item.key) &&
     Number.isSafeInteger(item.expires) && item.expires > now && item.expires <= now + lifetime &&
     (item.entryIds === undefined || Array.isArray(item.entryIds)) && validGuidedSource(item);
@@ -71,13 +88,61 @@ export function pendingPlan(owner: number, kind: PlanRequest["kind"], pointId: s
   return requests.find((r) => r.owner === owner && r.kind === kind && r.recoveryPointId === pointId && r.expires > Date.now());
 }
 
-export function rememberPlan(owner: number, kind: PlanRequest["kind"], key: string, source: GuidedRecoverySource, direct = false) {
+// The server resolves the original key after reload. Only the target kind survives in storage.
+const pendingDatabaseTargets = new WeakMap<PlanRequest, RecoveryDatabaseTarget>();
+const pendingApplicationPaths = new WeakMap<PlanRequest, string>();
+
+export function matchesPlanTargets(item: PlanRequest, plan: RecoveryPlan) {
+  const expected = pendingDatabaseTargets.get(item);
+  const expectedApplicationPath = pendingApplicationPaths.get(item);
+  const isSplit = plan.databaseTarget !== undefined;
+  return (item.split === true) === isSplit &&
+    (!isSplit || isGuidedAbsoluteDestination(plan.absoluteDestination)) &&
+    (expected === undefined || sameDatabaseTarget(expected, plan.databaseTarget)) &&
+    (expectedApplicationPath === undefined || plan.absoluteDestination === expectedApplicationPath);
+}
+
+export function rememberPlan(owner: number, kind: PlanRequest["kind"], key: string, source: GuidedRecoverySource, direct = false,
+  databaseTarget?: RecoveryDatabaseTarget, applicationAbsoluteDestination?: string) {
   const now = Date.now();
   const item: PlanRequest = { owner, kind, key, expires: now + lifetime, direct,
     repositoryId: source.repositoryId, recoveryPointId: source.recoveryPointId,
     catalogGenerationId: source.catalogGenerationId, entryIds: source.entryIds };
+  if (databaseTarget !== undefined) {
+    item.split = true;
+    pendingDatabaseTargets.set(item, databaseTarget);
+    if (isGuidedAbsoluteDestination(applicationAbsoluteDestination)) {
+      pendingApplicationPaths.set(item, applicationAbsoluteDestination);
+    }
+  }
   if (validHandle(item, now)) publish([...requests.filter((r) => r.expires > now), item]);
   return item;
+}
+
+export function matchesSplitRefusal(item: PlanRequest, plan: RecoveryPlan): boolean {
+  return item.splitRefusedPlanId === plan.id && item.splitRefusedRevision === plan.revision;
+}
+
+// Record the explicitly refused revision before the read-only job lookup, which can fail or be interrupted.
+export function markSplitRefused(item: PlanRequest, planId: string, planRevision: string): boolean {
+  if (item.kind !== "guided" || item.split !== true ||
+    !/^[0-9a-f]{32}$/.test(planId) || !/^[1-9][0-9]*$/.test(planRevision) ||
+    pendingPlan(item.owner, item.kind, item.recoveryPointId) !== item) return false;
+  const previousPlanId = item.splitRefusedPlanId;
+  const previousRevision = item.splitRefusedRevision;
+  item.splitRefusedPlanId = planId;
+  item.splitRefusedRevision = planRevision;
+  try {
+    sessionStorage.setItem(RECOVERY_PLAN_REQUESTS_KEY, JSON.stringify(requests));
+    for (const listener of listeners) listener();
+    return true;
+  } catch {
+    if (previousPlanId === undefined) delete item.splitRefusedPlanId;
+    else item.splitRefusedPlanId = previousPlanId;
+    if (previousRevision === undefined) delete item.splitRefusedRevision;
+    else item.splitRefusedRevision = previousRevision;
+    return false;
+  }
 }
 
 // The captured plan is only retained in this document. Neither the snapshot nor
@@ -98,7 +163,8 @@ export function canCheckCancellation(item: PlanRequest, plan?: RecoveryPlan): bo
   const refusal = refusals.get(item);
   if (!refusal) return true;
   if (refusal.seconds || refusal.plan.id !== plan?.id || refusal.plan.revision !== plan.revision ||
-    refusal.plan.targetNodeId !== plan.targetNodeId || refusal.plan.targetRootId !== plan.targetRootId) return false;
+    refusal.plan.targetNodeId !== plan.targetNodeId || refusal.plan.targetRootId !== plan.targetRootId ||
+    !sameDatabaseTarget(refusal.plan.databaseTarget, plan.databaseTarget)) return false;
   refusals.delete(item);
   for (const listener of listeners) listener();
   return true;

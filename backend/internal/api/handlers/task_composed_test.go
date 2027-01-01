@@ -94,9 +94,12 @@ func TestComposedPreflightManagedSSHKey(t *testing.T) {
 	router := gin.New()
 	router.POST("/tasks/composed/preflight", handler.Preflight)
 
-	runPreflight := func(nodeID uint) composedBackupPreflightResponse {
+	runPreflight := func(nodeID uint, sourceID ...uint) composedBackupPreflightResponse {
 		t.Helper()
 		body := fmt.Sprintf(`{"node_id":%d,"backup_sources":{"version":1,"sources":[{"id":"database","kind":"sqlite","path":"/srv/app.sqlite","output":"app.sqlite"}]}}`, nodeID)
+		if len(sourceID) > 0 {
+			body = fmt.Sprintf(`{"node_id":%d,"backup_sources":{"version":2,"sources":[{"node_id":%d,"id":"database","kind":"sqlite","path":"/srv/app.sqlite","output":"app.sqlite"}]}}`, nodeID, sourceID[0])
+		}
 		request := httptest.NewRequest(http.MethodPost, "/tasks/composed/preflight", strings.NewReader(body))
 		request.Header.Set("Content-Type", "application/json")
 		response := httptest.NewRecorder()
@@ -137,6 +140,14 @@ func TestComposedPreflightManagedSSHKey(t *testing.T) {
 		t.Fatal("SSH server did not receive probe request")
 	}
 
+	if cross := runPreflight(otherPurpose.ID, permitted.ID); !cross.Ready {
+		t.Fatal("v2 used the primary node's unrelated credential")
+	}
+	_ = waitDockerSSHCommand(t, server)
+	<-requests
+	if cross := runPreflight(permitted.ID, otherPurpose.ID); cross.Ready || cross.Sources[0].Status != "blocked" {
+		t.Fatal("v2 used primary node authorization for a forbidden source")
+	}
 	blocked := runPreflight(otherPurpose.ID)
 	if blocked.Ready || blocked.Sources[0].Status != "blocked" || blocked.Sources[0].Code != "source_unavailable" {
 		t.Fatalf("out-of-purpose managed key preflight: %+v", blocked)

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -88,10 +89,10 @@ func TestGuidedHistoryBatchOwnershipFilteringAndCursor(t *testing.T) {
 			t.Cleanup(secure.ResetForTesting)
 			db := guidedHistoryTestDB(t, dialect)
 			for _, ddl := range []string{
-				`CREATE TABLE backup_asset_recovery_plans (id TEXT PRIMARY KEY, requester_id BIGINT, endpoint TEXT, recovery_point_id TEXT, target_node_id BIGINT, target_root_id TEXT, target_mode TEXT, conflict_policy TEXT, transition_revision BIGINT, encrypted_target_root_locator TEXT, root_locator_digest TEXT)`,
+				`CREATE TABLE backup_asset_recovery_plans (id TEXT PRIMARY KEY, requester_id BIGINT, endpoint TEXT, recovery_point_id TEXT, target_node_id BIGINT, target_root_id TEXT, target_mode TEXT, conflict_policy TEXT, transition_revision BIGINT, encrypted_target_root_locator TEXT, root_locator_digest TEXT,database_target_node_id BIGINT)`,
 				`CREATE TABLE backup_asset_recovery_jobs (id TEXT PRIMARY KEY, plan_id TEXT, state TEXT, failure_category TEXT, workspace_phase TEXT, target_mode TEXT, target_node_id BIGINT, target_root_id TEXT, transition_revision BIGINT, estimated_items BIGINT, estimated_bytes BIGINT, created_at TIMESTAMP, updated_at TIMESTAMP)`,
 				`CREATE TABLE backup_asset_recovery_deliveries (job_id TEXT PRIMARY KEY, requester_id BIGINT, encrypted_destination TEXT, launch_manifest_digest TEXT, phase TEXT, failure_code TEXT, intent_digest TEXT, published_at TIMESTAMP, encrypted_execution_receipts TEXT, publication_evidence_digest TEXT)`,
-				`CREATE TABLE backup_asset_recovery_job_items (id TEXT PRIMARY KEY, job_id TEXT, ordinal BIGINT, operation_kind TEXT, outcome TEXT, estimated_bytes BIGINT, bytes_written BIGINT, verified_size BIGINT, failure_category TEXT, created_at TIMESTAMP, updated_at TIMESTAMP)`,
+				`CREATE TABLE backup_asset_recovery_job_items (id TEXT PRIMARY KEY, job_id TEXT, ordinal BIGINT, operation_kind TEXT, outcome TEXT, estimated_bytes BIGINT, bytes_written BIGINT, verified_size BIGINT, failure_category TEXT, created_at TIMESTAMP, updated_at TIMESTAMP,source_only BOOLEAN)`,
 				`CREATE TABLE backup_asset_guided_targets (plan_id TEXT PRIMARY KEY, target_node_id BIGINT, target_root_id TEXT, encrypted_leaf TEXT, parent_device TEXT, parent_inode TEXT, parent_mount_id TEXT)`,
 				`CREATE TABLE backup_asset_recovery_result_sets (id TEXT PRIMARY KEY, job_id TEXT, state TEXT, plaintext_deadline TIMESTAMP, hard_deadline TIMESTAMP, cleanup_phase TEXT, cleanup_owner TEXT, cleanup_lease_expires_at TIMESTAMP, cleanup_fence BIGINT, node_lease_id TEXT, node_fence BIGINT, cleanup_attempt BIGINT, created_at TIMESTAMP, updated_at TIMESTAMP)`,
 				`CREATE TABLE recovery_points (id TEXT PRIMARY KEY, producing_task_id BIGINT, producing_task_name_snapshot TEXT)`,
@@ -125,7 +126,7 @@ func TestGuidedHistoryBatchOwnershipFilteringAndCursor(t *testing.T) {
 			for i, owner := range []uint{7, 7, 8} {
 				plan, job, item := fmt.Sprintf("%032x", i+1), fmt.Sprintf("%032x", i+11), fmt.Sprintf("%032x", i+21)
 				created := now.Add(time.Duration(i) * time.Minute)
-				if err := db.Exec(`INSERT INTO backup_asset_recovery_plans VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, plan, owner, recovery.GuidedPlanEndpoint, point, 5, "root", "isolated", "fail_on_conflict", 1, "", "").Error; err != nil {
+				if err := db.Exec(`INSERT INTO backup_asset_recovery_plans VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,0)`, plan, owner, recovery.GuidedPlanEndpoint, point, 5, "root", "isolated", "fail_on_conflict", 1, "", "").Error; err != nil {
 					t.Fatal(err)
 				}
 				if err := db.Exec(`INSERT INTO backup_asset_recovery_jobs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, job, plan, "queued", "", "none", "isolated", 5, "root", 1, 1, 12, created, created).Error; err != nil {
@@ -134,9 +135,40 @@ func TestGuidedHistoryBatchOwnershipFilteringAndCursor(t *testing.T) {
 				if err := db.Exec(`INSERT INTO backup_asset_recovery_deliveries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, job, owner, "restores/app", "", "awaiting_files", "", "", nil, "", "").Error; err != nil {
 					t.Fatal(err)
 				}
-				if err := db.Exec(`INSERT INTO backup_asset_recovery_job_items VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, item, job, 0, "create", "", 12, 0, 0, "", created, created).Error; err != nil {
+				if err := db.Exec(`INSERT INTO backup_asset_recovery_job_items VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,false)`, item, job, 0, "create", "", 12, 0, 0, "", created, created).Error; err != nil {
 					t.Fatal(err)
 				}
+			}
+			// Exercise the pre-pagination selector independently of hydration,
+			// which also requires sealed per-file assignment evidence.
+			if err := db.Exec(`INSERT INTO nodes VALUES (6, 'archive_db'),(7,'node five')`).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Exec(`UPDATE backup_asset_recovery_plans SET database_target_node_id=CASE WHEN id=? THEN 7 ELSE 6 END`, fmt.Sprintf("%032x", 1)).Error; err != nil {
+				t.Fatal(err)
+			}
+			checkIDs := func(node uint, term string, offset int, want ...string) {
+				t.Helper()
+				base := db.Table("backup_asset_recovery_jobs AS j").Joins("JOIN backup_asset_recovery_plans AS p ON p.id=j.plan_id").Where("p.requester_id=? AND p.endpoint=?", 7, recovery.GuidedPlanEndpoint)
+				var ids []string
+				if err := guidedHistoryMatches(base, GuidedJobFilter{Status: "all", TargetNodeID: node, Query: term}).Order("j.created_at DESC,j.id DESC").Offset(offset).Limit(1).Pluck("j.id", &ids).Error; err != nil || !slices.Equal(ids, want) {
+					t.Fatalf("node=%d query=%q ids=%v err=%v", node, term, ids, err)
+				}
+			}
+			checkIDs(6, "", 0, fmt.Sprintf("%032x", 12))
+			checkIDs(6, "", 1)
+			checkIDs(0, "archive_DB", 0, fmt.Sprintf("%032x", 12))
+			checkIDs(0, "archive%", 0)
+			checkIDs(5, "node five", 0, fmt.Sprintf("%032x", 12))
+			checkIDs(0, "node five", 1, fmt.Sprintf("%032x", 11))
+			checkIDs(0, "node five", 2)
+			if err := db.Exec(`DELETE FROM nodes WHERE id=6`).Error; err != nil {
+				t.Fatal(err)
+			}
+			checkIDs(6, "", 0, fmt.Sprintf("%032x", 12))
+			checkIDs(0, "archive_db", 0)
+			if err := db.Exec(`UPDATE backup_asset_recovery_plans SET database_target_node_id=0`).Error; err != nil {
+				t.Fatal(err)
 			}
 			filter := GuidedJobFilter{Status: "active", TargetNodeID: 5, TaskID: 44, Query: "backup", Limit: 1}
 			first, err := runtime.ListGuidedJobs(ctx, 7, filter)

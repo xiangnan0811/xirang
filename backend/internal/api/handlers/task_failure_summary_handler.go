@@ -32,11 +32,11 @@ type taskFailureSummaryResponse struct {
 // Get returns the number of distinct tasks with a retained failed run finished
 // in the fixed half-open UTC window [now-24h, now). Admins and viewers see all
 // retained history, including legacy_unknown node snapshots. Operators see
-// only runs whose immutable node snapshot is in their current owned node set.
-// Retained history is intentionally queried directly without joining tasks.
+// only runs whose immutable node snapshot, current task, and recorded sources
+// are owned. Retained history without a current task remains eligible.
 //
 // @Summary      查询通知页过去 24 小时失败任务摘要
-// @Description  固定统计服务端 UTC 最近 24 小时内仍保留的失败 TaskRun，按 task_id 去重；admin/viewer 查看全局历史，operator 按运行时节点快照与当前 owned 节点相交，legacy_unknown 仅 admin/viewer 计入。清理或显式删除历史可能减少结果。
+// @Description  固定统计服务端 UTC 最近 24 小时内仍保留的失败 TaskRun，按 task_id 去重；admin/viewer 查看全局历史，operator 按运行节点快照及现存任务和运行来源的节点权限过滤，legacy_unknown 仅 admin/viewer 计入。清理或显式删除历史可能减少结果。
 // @Tags         tasks
 // @Produce      json
 // @Security     Bearer
@@ -69,6 +69,11 @@ func (h *TaskFailureSummaryHandler) Get(c *gin.Context) {
 	}
 	if needFilter {
 		query = query.Where("node_id_snapshot > 0 AND node_id_snapshot IN ?", nodeIDs)
+		query, err = scopeSnapshotHistory(db, query, "task_runs.task_id", "task_runs.id", nodeIDs)
+		if err != nil {
+			respondTaskFailureSummaryError(c, err)
+			return
+		}
 	}
 	if err := query.Distinct("task_id").Count(&response.FailedTasks).Error; err != nil {
 		respondTaskFailureSummaryError(c, err)

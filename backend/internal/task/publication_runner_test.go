@@ -16,6 +16,30 @@ import (
 	"xirang/backend/internal/task/executor"
 )
 
+func TestComposedWriterCleanupMessages(t *testing.T) {
+	writer := &executor.RemoteExecutionUnknownError{Err: executor.ErrWriterRestorationUnknown}
+	database := &executor.RemoteExecutionUnknownError{Err: errors.New("database cleanup unconfirmed")}
+	for _, tc := range []struct {
+		name, prefix     string
+		err              error
+		writer, database bool
+	}{
+		{"files", "任务执行失败", writer, true, false},
+		{"both", "任务执行失败", errors.Join(database, writer), true, true},
+		{"cancel", "任务已取消", errors.Join(context.Canceled, writer), true, false},
+		{"timeout", "任务执行超时", errors.Join(context.DeadlineExceeded, database, writer), true, true},
+		{"database only", "任务执行失败", database, false, true},
+		{"released", "任务已取消", context.Canceled, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result := providerResultFromExecutor(-1, tc.err)
+			msg := composedCleanupMessage(tc.prefix, result.Err)
+			if result.SuppressRetry != (tc.writer || tc.database) || !strings.HasPrefix(msg, tc.prefix) || strings.Contains(msg, "所选容器") != tc.writer || strings.Contains(msg, "数据库") != tc.database {
+				t.Fatalf("wrong cleanup diagnostic: %q", msg)
+			}
+		})
+	}
+}
 func TestProviderRunnerEvidenceUsesExactTaskRunAttempt(t *testing.T) {
 	attempt := publicationResticAttempt(7, 9)
 	commit := provider.NewResticProviderCommit(provider.ResticCommitV1{

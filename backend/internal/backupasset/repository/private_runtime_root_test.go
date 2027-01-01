@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -48,6 +49,35 @@ func TestPrivateRuntimeRootAcceptsDedicatedNonexistentDirectory(t *testing.T) {
 	candidate := filepath.Join(t.TempDir(), "asset-runtime", "derived")
 	if err := service.ValidatePrivateRuntimeRoot(context.Background(), candidate); err != nil {
 		t.Fatalf("safe private runtime root rejected: %v", err)
+	}
+}
+
+func TestReservedRuntimeSourceUsesEachSourceNode(t *testing.T) {
+	db := newRepositoryTestDB(t)
+	service := &Service{db: db}
+	base := t.TempDir()
+	candidate := filepath.Join(base, "private", "derived")
+	local, remote := model.Node{Name: "local", BackupDir: "local"}, model.Node{Name: "remote", Host: "remote.example", BackupDir: "remote"}
+	for _, node := range []*model.Node{&local, &remote} {
+		if err := db.Create(node).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	config := func(id uint) string {
+		return fmt.Sprintf(`{"version":2,"sources":[{"id":"app","kind":"files","path":%q,"output":"data","node_id":%d}]}`, base, id)
+	}
+	task := model.Task{Name: "composed", NodeID: remote.ID, ExecutorType: "composed", BackupSourcesJSON: config(local.ID)}
+	if err := db.Create(&task).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := service.validateReservedRuntimeSources(context.Background(), candidate); !errors.Is(err, ErrUnsafePrivateRuntimeRoot) {
+		t.Fatalf("missed local overlap: %v", err)
+	}
+	if err := db.Model(&task).Updates(map[string]any{"node_id": local.ID, "backup_sources_json": config(remote.ID)}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := service.validateReservedRuntimeSources(context.Background(), candidate); err != nil {
+		t.Fatalf("remote source treated as local: %v", err)
 	}
 }
 

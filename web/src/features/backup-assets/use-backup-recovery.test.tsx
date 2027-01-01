@@ -515,6 +515,41 @@ describe("useBackupRecovery", () => {
     expect(api.execute).not.toHaveBeenCalled();
   });
 
+  it("stops cleanup polling on R09 stopped+workspace_missing initially and after transition", async () => {
+    vi.useFakeTimers();
+    const advance = async (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+    const initialStopped = job({ outcome: "needs_attention", targetMode: "isolated", deleteCheckpoint: null,
+      failureCategory: "guided_delivery_failed", workspaceCleanup: { status: "stopped", reason: "workspace_missing" } });
+    const getJobStopped = vi.fn().mockResolvedValue(available(initialStopped));
+    const apiStopped = mockApi({ getJob: getJobStopped });
+    const stoppedSettings = { ...options(apiStopped), planId, jobId, pollIntervalMs: 5 };
+    const stoppedHook = renderHook(() => useBackupRecovery(stoppedSettings));
+    await advance(0);
+    await act(async () => {
+      document.dispatchEvent(new Event("visibilitychange"));
+      await vi.advanceTimersByTimeAsync(600_000);
+    });
+    expect(getJobStopped).toHaveBeenCalledTimes(1);
+    expect(stoppedHook.result.current.state.job?.workspaceCleanup).toEqual({ status: "stopped", reason: "workspace_missing" });
+    stoppedHook.unmount();
+
+    const retryAt = new Date(Date.now() + 60_000).toISOString();
+    const retrying = { ...initialStopped, workspaceCleanup: { status: "retry" as const, reason: "workspace_missing" as const, retryAt } };
+    const getJobTransition = vi.fn()
+      .mockResolvedValueOnce(available(retrying))
+      .mockResolvedValue(available(initialStopped));
+    const apiTransition = mockApi({ getJob: getJobTransition });
+    const transitionSettings = { ...options(apiTransition), planId, jobId, pollIntervalMs: 5 };
+    const transitionHook = renderHook(() => useBackupRecovery(transitionSettings));
+    await advance(0);
+    await advance(60_000);
+    expect(getJobTransition).toHaveBeenCalledTimes(2);
+    expect(transitionHook.result.current.state.job?.workspaceCleanup).toEqual({ status: "stopped", reason: "workspace_missing" });
+    await advance(600_000);
+    expect(getJobTransition).toHaveBeenCalledTimes(2);
+    transitionHook.unmount();
+  });
+
   it("defers overdue cleanup while hidden and aborts a late read when auth changes", async () => {
     vi.useFakeTimers();
     const terminal = job({ outcome: "canceled", targetMode: "isolated", deleteCheckpoint: null,

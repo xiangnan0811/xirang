@@ -29,6 +29,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { backupAssetsRecoveryPointHref } from "@/features/backup-assets/backup-assets-route-state";
+import { RECOVERY_BATCH_STATE_KEY } from "@/features/backup-assets/recovery-batch-model";
 import type { DatabaseRepairLookup } from "@/hooks/use-database-repair-previews";
 import { cn } from "@/lib/utils";
 import {
@@ -60,6 +61,7 @@ export type TaskActionsMenuProps = {
   canTriggerTasks: boolean;
   canConnectTaskPreview: boolean;
   canBrowseBackupData: boolean;
+  canRecover?: boolean;
   canManageRsyncVersioning: boolean;
   canManageRcloneVersioning: boolean;
   canManageComposedSetup?: boolean;
@@ -91,6 +93,7 @@ export function TaskActionsMenu({
   canTriggerTasks,
   canConnectTaskPreview,
   canBrowseBackupData,
+  canRecover = false,
   canManageRsyncVersioning,
   canManageRcloneVersioning,
   canManageComposedSetup = false,
@@ -142,7 +145,8 @@ export function TaskActionsMenu({
     && primaryAction !== "repair_reason";
   // A failed check proves nothing about the target, so it is offered again without blocking other actions.
   const showRepairRecheck = repair === "error" && primaryAction !== "repair" && primaryAction !== "repair_reason";
-  const showOverflow = showRepairDetails || showRepairRecheck || showSecondaryRun || hasTaskOverflowActions({
+  const showRecoverAction = canRecover && task.archived !== true;
+  const showOverflow = showRecoverAction || showRepairDetails || showRepairRecheck || showSecondaryRun || hasTaskOverflowActions({
     task,
     canWriteTasks,
     canConnectTaskPreview,
@@ -432,6 +436,18 @@ export function TaskActionsMenu({
                 {t("tasks.previewConnectDisabledActive")}
               </span>
             ) : null}
+          </DropdownMenuItem>
+        ) : null}
+
+        {showRecoverAction ? (
+          <DropdownMenuItem asChild>
+            <Link
+              to="/app/backups/recovery"
+              state={{ [RECOVERY_BATCH_STATE_KEY]: [task.id] }}
+            >
+              <RotateCcw className="mr-2 size-4" aria-hidden />
+              {t("backupAssets.batch.taskMenuRecover")}
+            </Link>
           </DropdownMenuItem>
         ) : null}
 

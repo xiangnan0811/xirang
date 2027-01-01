@@ -140,6 +140,11 @@ func (h *OverviewTrafficHandler) Get(c *gin.Context) {
 			Limit(trafficSampleCap + 1)
 		if needFilter {
 			q = q.Where("node_id IN ?", ownedIDs)
+			q, ownErr = scopeSnapshotHistory(h.db.WithContext(ctx), q, "task_traffic_samples.task_id", "", ownedIDs)
+			if ownErr != nil {
+				respondInternalError(c, ownErr)
+				return
+			}
 		}
 		if err := q.Find(&raw).Error; err != nil {
 			respondInternalError(c, err)
@@ -189,8 +194,7 @@ func (h *OverviewTrafficHandler) Get(c *gin.Context) {
 		return
 	}
 	if hasRuns {
-		// Scope task_runs via immutable node_id_snapshot for operators so task
-		// migrations never reassign historical events to another operator.
+		// A move alone does not reassign ordinary historical events.
 		var startedRuns []model.TaskRun
 		startedQ := applyTrafficTimeWindow(
 			h.db.WithContext(ctx).Model(&model.TaskRun{}).Select("id", "started_at").Where("started_at IS NOT NULL"),
@@ -198,6 +202,11 @@ func (h *OverviewTrafficHandler) Get(c *gin.Context) {
 		).Order("started_at desc").Limit(trafficTaskRunCap + 1)
 		if needFilter {
 			startedQ = startedQ.Where("node_id_snapshot IN ?", ownedIDs)
+			startedQ, err = scopeSnapshotHistory(h.db.WithContext(ctx), startedQ, "task_runs.task_id", "task_runs.id", ownedIDs)
+			if err != nil {
+				respondInternalError(c, err)
+				return
+			}
 		}
 		if err := startedQ.Find(&startedRuns).Error; err != nil {
 			respondInternalError(c, err)
@@ -220,6 +229,11 @@ func (h *OverviewTrafficHandler) Get(c *gin.Context) {
 		).Order("finished_at desc").Limit(trafficTaskRunCap + 1)
 		if needFilter {
 			failedQ = failedQ.Where("node_id_snapshot IN ?", ownedIDs)
+			failedQ, err = scopeSnapshotHistory(h.db.WithContext(ctx), failedQ, "task_runs.task_id", "task_runs.id", ownedIDs)
+			if err != nil {
+				respondInternalError(c, err)
+				return
+			}
 		}
 		if err := failedQ.Find(&failedRuns).Error; err != nil {
 			respondInternalError(c, err)

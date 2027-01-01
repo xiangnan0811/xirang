@@ -9,12 +9,15 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"sort"
 	"strings"
 	"time"
 
+	"xirang/backend/internal/backupsource"
 	"xirang/backend/internal/secure"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 const (
@@ -223,6 +226,90 @@ type Task struct {
 	ResticBootstrapOnly     bool                                `gorm:"-" json:"-"`
 	ResticBootstrapIdentity string                              `gorm:"-" json:"-"`
 	ConfirmResticBootstrap  func(context.Context, string) error `gorm:"-" json:"-"`
+}
+
+// TaskNodeIDs returns the complete set of nodes whose ownership governs a task.
+// Legacy tasks and v1 sources depend only on the task's primary node.
+func TaskNodeIDs(task Task) ([]uint, error) {
+	ids := map[uint]struct{}{task.NodeID: {}}
+	if strings.EqualFold(strings.TrimSpace(task.ExecutorType), backupsource.ExecutorType) {
+		config, err := backupsource.Decode(task.BackupSourcesJSON)
+		if err != nil {
+			return nil, err
+		}
+		if config.Version == 2 {
+			for _, source := range config.Sources {
+				ids[source.NodeID] = struct{}{}
+			}
+		}
+	}
+	ordered := make([]uint, 0, len(ids))
+	for id := range ids {
+		if id == 0 {
+			return nil, fmt.Errorf("invalid task node")
+		}
+		ordered = append(ordered, id)
+	}
+	sort.Slice(ordered, func(i, j int) bool { return ordered[i] < ordered[j] })
+	return ordered, nil
+}
+
+// TaskIDsWithUnownedSources returns composed tasks to exclude before applying
+// pagination or aggregates. Call on the same snapshot as the consuming query;
+// the caller also restricts primary nodes to ownedNodeIDs.
+func TaskIDsWithUnownedSources(db *gorm.DB, ownedNodeIDs []uint) ([]uint, error) {
+	if len(ownedNodeIDs) == 0 {
+		return nil, nil
+	}
+	var candidates []Task
+	if err := db.Model(&Task{}).Select("id", "node_id", "executor_type", "backup_sources_json").
+		Where("node_id IN ? AND LOWER(TRIM(executor_type)) = ?", ownedNodeIDs, backupsource.ExecutorType).
+		Find(&candidates).Error; err != nil {
+		return nil, err
+	}
+	owned := make(map[uint]struct{}, len(ownedNodeIDs))
+	for _, id := range ownedNodeIDs {
+		owned[id] = struct{}{}
+	}
+	var hidden []uint
+	for _, candidate := range candidates {
+		ids, err := TaskNodeIDs(candidate)
+		if err != nil {
+			hidden = append(hidden, candidate.ID)
+			continue
+		}
+		for _, id := range ids {
+			if _, ok := owned[id]; !ok {
+				hidden = append(hidden, candidate.ID)
+				break
+			}
+		}
+	}
+	return hidden, nil
+}
+
+// TaskNodesOwned checks every source node; lock rows in a write transaction
+// when the authorization must survive until the transaction commits.
+func TaskNodesOwned(tx *gorm.DB, task Task, userID uint, lock bool) (bool, error) {
+	ids, err := TaskNodeIDs(task)
+	if err != nil {
+		return false, nil
+	}
+	for _, id := range ids {
+		var owner NodeOwner
+		query := tx.Where("node_id = ? AND user_id = ?", id, userID)
+		if lock {
+			query = query.Clauses(clause.Locking{Strength: "UPDATE"})
+		}
+		result := query.Limit(1).Find(&owner)
+		if result.Error != nil {
+			return false, result.Error
+		}
+		if result.RowsAffected == 0 {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 func (t *Task) BeforeSave(_ *gorm.DB) error {

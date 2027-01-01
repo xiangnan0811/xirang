@@ -9,6 +9,13 @@ const prefix = "backupAssets.recovery.job.workspace";
 export function WorkspaceCleanupNotice({ cleanup }: { cleanup: RecoveryJob["workspaceCleanup"] }) {
   const { t } = useTranslation();
   if (!cleanup) return null;
+  if (cleanup.status === "stopped") {
+    return (
+      <InlineAlert tone="warning" title={t(`${prefix}.title`)} live={false}>
+        <p>{t("backupAssets.guided.progress.workspaceStopped")}</p>
+      </InlineAlert>
+    );
+  }
   if (cleanup.status !== "retry") {
     return <p className="text-sm text-muted-foreground">{t(`${prefix}.${cleanup.status}`)}</p>;
   }

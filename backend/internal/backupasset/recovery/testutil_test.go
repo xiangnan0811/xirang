@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"xirang/backend/internal/backupasset"
+	"xirang/backend/internal/backupasset/provider"
 	"xirang/backend/internal/backupasset/publication"
 	"xirang/backend/internal/config"
 	"xirang/backend/internal/database"
@@ -531,9 +532,12 @@ const (
 )
 
 type authorizationReceiptMigrationOptions struct {
-	postgresSetup postgresFixtureSetup
-	interleaved   bool
-	rsync         bool
+	postgresSetup   postgresFixtureSetup
+	interleaved     bool
+	rsync           bool
+	composed        bool
+	withDirectory   bool
+	composedEntries []provider.RsyncComposedEntry
 }
 
 func newAuthorizationReceiptPostgresMigrationServiceFixtureWithDeleteCountAndKinds(
@@ -799,6 +803,9 @@ func newAuthorizationReceiptServiceFixtureOnDBWithOptions(
 	}
 	repositoryID := strings.Repeat("a", 32)
 	pointID := strings.Repeat("b", 32)
+	if len(options.composedEntries) > 0 {
+		pointID = options.composedEntries[0].AssetRef.RecoveryPointID
+	}
 	repository := model.BackupRepository{ID: repositoryID, ProviderKind: "restic", DisplayName: "recovery-authorization",
 		VersionMode: "native_snapshot", Status: "online", ImmutabilityLevel: "backend_versioned", CapabilityRevision: 1}
 	if options.rsync {
@@ -816,9 +823,20 @@ func newAuthorizationReceiptServiceFixtureOnDBWithOptions(
 		ImmutabilityLevel: "backend_versioned", PhysicalAvailability: "online", HoldState: "none", ObservedAt: &now, CommittedAt: &now}
 	if options.rsync {
 		point.Semantics = string(backupasset.PointXirangManifest)
+		point.ComposedSource = options.composed
 		point.ImmutabilityLevel = string(backupasset.ImmutabilityXirangManaged)
 	}
 	selectedCount, logicalBytes := 1, int64(1)
+	if len(options.composedEntries) > 0 {
+		selectedCount, logicalBytes = len(options.composedEntries), 0
+		for _, e := range options.composedEntries {
+			logicalBytes += e.Size
+		}
+		point.EntryCount, point.LogicalBytes = int64(selectedCount), logicalBytes
+	} else if options.withDirectory {
+		selectedCount, logicalBytes = 2, 2
+		point.EntryCount, point.LogicalBytes = int64(selectedCount), logicalBytes
+	}
 	if options.interleaved {
 		if !exactMirror || deleteCount != 2 || len(nonDeleteKinds) != 2 {
 			t.Fatal("interleaved fixture requires two selected operations and two deletes")
@@ -863,12 +881,28 @@ func newAuthorizationReceiptServiceFixtureOnDBWithOptions(
 		NormalizedPath: "/selected", Name: "selected", EntryType: string(backupasset.CatalogEntryFile),
 		Size: 1, CreatedAt: now,
 	}
-	if err := db.Create(&entry).Error; err != nil {
-		t.Fatal(err)
+	if options.withDirectory {
+		entry.EntryType, entry.Size = string(backupasset.CatalogEntryDirectory), 0
 	}
-	selectedRefs := []backupasset.AssetRef{selectedRef}
-	entriesByID := map[string]model.CatalogEntry{selectedRef.EntryID: entry}
-	if options.interleaved {
+	selectedRefs := make([]backupasset.AssetRef, 0, selectedCount)
+	entriesByID := make(map[string]model.CatalogEntry, selectedCount)
+	if len(options.composedEntries) > 0 {
+		for _, e := range options.composedEntries {
+			row := model.CatalogEntry{GenerationID: generationID, EntryID: e.AssetRef.EntryID, RecoveryPointID: pointID, NormalizedPath: e.RelativePath, Name: filepath.Base(e.RelativePath), EntryType: string(e.Type), Size: e.Size, CreatedAt: now}
+			if err := db.Create(&row).Error; err != nil {
+				t.Fatal(err)
+			}
+			selectedRefs = append(selectedRefs, e.AssetRef)
+			entriesByID[row.EntryID] = row
+		}
+	} else {
+		if err := db.Create(&entry).Error; err != nil {
+			t.Fatal(err)
+		}
+		selectedRefs = append(selectedRefs, selectedRef)
+		entriesByID[selectedRef.EntryID] = entry
+	}
+	if options.interleaved || options.withDirectory {
 		second := backupasset.AssetRef{RecoveryPointID: pointID, EntryID: strings.Repeat("f", 64)}
 		secondEntry := model.CatalogEntry{
 			GenerationID: generationID, EntryID: second.EntryID, RecoveryPointID: pointID,
@@ -885,10 +919,11 @@ func newAuthorizationReceiptServiceFixtureOnDBWithOptions(
 	if err != nil {
 		t.Fatal(err)
 	}
-	selection, err := sourceValidator.FreezeSelection(context.Background(), SourceSelectionRequest{
-		RepositoryID: repositoryID, RecoveryPointID: pointID, CatalogGenerationID: generationID,
-		AssetRefs: selectedRefs, MaxItems: len(selectedRefs),
-	})
+	selectionRequest := SourceSelectionRequest{RepositoryID: repositoryID, RecoveryPointID: pointID, CatalogGenerationID: generationID, AssetRefs: selectedRefs, MaxItems: len(selectedRefs)}
+	if options.withDirectory || len(options.composedEntries) > 0 {
+		selectionRequest.TargetMode = TargetModeIsolated
+	}
+	selection, err := sourceValidator.FreezeSelection(context.Background(), selectionRequest)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -951,7 +986,7 @@ func newAuthorizationReceiptServiceFixtureOnDBWithOptions(
 		selectedEntry := entriesByID[ref.EntryID]
 		item := model.BackupAssetRecoveryPlanItem{ID: strings.Repeat(fmt.Sprintf("%x", ordinal+2), 32), PlanID: plan.ID, Ordinal: ordinal,
 			RecoveryPointID: pointID, CatalogGenerationID: plan.CatalogGenerationID,
-			EntryID: ref.EntryID, EntryType: "file", RelativePathDigest: publication.RecoveryPlanItemPathDigest(
+			EntryID: ref.EntryID, EntryType: selectedEntry.EntryType, RelativePathDigest: publication.RecoveryPlanItemPathDigest(
 				repositoryID, pointID, generationID, ref.EntryID, selectedEntry.NormalizedPath,
 			), CreatedAt: now}
 		if err := db.Create(&item).Error; err != nil {

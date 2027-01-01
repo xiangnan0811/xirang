@@ -746,12 +746,13 @@ func (runtime *managedProcessingRuntime) currentMalwareEvidence(
 	profile capabilityspec.Profile,
 	pipeline string,
 ) (processingMalwareEvidence, bool, error) {
-	return runtime.malwareEvidenceFor(ctx, asset, profile, pipeline, "", "")
+	return runtime.malwareEvidenceFor(ctx, asset, profile, pipeline, "", "", nil)
 }
 
-func (runtime *managedProcessingRuntime) malwareEvidenceFor(ctx context.Context, asset content.AuthorizedAsset, profile capabilityspec.Profile, pipeline, jobID, attemptID string) (processingMalwareEvidence, bool, error) {
+func (runtime *managedProcessingRuntime) malwareEvidenceFor(ctx context.Context, asset content.AuthorizedAsset, profile capabilityspec.Profile, pipeline, jobID, attemptID string, scan *recoveryScanBinding) (processingMalwareEvidence, bool, error) {
 	var rows []processingMalwareEvidence
 	base := runtime.db.WithContext(ctx).Table("backup_asset_processing_jobs AS jobs")
+	base, policy := scan.restrictEvidence(base)
 	if jobID != "" {
 		base = base.Where("jobs.id = ? AND attempts.id = ?", jobID, attemptID)
 	}
@@ -774,7 +775,7 @@ func (runtime *managedProcessingRuntime) malwareEvidenceFor(ctx context.Context,
 			asset.Ref.RecoveryPointID, asset.CatalogGenerationID, asset.Ref.EntryID,
 			asset.SourceFingerprint, asset.EntryFingerprint, asset.ProviderCapabilityRevision,
 			profile.Capability, profile.CapabilitySchema, pipeline, profile.OutputProfile,
-			processingSecurityPolicyRevision, processing.ProcessingSucceeded, false, "succeeded", false).
+			policy, processing.ProcessingSucceeded, false, "succeeded", false).
 		Where(`artifact_sets.recovery_point_id = ? AND artifact_sets.catalog_generation_id = ?
 				AND artifact_sets.entry_id = ? AND artifact_sets.source_fingerprint = ?
 				AND artifact_sets.security_policy_revision = ? AND artifact_sets.state = ?
@@ -784,7 +785,7 @@ func (runtime *managedProcessingRuntime) malwareEvidenceFor(ctx context.Context,
 			AND artifacts.completeness = ? AND artifacts.plaintext_size > 0
 			AND artifacts.plaintext_size <= ?`,
 			asset.Ref.RecoveryPointID, asset.CatalogGenerationID, asset.Ref.EntryID,
-			asset.SourceFingerprint, processingSecurityPolicyRevision,
+			asset.SourceFingerprint, policy,
 			"active", processing.ArtifactComplete, 1, false, 0,
 			processing.ArtifactRoleMetadata, "application/json", processing.ArtifactComplete,
 			malwareResultMaxBytes).
@@ -814,9 +815,13 @@ func (runtime *managedProcessingRuntime) requestMalwareContinuation(
 	if err != nil {
 		return err
 	}
+	return runtime.enqueueMalwareContinuation(ctx, descriptor)
+}
+
+func (runtime *managedProcessingRuntime) enqueueMalwareContinuation(ctx context.Context, descriptor processing.WorkDescriptorV1) error {
 	digest := sha256.Sum256([]byte("xirang.processing.malware-continuation.v1\x00" +
-		asset.Ref.RecoveryPointID + "\x00" + asset.Ref.EntryID))
-	_, err = runtime.malwareWork.RequestWork(ctx, processing.WorkRequest{
+		descriptor.Source.RecoveryPointID + "\x00" + descriptor.Source.EntryID))
+	_, err := runtime.malwareWork.RequestWork(ctx, processing.WorkRequest{
 		Descriptor: descriptor,
 		Interest: processing.InterestRequest{
 			OwnerKind: processing.InterestSystem, OwnerKey: "malware:" + hex.EncodeToString(digest[:]),
@@ -870,13 +875,21 @@ func (runtime *managedProcessingRuntime) guidedMalwareAdmission(ctx context.Cont
 	if asset.Size > profile.Limits.MaxInputBytes {
 		return false, recovery.ErrGuidedScanLimit
 	}
-	requester, ok := runtime.malwareWork.(processingMalwareWorkOnceRequester)
-	if !ok {
-		return false, managedRecoveryEligibilityUnavailable()
-	}
 	descriptor, err := malwareWorkDescriptor(asset, profile, pipeline)
 	if err != nil {
 		return false, managedRecoveryEligibilityDependencyError(ctx, err)
+	}
+	pending, err := runtime.requestGuidedScan(ctx, descriptor, ownerKey)
+	if err == nil && !pending {
+		_, err = runtime.recoverySecurityObservation(ctx, asset)
+	}
+	return pending, err
+}
+
+func (runtime *managedProcessingRuntime) requestGuidedScan(ctx context.Context, descriptor processing.WorkDescriptorV1, ownerKey string) (bool, error) {
+	requester, ok := runtime.malwareWork.(processingMalwareWorkOnceRequester)
+	if !ok {
+		return false, managedRecoveryEligibilityUnavailable()
 	}
 	result, err := requester.RequestWorkOnce(ctx, processing.WorkRequest{
 		Descriptor: descriptor,
@@ -892,8 +905,8 @@ func (runtime *managedProcessingRuntime) guidedMalwareAdmission(ctx context.Cont
 		processing.ProcessingValidating, processing.ProcessingRetryWait:
 		return true, nil
 	case processing.ProcessingSucceeded:
-		_, err = runtime.recoverySecurityObservation(ctx, asset)
-		return false, err
+		// The caller still has to read and verify the exact artifact.
+		return false, nil
 	case processing.ProcessingFailed:
 		return false, recovery.ErrGuidedScanFailed
 	default:

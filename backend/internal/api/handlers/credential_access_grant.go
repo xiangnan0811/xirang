@@ -687,7 +687,7 @@ func (h *CredentialAccessGrantHandler) authorizeTaskGrantTargets(c *gin.Context,
 		return false
 	}
 	tasks := make([]model.Task, 0, len(taskIDs))
-	if err := h.db.WithContext(c.Request.Context()).Select("id", "node_id").Where("id IN ?", taskIDs).Find(&tasks).Error; err != nil {
+	if err := h.db.WithContext(c.Request.Context()).Select("id", "node_id", "executor_type", "backup_sources_json").Where("id IN ?", taskIDs).Find(&tasks).Error; err != nil {
 		respondInternalError(c, err)
 		return false
 	}
@@ -697,15 +697,20 @@ func (h *CredentialAccessGrantHandler) authorizeTaskGrantTargets(c *gin.Context,
 	}
 	nodeIDs := make([]uint, 0, len(tasks))
 	for _, taskEntity := range tasks {
-		nodeIDs = append(nodeIDs, taskEntity.NodeID)
+		ids, err := model.TaskNodeIDs(taskEntity)
+		if err != nil {
+			respondForbidden(c, "无权访问该任务")
+			return false
+		}
+		nodeIDs = append(nodeIDs, ids...)
 	}
 	allowedNodes, err := authorizeNodeOwnershipSet(c, h.db, nodeIDs)
 	if err != nil {
 		respondInternalError(c, err)
 		return false
 	}
-	for _, taskEntity := range tasks {
-		if _, ok := allowedNodes[taskEntity.NodeID]; !ok {
+	for _, nodeID := range nodeIDs {
+		if _, ok := allowedNodes[nodeID]; !ok {
 			respondForbidden(c, "无权访问该任务")
 			return false
 		}

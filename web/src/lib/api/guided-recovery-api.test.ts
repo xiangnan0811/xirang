@@ -4,12 +4,13 @@ import { describe, expect, it } from "vitest";
 import { server } from "@/test/mocks/server";
 
 import { ApiError, isStepUpRequiredError, type RequestOptions } from "./core";
+import type { RecoveryPlan } from "./backup-recovery-api";
+import { guidedAbsoluteDestinationProblem, isGuidedDestination } from "./guided-destination";
 import {
   createGuidedRecoveryApi,
-  guidedAbsoluteDestinationProblem,
-  isGuidedDestination,
   mapGuidedDelivery,
   mapGuidedLaunchOptions,
+  readGuidedPreflight,
   type GuidedIntentInput,
 } from "./guided-recovery-api";
 
@@ -115,12 +116,17 @@ describe("guided launch options", () => {
       .toEqual({ status: "available", value: { status: "unrecognized" } });
     expect(mapGuidedLaunchOptions({ schema_version: 1, status: "unsupported" }))
       .toEqual({ status: "available", value: { status: "unsupported", method: null } });
+    expect(mapGuidedLaunchOptions({ schema_version: 1, status: "supported", method: "postgres_cluster" }))
+      .toEqual({ status: "available", value: { status: "supported", method: "postgres_cluster" } });
     expect(mapGuidedLaunchOptions({ schema_version: 1, status: "unsupported", method: "docker_compose" }))
       .toEqual({ status: "available", value: { status: "unsupported", method: "docker_compose" } });
     for (const raw of [
       { schema_version: 1, status: "supported" },
+      { schema_version: 1, status: "unsupported", method: "postgres_cluster" },
       { schema_version: 1, status: "unrecognized", method: "docker_compose" },
+      { schema_version: 1, status: "unrecognized", method: "postgres_cluster" },
       { schema_version: 1, status: "supported", method: "podman" },
+      { schema_version: 1, status: "supported", method: "postgres_cluster", reason: "manifest" },
       { schema_version: 1, status: "maybe" },
       { schema_version: 2, status: "unrecognized" },
       { schema_version: 1, status: "supported", method: "docker_compose", reason: "manifest" },
@@ -338,6 +344,72 @@ describe("guided intent and start", () => {
     expect(calls).toHaveLength(0);
   });
 
+  it("sends database_scope identically on Intent and Start for compose starts and omits it by default", async () => {
+    const intentCalls = serve("post", `/recovery-plans/${planId}/guided-intent`,
+      () => ok({ schema_version: 1, intent_digest: intentDigest }));
+    const startCalls = serve("post", `/recovery-plans/${planId}/guided-start`,
+      () => ok({ schema_version: 1, plan_id: planId, job_id: jobId, replay: false }, 201));
+    const api = createGuidedRecoveryApi();
+
+    for (const databaseScope of ["database", "cluster"] as const) {
+      await api.requestIntent(token, { ...intentInput, management: "compose", databaseScope });
+      await api.start(token, { ...intentInput, management: "compose", databaseScope, proof });
+    }
+    await api.requestIntent(token, { ...intentInput, management: "compose" });
+
+    expect(intentCalls[0].body).toMatchObject({ management: "compose", database_scope: "database" });
+    expect(startCalls[0].body).toEqual(intentCalls[0].body);
+    expect(intentCalls[1].body).toMatchObject({ management: "compose", database_scope: "cluster" });
+    expect(startCalls[1].body).toEqual(intentCalls[1].body);
+    expect(intentCalls[2].body).not.toHaveProperty("database_scope");
+  });
+
+  it("sends legacy cluster import identically on Intent and Start without starting or setting management", async () => {
+    const intentCalls = serve("post", `/recovery-plans/${planId}/guided-intent`,
+      () => ok({ schema_version: 1, intent_digest: intentDigest }));
+    const startCalls = serve("post", `/recovery-plans/${planId}/guided-start`,
+      () => ok({ schema_version: 1, plan_id: planId, job_id: jobId, replay: false }, 201));
+    const api = createGuidedRecoveryApi();
+
+    const clusterOnly = { ...intentInput, startAfterRestore: false, databaseScope: "cluster" as const };
+    await api.requestIntent(token, clusterOnly);
+    await api.start(token, { ...clusterOnly, proof });
+
+    expect(intentCalls[0].body).toEqual({
+      schema_version: 1,
+      expected_plan_revision: intentInput.expectedPlanRevision,
+      preflight_id: preflightId,
+      destination: intentInput.destination,
+      start_after_restore: false,
+      database_scope: "cluster",
+    });
+    expect(intentCalls[0].body).not.toHaveProperty("management");
+    expect(startCalls[0].body).toEqual(intentCalls[0].body);
+  });
+
+  it("rejects invalid databaseScope, startAfterRestore and management combinations", async () => {
+    const intentCalls = serve("post", `/recovery-plans/${planId}/guided-intent`, () => ok({}));
+    const startCalls = serve("post", `/recovery-plans/${planId}/guided-start`, () => ok({}));
+    const api = createGuidedRecoveryApi();
+    for (const bad of [
+      { ...intentInput, databaseScope: "database" as const },
+      { ...intentInput, databaseScope: "cluster" as const },
+      { ...intentInput, management: "engine" as const, databaseScope: "database" as const },
+      { ...intentInput, management: "engine" as const, databaseScope: "cluster" as const },
+      { ...intentInput, startAfterRestore: false, databaseScope: "database" as const },
+      { ...intentInput, startAfterRestore: false, management: "engine" as const, databaseScope: "cluster" as const },
+      { ...intentInput, startAfterRestore: false, management: "compose" as const, databaseScope: "cluster" as const },
+      { ...intentInput, startAfterRestore: false, management: "compose" as const, databaseScope: "database" as const },
+      { ...intentInput, management: "compose" as const, databaseScope: "schema" as never },
+      { ...intentInput, startAfterRestore: false, databaseScope: "schema" as never },
+    ]) {
+      await expect(api.requestIntent(token, bad)).rejects.toThrow("invalid guided recovery request");
+      await expect(api.start(token, { ...bad, proof })).rejects.toThrow("invalid guided recovery request");
+    }
+    expect(intentCalls).toHaveLength(0);
+    expect(startCalls).toHaveLength(0);
+  });
+
   it("binds Start to the identical body and key as Intent and sends the proof only on Start", async () => {
     const intentCalls = serve("post", `/recovery-plans/${planId}/guided-intent`,
       () => ok({ schema_version: 1, intent_digest: intentDigest }));
@@ -550,13 +622,150 @@ describe("guided delivery", () => {
     await expect(createGuidedRecoveryApi().getDelivery(token, jobId)).resolves.toEqual({
       status: "available",
       value: {
-        jobId, phase: "checking", filesPublished: true, startRequested: true,
+        jobId, phase: "checking", filesPublished: true,
+        databaseStatus: null, businessStatus: "unverified", fidelityLimited: false,
+        startRequested: true,
         destination: "restored/uptime-kuma", absoluteDestination: null, failureCode: null, progress: null,
         finishedAt: null, stoppedStage: null, appStarted: null, management: null, lastCheck: null, guidedReadiness: null,
         recheckAvailable: false,
       },
     });
     expect(calls).toHaveLength(1);
+  });
+
+  it("keeps the safe reason when database role dependencies block an import", () => {
+    const receipt = mapGuidedDelivery(rawDelivery({
+      phase: "failed", failure_code: "launch_failed", database_status: "failed", database_reason: "pg_role_blocked",
+    }), jobId);
+    expect(receipt).toMatchObject({ status: "available", value: { databaseReason: "pg_role_blocked" } });
+  });
+
+  it("maps deduplicated 64-char lowercase database_container_ids for historical whole-package and failed-launch receipts", () => {
+    const pgId = "a".repeat(64);
+    const pgId2 = "b".repeat(64);
+
+    const historical = mapGuidedDelivery(rawDelivery({
+      phase: "succeeded",
+      files_published: true,
+      start_requested: false,
+      database_status: "imported",
+      database_container_ids: [pgId],
+    }), jobId);
+    expect(historical.status === "available" && historical.value).toMatchObject({
+      startRequested: false,
+      management: null,
+      databaseStatus: "imported",
+      databaseContainerIds: [pgId],
+    });
+
+    const launchFailed = mapGuidedDelivery(rawDelivery({
+      phase: "failed",
+      failure_code: "launch_failed",
+      files_published: true,
+      start_requested: true,
+      app_started: false,
+      database_status: "imported",
+      database_container_ids: [pgId, pgId2],
+    }), jobId);
+    expect(launchFailed.status === "available" && launchFailed.value).toMatchObject({
+      databaseStatus: "imported",
+      databaseContainerIds: [pgId, pgId2],
+    });
+
+    const empty = mapGuidedDelivery(rawDelivery({
+      phase: "succeeded",
+      files_published: true,
+      database_status: "imported",
+      database_container_ids: [],
+    }), jobId);
+    expect(empty.status).toBe("available");
+    expect(empty.status === "available" && empty.value.databaseContainerIds).toBeUndefined();
+  });
+
+  it.each([
+    ["a null database_container_ids", { database_status: "imported", database_container_ids: null }],
+    ["a non-array database_container_ids", { database_status: "imported", database_container_ids: "a".repeat(64) }],
+    ["a short database container id", { database_status: "imported", database_container_ids: ["a".repeat(12)] }],
+    ["an uppercase database container id", { database_status: "imported", database_container_ids: ["A".repeat(64)] }],
+    ["a non-hex database container id", { database_status: "imported", database_container_ids: [`${"a".repeat(63)};`] }],
+    ["duplicate database container ids", { database_status: "imported", database_container_ids: ["a".repeat(64), "a".repeat(64)] }],
+    ["more than 128 database container ids", {
+      database_status: "imported",
+      database_container_ids: Array.from({ length: 129 }, (_, index) => index.toString(16).padStart(64, "0")),
+    }],
+    ["database_container_ids without database_status=imported", {
+      phase: "failed", failure_code: "launch_failed", database_status: "failed", database_container_ids: ["a".repeat(64)],
+    }],
+    ["database_container_ids when database_status is unknown", {
+      phase: "unknown", failure_code: "dispatch_unknown", database_status: "unknown", database_container_ids: ["a".repeat(64)],
+    }],
+    ["database_container_ids without published files", {
+      phase: "failed", failure_code: "conflict", files_published: false, database_status: "failed", database_container_ids: ["a".repeat(64)],
+    }],
+  ])("rejects %s", (_label, overrides) => {
+    expect(mapGuidedDelivery(rawDelivery(overrides), jobId))
+      .toEqual({ status: "unavailable", reason: "invalid_product" });
+  });
+
+  it.each(["published", "succeeded"] as const)(
+    "accepts database_status=imported in phase=%s when files are published and start is not requested",
+    (phase) => {
+      const product = mapGuidedDelivery(rawDelivery({
+        phase,
+        files_published: true,
+        start_requested: false,
+        database_status: "imported",
+        business_status: "unverified",
+      }), jobId);
+      expect(product.status === "available" && product.value).toMatchObject({
+        phase,
+        filesPublished: true,
+        startRequested: false,
+        appStarted: null,
+        databaseStatus: "imported",
+        businessStatus: "unverified",
+      });
+    },
+  );
+
+  it.each(["not_requested", "pending", "imported", "failed", "unknown"] as const)(
+    "maps database_status=%s, business_status=unverified and fidelity_limited strictly",
+    (databaseStatus) => {
+      const product = mapGuidedDelivery(rawDelivery({
+        phase: databaseStatus === "failed" ? "failed" : "checking",
+        ...(databaseStatus === "failed" ? { failure_code: "launch_failed" } : {}),
+        database_status: databaseStatus,
+        business_status: "unverified",
+        fidelity_limited: true,
+      }), jobId);
+      expect(product.status === "available" && product.value).toMatchObject({
+        databaseStatus, businessStatus: "unverified", fidelityLimited: true,
+      });
+    },
+  );
+
+  it.each([
+    ["an unknown database_status", { database_status: "completed" }],
+    ["an unrecognized database reason", { database_reason: "raw_role" }],
+    ["a null database_status", { database_status: null }],
+    ["imported without delivered files", { phase: "failed", failure_code: "conflict", files_published: false, database_status: "imported" }],
+    ["imported without delivered files or start", {
+      phase: "failed", failure_code: "conflict", files_published: false, start_requested: false, database_status: "imported",
+    }],
+    ["imported without start claiming app started", {
+      phase: "succeeded", files_published: true, start_requested: false, app_started: true, database_status: "imported",
+    }],
+    ["imported without start while checking", {
+      phase: "checking", files_published: true, start_requested: false, database_status: "imported",
+    }],
+    ["a verified business_status", { business_status: "verified" }],
+    ["a null business_status", { business_status: null }],
+    ["a string fidelity_limited", { fidelity_limited: "true" }],
+    ["a null fidelity_limited", { fidelity_limited: null }],
+    ["fidelity_limited without delivered files", { phase: "awaiting_files", files_published: false, fidelity_limited: true }],
+  ])("rejects %s", (_label, overrides) => {
+    expect(mapGuidedDelivery(rawDelivery(overrides), jobId))
+      .toEqual({ status: "unavailable", reason: "invalid_product" });
   });
 
   it("maps the current readiness of a finished, started restore", () => {
@@ -662,6 +871,20 @@ describe("guided delivery", () => {
       itemIndex: 3, itemBytes: 4_000_000, transferredBytes: 1_250_000, bytesPerSecond: 52_000, sshConnectMs: 1_840,
       networkIssue: "slow_connection", heartbeatAt: null, verifiedBytes: null, operation: null, checks: null, events: [],
     });
+    expect(product.status === "available" && product.value.progress !== null &&
+      Object.hasOwn(product.value.progress, "transferConfirmedBytes")).toBe(false);
+
+    const zeroConfirmed = mapGuidedDelivery(rawDelivery({
+      phase: "awaiting_files", files_published: false,
+      progress: { ...rawProgress, transfer_confirmed_bytes: 0 },
+    }), jobId);
+    expect(zeroConfirmed.status === "available" && zeroConfirmed.value.progress?.transferConfirmedBytes).toBe(0);
+
+    const nonZeroConfirmed = mapGuidedDelivery(rawDelivery({
+      phase: "awaiting_files", files_published: false,
+      progress: { ...rawProgress, transfer_confirmed_bytes: 2_500_000 },
+    }), jobId);
+    expect(nonZeroConfirmed.status === "available" && nonZeroConfirmed.value.progress?.transferConfirmedBytes).toBe(2_500_000);
   });
 
   it("maps the settlement evidence, management detail and last check of a finished restore", () => {
@@ -756,6 +979,7 @@ describe("guided delivery", () => {
     ["an update before the start", { updated_at: "2026-12-12T07:00:00Z" }],
     ["a zero item index", { item_index: 0 }],
     ["a negative rate", { bytes_per_second: -1 }],
+    ["a negative confirmed transfer count", { transfer_confirmed_bytes: -1 }],
     ["a fractional connect time", { ssh_connect_ms: 12.5 }],
     ["more uploaded than the item", { transferred_bytes: 4_000_001 }],
     ["an unknown network issue", { network_issue: "packet_loss" }],
@@ -777,5 +1001,338 @@ describe("guided delivery", () => {
     await expect(createGuidedRecoveryApi().getDelivery(token, jobId, controller.signal))
       .rejects.toMatchObject({ name: "AbortError" });
     expect(calls).toHaveLength(0);
+  });
+});
+
+describe("split database target guided flow", () => {
+  const databaseTarget = { targetNodeId: 12, absoluteDestination: "/srv/app-db" };
+  const splitInput = {
+    ...source,
+    targetNodeId: 9,
+    absoluteDestination: "/srv/app",
+    databaseTarget,
+    idempotencyKey,
+  };
+  const splitPlanWire = (overrides: Record<string, unknown> = {}) => rawPlan({
+    target_root_id: "guided-5f1c2a",
+    absolute_destination: "/srv/app",
+    database_target_node_id: 12,
+    database_absolute_destination: "/srv/app-db",
+    ...overrides,
+  });
+  const splitPlanModel = (overrides: Partial<RecoveryPlan> = {}): RecoveryPlan => ({
+    id: planId,
+    state: "preflight_ready",
+    revision: "1",
+    repositoryId,
+    recoveryPointId,
+    targetMode: "isolated",
+    targetNodeId: 9,
+    targetRootId: "guided-5f1c2a",
+    absoluteDestination: "/srv/app",
+    databaseTarget,
+    conflictPolicy: "fail_on_conflict",
+    securityDecision: "allow_clean",
+    estimatedItems: 3,
+    estimatedBytes: 2048,
+    createdAt: "2026-12-07T01:00:00.000Z",
+    updatedAt: "2026-12-07T01:00:00.000Z",
+    ...overrides,
+  });
+  const splitDeliveryWire = (overrides: Record<string, unknown> = {}) => rawDelivery({
+    phase: "succeeded",
+    files_published: true,
+    start_requested: true,
+    app_started: true,
+    database_status: "imported",
+    database_target_node_id: 12,
+    database_absolute_destination: "/srv/app-db",
+    database_files_published: true,
+    database_phase: "succeeded",
+    database_connection_verified: true,
+    ...overrides,
+  });
+
+  it("sends database_target only on createPlan and validates matching X/Y on response", async () => {
+    const calls = serve("post", "/recovery-plans/guided", () => ok(splitPlanWire(), 201));
+    const intentCalls = serve("post", `/recovery-plans/${planId}/guided-intent`,
+      () => ok({ schema_version: 1, intent_digest: intentDigest }));
+    const startCalls = serve("post", `/recovery-plans/${planId}/guided-start`,
+      () => ok({ schema_version: 1, plan_id: planId, job_id: jobId, replay: false }, 201));
+    const api = createGuidedRecoveryApi();
+
+    const created = await api.createPlan(token, splitInput);
+    expect(created).toEqual({
+      status: "available",
+      value: expect.objectContaining({ targetNodeId: 9, absoluteDestination: "/srv/app", databaseTarget }),
+    });
+    expect(calls[0].body).toEqual({
+      schema_version: 1,
+      repository_id: repositoryId,
+      recovery_point_id: recoveryPointId,
+      catalog_generation_id: catalogGenerationId,
+      target_node_id: 9,
+      absolute_destination: "/srv/app",
+      database_target: {
+        target_node_id: 12,
+        absolute_destination: "/srv/app-db",
+      },
+    });
+
+    await api.requestIntent(token, { ...intentInput, management: "compose", databaseScope: "database" });
+    await api.start(token, { ...intentInput, management: "compose", databaseScope: "database", proof });
+    expect(intentCalls[0].body).not.toHaveProperty("database_target");
+    expect(startCalls[0].body).not.toHaveProperty("database_target");
+  });
+
+  it("rejects split createPlan with entryIds, non-absolute X, same X/Y node, or invalid Y before sending", async () => {
+    const calls = serve("post", "/recovery-plans/guided", () => ok(splitPlanWire(), 201));
+    const api = createGuidedRecoveryApi();
+    for (const invalid of [
+      { ...splitInput, entryIds: [entryId] },
+      { ...source, targetNodeId: 9, targetRootId: "restore-root", databaseTarget, idempotencyKey },
+      { ...splitInput, databaseTarget: { targetNodeId: 9, absoluteDestination: "/srv/app-db" } },
+      { ...splitInput, databaseTarget: { targetNodeId: 0, absoluteDestination: "/srv/app-db" } },
+      { ...splitInput, databaseTarget: { targetNodeId: 12, absoluteDestination: "srv/app-db" } },
+      { ...splitInput, databaseTarget: { targetNodeId: 12, absoluteDestination: "/srv/jobs" } },
+    ]) {
+      await expect(api.createPlan(token, invalid as never)).rejects.toThrow("invalid guided recovery request");
+    }
+    expect(calls).toHaveLength(0);
+  });
+
+  it.each([
+    ["missing Y fields on split create", splitInput, rawPlan({ target_root_id: "guided-5f1c2a" })],
+    ["missing X absolute_destination on split create", splitInput, (() => {
+      const wire = splitPlanWire();
+      delete (wire as Record<string, unknown>).absolute_destination;
+      return wire;
+    })()],
+    ["mismatched X absolute_destination on split create", splitInput, splitPlanWire({ absolute_destination: "/srv/other-app" })],
+    ["half-pair Y on split create", splitInput, rawPlan({ target_root_id: "guided-5f1c2a", database_target_node_id: 12 })],
+    ["mismatched Y node", splitInput, splitPlanWire({ database_target_node_id: 13 })],
+    ["mismatched Y path", splitInput, splitPlanWire({ database_absolute_destination: "/srv/other-db" })],
+    ["mismatched X node", splitInput, splitPlanWire({ target_node_id: 10 })],
+    [
+      "unexpected Y on single-node create",
+      { ...source, targetNodeId: 9, absoluteDestination: "/srv/app", idempotencyKey },
+      splitPlanWire(),
+    ],
+    [
+      "unexpected X absolute_destination on single-node create",
+      { ...source, targetNodeId: 9, absoluteDestination: "/srv/app", idempotencyKey },
+      rawPlan({ target_root_id: "guided-5f1c2a", absolute_destination: "/srv/app" }),
+    ],
+  ])("treats %s as unavailable", async (_label, input, response) => {
+    serve("post", "/recovery-plans/guided", () => ok(response, 201));
+    await expect(createGuidedRecoveryApi().createPlan(token, input as never))
+      .resolves.toEqual({ status: "unavailable", reason: "invalid_product" });
+  });
+
+  it("validates guided-preflight Y fields strictly against the plan", async () => {
+    const controller = new AbortController();
+    const basePreflight = {
+      schema_version: 1,
+      plan_id: planId,
+      plan_revision: "1",
+      status: "ready",
+      preflight_id: preflightId,
+      remaining_ms: 60_000,
+    };
+
+    const { preflight_id: _preflightId, ...expiredBase } = basePreflight;
+    const matchingResponses = [
+      { ...basePreflight, absolute_destination: "/srv/app", database_target_node_id: 12, database_absolute_destination: "/srv/app-db" },
+      { ...expiredBase, status: "expired", remaining_ms: 0, absolute_destination: "/srv/app", database_target_node_id: 12, database_absolute_destination: "/srv/app-db" },
+      basePreflight,
+    ];
+    let index = 0;
+    serve("get", `/recovery-plans/${planId}/guided-preflight`, () => ok(matchingResponses[index++]));
+
+    await expect(readGuidedPreflight(token, splitPlanModel(), controller.signal))
+      .resolves.toMatchObject({ status: "ready", preflightId });
+    await expect(readGuidedPreflight(token, splitPlanModel(), controller.signal))
+      .resolves.toEqual({ status: "expired" });
+    await expect(readGuidedPreflight(token, splitPlanModel({ absoluteDestination: undefined, databaseTarget: undefined }), controller.signal))
+      .resolves.toMatchObject({ status: "ready", preflightId });
+
+    for (const bad of [
+      basePreflight,
+      { ...basePreflight, database_target_node_id: 12 },
+      { ...basePreflight, database_target_node_id: 12, database_absolute_destination: "/srv/app-db" },
+      { ...basePreflight, absolute_destination: "/srv/other-app", database_target_node_id: 12, database_absolute_destination: "/srv/app-db" },
+      { ...basePreflight, absolute_destination: "/srv/app", database_target_node_id: 13, database_absolute_destination: "/srv/app-db" },
+      { ...basePreflight, absolute_destination: "/srv/app", database_target_node_id: 12, database_absolute_destination: "/srv/other-db" },
+      { ...basePreflight, absolute_destination: "/srv/app", database_target_node_id: 9, database_absolute_destination: "/srv/app-db" },
+    ]) {
+      serve("get", `/recovery-plans/${planId}/guided-preflight`, () => ok(bad));
+      await expect(readGuidedPreflight(token, splitPlanModel(), controller.signal)).resolves.toBeNull();
+    }
+
+    serve("get", `/recovery-plans/${planId}/guided-preflight`, () =>
+      ok({ ...basePreflight, absolute_destination: "/srv/app", database_target_node_id: 12, database_absolute_destination: "/srv/app-db" }));
+    await expect(readGuidedPreflight(token, splitPlanModel({ absoluteDestination: undefined, databaseTarget: undefined }), controller.signal))
+      .resolves.toBeNull();
+    serve("get", `/recovery-plans/${planId}/guided-preflight`, () =>
+      ok({ ...basePreflight, absolute_destination: "/srv/app" }));
+    await expect(readGuidedPreflight(token, splitPlanModel({ absoluteDestination: undefined, databaseTarget: undefined }), controller.signal))
+      .resolves.toBeNull();
+  });
+
+  it.each([
+    { phase: "awaiting_files", database_phase: "awaiting_files", database_status: "pending" },
+    { phase: "failed", database_phase: "failed", database_status: "failed", failure_code: "launch_failed" },
+    { phase: "unknown", database_phase: "unknown", database_status: "unknown", failure_code: "dispatch_unknown" },
+  ])("accepts explicit full fidelity before publication during $phase but rejects a contradictory limitation", (outcome) => {
+    const wire = splitDeliveryWire({
+      ...outcome, files_published: false, database_files_published: false, database_connection_verified: false,
+      app_started: false, business_status: "unverified", fidelity_limited: false, recheck_available: false,
+    });
+    expect(mapGuidedDelivery(wire, jobId)).toMatchObject({
+      status: "available", value: { phase: outcome.phase, filesPublished: false, databaseFilesPublished: false,
+        fidelityLimited: false, databasePhase: outcome.database_phase, databaseStatus: outcome.database_status },
+    });
+    expect(mapGuidedDelivery({ ...wire, fidelity_limited: true }, jobId)).toEqual({ status: "unavailable", reason: "invalid_product" });
+  });
+
+  it.each([false, true])("retains the fidelity of Y when only the database files are published (%s)", (limited) => {
+    const wire = splitDeliveryWire({
+      phase: "awaiting_files", files_published: false, database_files_published: true, database_phase: "published",
+      database_status: "pending", database_connection_verified: false, app_started: null, fidelity_limited: limited,
+    });
+    expect(mapGuidedDelivery(wire, jobId)).toMatchObject({ status: "available", value: {
+      filesPublished: false, databaseFilesPublished: true, databaseStatus: "pending", fidelityLimited: limited,
+    } });
+  });
+
+  it("maps complete split deliveries, preserves false booleans, and allows Y imported while X is unpublished", () => {
+    const pgId = "a".repeat(64);
+    const succeeded = mapGuidedDelivery(splitDeliveryWire({ database_container_ids: [pgId] }), jobId);
+    expect(succeeded).toEqual({
+      status: "available",
+      value: expect.objectContaining({
+        phase: "succeeded",
+        filesPublished: true,
+        databaseTarget,
+        databaseFilesPublished: true,
+        databasePhase: "succeeded",
+        databaseConnectionVerified: true,
+        databaseStatus: "imported",
+        databaseContainerIds: [pgId],
+        appStarted: true,
+      }),
+    });
+
+    const awaiting = mapGuidedDelivery(splitDeliveryWire({
+      phase: "awaiting_files",
+      files_published: false,
+      app_started: null,
+      database_status: "pending",
+      database_files_published: false,
+      database_phase: "awaiting_files",
+      database_connection_verified: false,
+    }), jobId);
+    expect(awaiting.status === "available" && awaiting.value).toMatchObject({
+      databaseFilesPublished: false,
+      databasePhase: "awaiting_files",
+      databaseConnectionVerified: false,
+    });
+
+    const yImportedXUnpublished = mapGuidedDelivery(splitDeliveryWire({
+      phase: "failed",
+      failure_code: "conflict",
+      files_published: false,
+      app_started: false,
+      fidelity_limited: true,
+      database_status: "imported",
+      database_container_ids: [pgId],
+      database_files_published: true,
+      database_phase: "succeeded",
+      database_connection_verified: false,
+    }), jobId);
+    expect(yImportedXUnpublished.status === "available" && yImportedXUnpublished.value).toMatchObject({
+      phase: "failed",
+      filesPublished: false,
+      databaseFilesPublished: true,
+      databasePhase: "succeeded",
+      databaseConnectionVerified: false,
+      databaseStatus: "imported",
+      databaseContainerIds: [pgId],
+      fidelityLimited: true,
+    });
+
+    const singleNode = mapGuidedDelivery(rawDelivery({ phase: "succeeded", database_status: "imported" }), jobId);
+    expect(singleNode.status).toBe("available");
+    if (singleNode.status === "available") {
+      expect(Object.hasOwn(singleNode.value, "databaseTarget")).toBe(false);
+      expect(Object.hasOwn(singleNode.value, "databaseFilesPublished")).toBe(false);
+      expect(Object.hasOwn(singleNode.value, "databasePhase")).toBe(false);
+      expect(Object.hasOwn(singleNode.value, "databaseConnectionVerified")).toBe(false);
+      expect(singleNode.value.fidelityLimited).toBe(false);
+    }
+
+    const rawUnknown = splitDeliveryWire();
+    delete (rawUnknown as Record<string, unknown>).fidelity_limited;
+    expect(mapGuidedDelivery(rawUnknown, jobId)).toMatchObject({
+      status: "available",
+      value: { fidelityLimited: null },
+    });
+    expect(mapGuidedDelivery(splitDeliveryWire({ fidelity_limited: null }), jobId)).toEqual({
+      status: "unavailable",
+      reason: "invalid_product",
+    });
+    expect(mapGuidedDelivery(splitDeliveryWire({ fidelity_limited: undefined }), jobId)).toEqual({
+      status: "unavailable",
+      reason: "invalid_product",
+    });
+
+    const splitExplicitFalse = mapGuidedDelivery(splitDeliveryWire({ fidelity_limited: false }), jobId);
+    expect(splitExplicitFalse).toMatchObject({
+      status: "available",
+      value: { fidelityLimited: false },
+    });
+  });
+
+  it.each([
+    ["missing database_target_node_id", { database_target_node_id: undefined }],
+    ["missing database_absolute_destination", { database_absolute_destination: undefined }],
+    ["missing database_files_published", { database_files_published: undefined }],
+    ["missing database_phase", { database_phase: undefined }],
+    ["missing database_connection_verified", { database_connection_verified: undefined }],
+    ["only database_files_published present", {
+      database_target_node_id: undefined,
+      database_absolute_destination: undefined,
+      database_phase: undefined,
+      database_connection_verified: undefined,
+    }],
+    ["invalid database_phase", { database_phase: "imported" }],
+    ["non-boolean database_files_published", { database_files_published: "true" }],
+    ["non-boolean database_connection_verified", { database_connection_verified: null }],
+    ["fake X success without connection verification", { database_connection_verified: false, app_started: false }],
+    ["fake X success with database_phase=published", { database_phase: "published" }],
+    ["fake X success with database_status=pending", { database_status: "pending" }],
+    ["fake X success with database_files_published=false", { database_files_published: false, database_phase: "awaiting_files" }],
+    ["database_phase=succeeded without imported status", {
+      phase: "failed", failure_code: "launch_failed", app_started: false, database_status: "pending", database_connection_verified: false,
+    }],
+    ["database_connection_verified=true without imported status", {
+      phase: "checking", app_started: null, database_status: "pending", database_phase: "published",
+    }],
+    ["app_started=true without verified connection", {
+      phase: "failed", failure_code: "launch_failed", app_started: true, database_connection_verified: false,
+    }],
+    ["app_started=true without imported database", {
+      phase: "failed", failure_code: "launch_failed", app_started: true, database_status: "pending",
+    }],
+    ["database_container_ids without Y files published", {
+      phase: "failed", failure_code: "conflict", files_published: true, database_files_published: false,
+      database_phase: "awaiting_files", database_connection_verified: false, database_container_ids: ["a".repeat(64)],
+    }],
+  ])("rejects split delivery with %s", (_label, overrides) => {
+    const raw: Record<string, unknown> = splitDeliveryWire(overrides);
+    for (const [key, val] of Object.entries(overrides)) {
+      if (val === undefined) delete raw[key];
+    }
+    expect(mapGuidedDelivery(raw, jobId)).toEqual({ status: "unavailable", reason: "invalid_product" });
   });
 });

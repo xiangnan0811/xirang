@@ -89,6 +89,11 @@ func (s *ArchiveService) Archive(ctx context.Context, taskID uint) (ArchiveResul
 		if lookup.RowsAffected == 0 {
 			return ErrTaskArchiveNotFound
 		}
+		if actor := archiveActorFromContext(ctx); actor.Role == "operator" {
+			if err := authorizeOperatorTaskTx(tx, taskEntity, actor.UserID); err != nil {
+				return err
+			}
+		}
 		var dependents []model.Task
 		if err := tx.Where("depends_on_task_id = ?", taskID).Find(&dependents).Error; err != nil {
 			return err

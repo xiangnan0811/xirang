@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -96,7 +97,7 @@ func (coordinator *NodeWriteCoordinator) AdmitDrillTx(
 }
 
 // EnterTaskExecutionTx is the sole executor-entry authority for ordinary and
-// legacy restore TaskRuns. It locks the immutable snapshot node, rechecks the
+// legacy restore TaskRuns. It locks the frozen write nodes, rechecks each
 // Recovery lease, then starts exactly one still-pending run with a CAS.
 func (coordinator *NodeWriteCoordinator) EnterTaskExecutionTx(
 	ctx context.Context,
@@ -124,18 +125,22 @@ func (coordinator *NodeWriteCoordinator) EnterTaskExecutionTx(
 	if result.RowsAffected != 1 || !model.IsTaskRunNodeSnapshotAuthoritative(runSnapshot.NodeIDSnapshot) {
 		return task.ErrNodeWriteStartLost
 	}
-	if err := coordinator.lockNodeBoundary(ctx, tx, runSnapshot.NodeIDSnapshot); err != nil {
-		return err
-	}
-	active, err := coordinator.nodeHasActiveRecoveryLease(ctx, tx, runSnapshot.NodeIDSnapshot)
-	if err != nil {
-		return safeNodeWriteDatabaseError(ctx)
-	}
-	if active {
-		return task.ErrNodeWriteConflict
-	}
 	if runSnapshot.NodeIDSnapshot != expectedNodeID {
 		return task.ErrNodeWriteStartLost
+	}
+	var nodes []uint
+	if err := tx.WithContext(ctx).Model(&model.TaskRunSourceNode{}).
+		Where("run_id = ? AND pause_writers = ? AND node_id <> ?", runID, true, expectedNodeID).
+		Pluck("node_id", &nodes).Error; err != nil {
+		return safeNodeWriteDatabaseError(ctx)
+	}
+	nodes = append(nodes, expectedNodeID)
+	slices.Sort(nodes)
+	if err := coordinator.lockNodeBoundaries(ctx, tx, nodes); err != nil {
+		return err
+	}
+	if err := coordinator.rejectActiveRecoveryLeases(ctx, tx, nodes); err != nil {
+		return err
 	}
 
 	result = tx.WithContext(ctx).Model(&model.TaskRun{}).
@@ -224,6 +229,19 @@ func (coordinator *NodeWriteCoordinator) EnterDrillExecutionTx(
 // job and cleanup lease claims. The caller inserts its holder-specific lease
 // only after this method succeeds and before committing the same transaction.
 func (coordinator *NodeWriteCoordinator) AdmitRecoveryTx(ctx context.Context, tx *gorm.DB, nodeID uint) error {
+	return coordinator.admitRecoveryNodeTx(ctx, tx, nodeID, "")
+}
+
+// ReadmitRecoveryTx is only called while replacing a locked expired lease.
+// The takeover CAS owns expiry of that row, not a competing admission.
+func (coordinator *NodeWriteCoordinator) ReadmitRecoveryTx(ctx context.Context, tx *gorm.DB, nodeID uint, expiredID string) error {
+	if expiredID == "" {
+		return task.ErrNodeWriteUnavailable
+	}
+	return coordinator.admitRecoveryNodeTx(ctx, tx, nodeID, expiredID)
+}
+
+func (coordinator *NodeWriteCoordinator) admitRecoveryNodeTx(ctx context.Context, tx *gorm.DB, nodeID uint, expiredID string) error {
 	if err := coordinator.validateCaller(ctx, tx, nodeID); err != nil {
 		return err
 	}
@@ -231,7 +249,7 @@ func (coordinator *NodeWriteCoordinator) AdmitRecoveryTx(ctx context.Context, tx
 	if err := coordinator.lockNodeBoundary(ctx, tx, nodeID); err != nil {
 		return err
 	}
-	active, err := coordinator.nodeHasActiveRecoveryLease(ctx, tx, nodeID)
+	active, err := coordinator.activeRecoveryLeaseExcept(ctx, tx, nodeID, expiredID)
 	if err != nil {
 		return safeNodeWriteDatabaseError(ctx)
 	}
@@ -240,7 +258,8 @@ func (coordinator *NodeWriteCoordinator) AdmitRecoveryTx(ctx context.Context, tx
 	}
 	var activeTaskRuns int64
 	err = tx.WithContext(ctx).Model(&model.TaskRun{}).
-		Where("node_id_snapshot = ? AND status IN ?", nodeID, model.TaskRunActiveStatuses()).
+		Where("status IN ?", model.TaskRunActiveStatuses()).
+		Where("node_id_snapshot = ? OR id IN (SELECT run_id FROM task_run_source_nodes WHERE node_id = ? AND pause_writers = ?)", nodeID, nodeID, true).
 		Count(&activeTaskRuns).Error
 	if err != nil {
 		return safeNodeWriteDatabaseError(ctx)
@@ -367,10 +386,18 @@ func (coordinator *NodeWriteCoordinator) nodeHasActiveRecoveryLease(
 	tx *gorm.DB,
 	nodeID uint,
 ) (bool, error) {
+	return coordinator.activeRecoveryLeaseExcept(ctx, tx, nodeID, "")
+}
+
+func (coordinator *NodeWriteCoordinator) activeRecoveryLeaseExcept(ctx context.Context, tx *gorm.DB, nodeID uint, expiredID string) (bool, error) {
 	now := coordinator.currentTime()
-	result := tx.WithContext(ctx).Session(&gorm.Session{SkipDefaultTransaction: true}).
+	expired := tx.WithContext(ctx).Session(&gorm.Session{SkipDefaultTransaction: true}).
 		Model(&model.BackupAssetRecoveryNodeLease{}).
-		Where("node_id = ? AND state = ? AND lease_expires_at <= ?", nodeID, "active", now).
+		Where("(node_id = ? OR database_node_id = ?) AND state = ? AND lease_expires_at <= ?", nodeID, nodeID, "active", now)
+	if expiredID != "" {
+		expired = expired.Where("id <> ?", expiredID)
+	}
+	result := expired.
 		Updates(map[string]interface{}{
 			"state":       "expired",
 			"released_at": now,
@@ -382,7 +409,7 @@ func (coordinator *NodeWriteCoordinator) nodeHasActiveRecoveryLease(
 
 	var activeLeases int64
 	err := tx.WithContext(ctx).Model(&model.BackupAssetRecoveryNodeLease{}).
-		Where("node_id = ? AND state = ? AND lease_expires_at > ?", nodeID, "active", now).
+		Where("(node_id = ? OR database_node_id = ?) AND state = ? AND lease_expires_at > ?", nodeID, nodeID, "active", now).
 		Count(&activeLeases).Error
 	return activeLeases > 0, err
 }

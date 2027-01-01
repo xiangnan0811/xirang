@@ -48,6 +48,7 @@ import { BackupFileSplitPane } from "./backup-file-split-pane";
 import { ComposedSourcePicker } from "./composed-source-picker";
 import { usePendingPlan } from "./recovery-plan-requests";
 import type { GuidedResume } from "./plan-receipt";
+import { evaluateRecoveryPointAdmission } from "./recovery-point-admission";
 import { ProcessingCoverageDialog } from "./processing-coverage-dialog";
 import { formatBackupTime } from "./backup-time";
 import {
@@ -140,6 +141,7 @@ export function BackupAssetsWorkspace({
   const guidedTriggerRef = useRef<HTMLElement | null>(null);
   const guidedPointTriggerRef = useRef<HTMLButtonElement | null>(null);
   const guidedDispatchRef = useRef<GuidedDispatch | null>(null);
+  const guidedOpenGenerationRef = useRef(0);
   const mountedRef = useRef(false);
   useEffect(() => {
     mountedRef.current = true;
@@ -235,14 +237,19 @@ export function BackupAssetsWorkspace({
       exportSelection.length > 0 &&
       exportSelection.length === controller.state.selection.size
   );
-  const recoveryGenerationId = selectedCatalog?.generation?.state === "complete"
-    ? selectedCatalog.generation.id
-    : null;
   const point = controller.selectedRecoveryPoint;
+  const admission = evaluateRecoveryPointAdmission(selectedRepository, point);
+  const {
+    rsync,
+    limited,
+    composedMissingProof,
+    sourceOnly,
+    overLimit,
+    recoveryGenerationId,
+  } = admission;
   const owner = processingRuntime?.role === "admin" && !processingRuntime.authTransitioning ? Number(processingRuntime.userId) : 0;
   const controlledRequest = usePendingPlan(owner, "controlled", point?.id ?? "");
   const guidedRequest = usePendingPlan(owner, "guided", point?.id ?? "");
-  const rsync = selectedRepository?.providerKind === "rsync";
   const isResticOrRclone =
     selectedRepository?.providerKind === "restic" || selectedRepository?.providerKind === "rclone";
   const canConditionalDownloadPoint = Boolean(
@@ -251,22 +258,11 @@ export function BackupAssetsWorkspace({
       (selectedCatalog?.permissions.download || isResticOrRclone) &&
       point?.capabilities.download
   );
-  const limited = point?.semantics === "xirang_manifest" && point.sourceProofStored === false;
-  const sourceOnly = rsync && point && !point.composedSource && (point.semantics !== "xirang_manifest" || limited);
-  const overLimit = point?.semantics === "xirang_manifest" && (
-    (point.recoveryMaxItems !== undefined && point.entryCount > point.recoveryMaxItems) ||
-    (point.recoveryMaxBytes !== undefined && point.logicalBytes > point.recoveryMaxBytes)
-  );
   const restoreCapable = Boolean(
-    (!sourceOnly || point.producingNodeId > 0) &&
-    rsync && !(limited && point?.composedSource) &&
-    processingRuntime?.token && !processingRuntime.authTransitioning &&
-      processingRuntime.role === "admin" &&
-      selectedRepository?.accessActive &&
-      selectedRepository.capabilities.restore && point?.capabilities.restore &&
-      controller.selectedRecoveryPoint?.state === "committed" &&
-      controller.selectedRecoveryPoint.physicalAvailability === "online" &&
-      recoveryGenerationId
+    admission.restoreCapable &&
+      processingRuntime?.token &&
+      !processingRuntime.authTransitioning &&
+      processingRuntime.role === "admin"
   );
   // Only the server's explicit "enabled" opens a new restore; following up an earlier one never depends on it.
   const canStartRestore = restoreCapable && point?.recoveryEnabled === true;
@@ -274,7 +270,7 @@ export function BackupAssetsWorkspace({
     ? "disabled"
     : restoreCapable && !canStartRestore
       ? "unknown"
-      : rsync && overLimit ? "overLimit" : rsync && limited ? "noProof" : null;
+      : rsync && overLimit ? "overLimit" : rsync && (limited || composedMissingProof) ? "noProof" : null;
   const canRecoverRefs = (refs: readonly AssetRef[]) => Boolean(
     canStartRestore && refs.length > 0 &&
       refs.every(
@@ -297,6 +293,7 @@ export function BackupAssetsWorkspace({
   const openGuided = (selection: { entryIds?: readonly string[]; resume?: GuidedResume }, trigger: HTMLElement | null) => {
     guidedTriggerRef.current = trigger;
     guidedDispatchRef.current = null;
+    guidedOpenGenerationRef.current = getAuthSessionGeneration();
     setGuidedDispatching(false);
     setGuidedSelection(selection);
   };
@@ -354,7 +351,19 @@ export function BackupAssetsWorkspace({
   /** Follows a sent Start only while this mounted workspace still owns the entry recorded for it. */
   const routeGuidedOutcome = ({ planId, jobId }: GuidedRecoveryRoute) => {
     const dispatch = guidedDispatchRef.current;
-    if (dispatch === null || dispatch.planId !== planId) return;
+    if (dispatch === null) {
+      // A read-only check after an earlier release (for example retiring a split-refused plan)
+      // may discover a job that started concurrently.
+      const recoveryPointId = controller.selectedRecoveryPoint?.id;
+      if (jobId === null || !mountedRef.current || guidedSelection === null ||
+        recoveryPointId === undefined || guidedOpenGenerationRef.current !== getAuthSessionGeneration()) return;
+      setGuidedSelection(null);
+      onRoutePatch({
+        page: "recovery", guided: true, recoveryPointId, planId, jobId,
+      }, { replace: true });
+      return;
+    }
+    if (dispatch.planId !== planId) return;
     guidedDispatchRef.current = null;
     if (!mountedRef.current) return;
     setGuidedDispatching(false);
@@ -866,8 +875,9 @@ export function BackupAssetsWorkspace({
                     ]
                   : []),
             ].join(i18n.language.startsWith("zh") ? "" : " ")
-          : !rsync ? t("backupAssets.pointFacts.native") : point.semantics !== "xirang_manifest"
-            ? t("backupAssets.pointFacts.online") : limited ? t("backupAssets.pointFacts.missing")
+          : !rsync ? t("backupAssets.pointFacts.native") : limited || composedMissingProof
+            ? t("backupAssets.pointFacts.missing") : point.semantics !== "xirang_manifest"
+            ? t("backupAssets.pointFacts.online")
             : t(point.sourceProofStored ? "backupAssets.pointFacts.stored" : "backupAssets.pointFacts.unknown")}
         {limited && sourceOnly ? t("backupAssets.pointFacts.sameNode") : null}
       </p>
@@ -1161,7 +1171,8 @@ export function BackupAssetsWorkspace({
                     name: controller.selectedRecoveryPoint.producingTaskName || selectedRepository.displayName,
                     date: formatBackupTime(controller.selectedRecoveryPoint.capturedAt ?? controller.selectedRecoveryPoint.createdAt),
                   })}
-                  sourceOnlyNodeId={sourceOnly ? point.producingNodeId : undefined}
+                  sourceOnlyNodeId={sourceOnly ? controller.selectedRecoveryPoint.producingNodeId : undefined}
+                  composedSource={controller.selectedRecoveryPoint.composedSource ? true : undefined}
                   entryIds={guidedSelection.entryIds}
                   entryNames={guidedEntryNames}
                   resume={guidedSelection.resume}

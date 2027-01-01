@@ -28,11 +28,18 @@ import (
 
 const composedNamespaceProofLimit = 1 << 20
 
+type pgNamespaceDirsKey struct{}
+
+func pgNamespaceDirs(ctx context.Context) []string {
+	dirs, _ := ctx.Value(pgNamespaceDirsKey{}).([]string)
+	return dirs
+}
+
 // The collector runs in the reader's mount namespace. A failure means only that
 // recovery proof is unavailable; it must not interrupt an otherwise valid backup.
 const composedNamespacePython = `import json, os, stat
 
-def namespace_observe(kind, source):
+def namespace_observe(kind, source, pgdirs=()):
     if not os.path.isabs(source) or len(source.encode("utf-8")) > 4096 or any(c in source for c in "\x00\r\n"):
         raise ValueError("invalid source")
     root = os.path.realpath(source)
@@ -50,6 +57,8 @@ def namespace_observe(kind, source):
         if len(ids) > 4096:
             raise ValueError("too many filesystems")
     add(root)
+    remaining = {os.path.join(root, rel) for rel in pgdirs}
+    binds = []
     if kind == "files" and stat.S_ISDIR(st.st_mode):
         pending = [root]
         count = 0
@@ -60,6 +69,13 @@ def namespace_observe(kind, source):
                     if count > 100000:
                         raise ValueError("too many entries")
                     info = entry.stat(follow_symlinks=False)
+                    if entry.path in remaining:
+                        if not stat.S_ISDIR(info.st_mode):
+                            raise ValueError("database bind changed type")
+                        add(entry.path)
+                        binds.append((entry.path, info.st_dev, info.st_ino))
+                        remaining.remove(entry.path)
+                        continue
                     if stat.S_ISLNK(info.st_mode):
                         continue
                     add(entry.path)
@@ -86,20 +102,23 @@ def namespace_observe(kind, source):
     encoded = json.dumps(operands, separators=(",", ":"), ensure_ascii=True).encode("ascii")
     if len(encoded) > 1048576:
         raise ValueError("namespace proof too large")
-    return (st.st_dev, st.st_ino, encoded)
+    if remaining:
+        raise ValueError("database bind unavailable")
+    return (st.st_dev, st.st_ino, encoded, sorted(binds))
 
-def namespace_try(kind, source):
+def namespace_try(kind, source, pgdirs=()):
     try:
-        return namespace_observe(kind, source)
+        return namespace_observe(kind, source, pgdirs)
     except Exception:
         return None
 `
 
 const composedRsyncProofPython = composedNamespacePython + `
 import base64, signal, subprocess, sys
-nonce, source = sys.argv[1:3]
-before = namespace_try("files", source)
-child = subprocess.Popen(sys.argv[3:])
+nonce, source, raw_dirs = sys.argv[1:4]
+pgdirs = json.loads(raw_dirs) or []
+before = namespace_try("files", source, pgdirs)
+child = subprocess.Popen(sys.argv[4:])
 def forward(sig, frame):
     try:
         child.send_signal(sig)
@@ -108,7 +127,7 @@ def forward(sig, frame):
 signal.signal(signal.SIGTERM, forward)
 signal.signal(signal.SIGHUP, forward)
 status = child.wait()
-after = namespace_try("files", source)
+after = namespace_try("files", source, pgdirs)
 if status == 0 and before is not None and before == after:
     try:
         sys.stderr.write("\nXIRANG-NAMESPACE-1 " + nonce + " " + base64.b64encode(before[2]).decode("ascii") + "\n")
@@ -349,11 +368,12 @@ func (p *composedPinnedHosts) pinTransport(transport []string) bool {
 	return false
 }
 
-func composedRsyncProofCommand(task model.Task, source, nonce string) string {
+func composedRsyncProofCommand(task model.Task, source, nonce string, pgdirs []string) string {
 	// rsync appends its server argv to this command. The shell forwards those
 	// arguments unchanged; a host without Python runs ordinary rsync instead.
-	script := "if python3 -c 'import os,json,stat,base64,signal,subprocess,sys' >/dev/null 2>&1; then exec python3 -c " + ShellEscape(composedRsyncProofPython) + " \"$@\"; else shift 2; exec \"$@\"; fi"
-	command := "sh -c " + ShellEscape(script) + " sh " + ShellEscape(nonce) + " " + ShellEscape(source) + " " + ShellEscape(rsyncCommandBinary(task))
+	dirs, _ := json.Marshal(pgdirs)
+	script := "if python3 -c 'import os,json,stat,base64,signal,subprocess,sys' >/dev/null 2>&1; then exec python3 -c " + ShellEscape(composedRsyncProofPython) + " \"$@\"; else shift 3; exec \"$@\"; fi"
+	command := "sh -c " + ShellEscape(script) + " sh " + ShellEscape(nonce) + " " + ShellEscape(source) + " " + ShellEscape(string(dirs)) + " " + ShellEscape(rsyncCommandBinary(task))
 	if NeedsSudo(task.Node) {
 		command = "sudo -- " + command
 	}
