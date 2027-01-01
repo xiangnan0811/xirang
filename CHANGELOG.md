@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+## [0.87.1](https://github.com/xiangnan0811/xirang/compare/v0.87.0...v0.87.1) (2027-01-01)
+
+
+### 🐛 Bug Fixes
+
+* **deps-dev:** bump the npm-development-minor-patch group across 1 directory with 27 updates ([#877](https://github.com/xiangnan0811/xirang/issues/877)) ([5dc1589](https://github.com/xiangnan0811/xirang/commit/5dc1589598746a5e838abf3ab5d8a222ddbe1b27))
+* **deps:** bump the actions-minor-patch group with 2 updates ([#871](https://github.com/xiangnan0811/xirang/issues/871)) ([1ce6bf2](https://github.com/xiangnan0811/xirang/commit/1ce6bf2266325c828442e4eee0d4fa19f911211d))
+* **deps:** bump the go-minor-patch group in /backend with 48 updates ([#874](https://github.com/xiangnan0811/xirang/issues/874)) ([d934220](https://github.com/xiangnan0811/xirang/commit/d9342202551d6ba8b1921893ed1b78338508a0bd))
+* **deps:** bump the npm-production-minor-patch group across 1 directory with 49 updates ([#872](https://github.com/xiangnan0811/xirang/issues/872)) ([d1caf4a](https://github.com/xiangnan0811/xirang/commit/d1caf4a58e9eaa71414fa7f13245551a080b2008))
+
 ## [0.87.0](https://github.com/xiangnan0811/xirang/compare/v0.86.0...v0.87.0) (2027-01-01)
 
 ### 应用备份与恢复
