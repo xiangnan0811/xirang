@@ -35,7 +35,7 @@ func openBackupConfidenceTestDB(t *testing.T) *gorm.DB {
 	if err != nil {
 		t.Fatalf("打开测试数据库失败: %v", err)
 	}
-	if err := db.AutoMigrate(&model.User{}, &model.Node{}, &model.Policy{}, &model.PolicyNode{}, &model.NodeOwner{}, &model.Task{}, &model.TaskRun{}, &model.BackupCompletion{}, &model.RestoreDrillEvidence{}, &model.Alert{}, &model.DatabaseBackupRepair{}, &model.TaskRepositoryLink{}, &model.RecoveryPoint{}, &model.BackupRepository{}, &model.RepositoryAccessBinding{}); err != nil {
+	if err := db.AutoMigrate(&model.User{}, &model.Node{}, &model.Policy{}, &model.PolicyNode{}, &model.NodeOwner{}, &model.Task{}, &model.TaskRun{}, &model.TaskBackupSourceNode{}, &model.TaskCacheSourceNode{}, &model.TaskRunSourceNode{}, &model.AlertSourceNode{}, &model.BackupCompletion{}, &model.RestoreDrillEvidence{}, &model.Alert{}, &model.DatabaseBackupRepair{}, &model.TaskRepositoryLink{}, &model.RecoveryPoint{}, &model.BackupRepository{}, &model.RepositoryAccessBinding{}); err != nil {
 		t.Fatalf("初始化测试数据表失败: %v", err)
 	}
 	return db
@@ -245,7 +245,7 @@ func reasonCodes(item struct {
 func openBackupConfidencePostgresTestDB(t *testing.T) *gorm.DB {
 	t.Helper()
 	db := openBackupHealthPostgresTestDB(t)
-	if err := db.AutoMigrate(&model.User{}, &model.Node{}, &model.Policy{}, &model.PolicyNode{}, &model.NodeOwner{}, &model.Task{}, &model.TaskRun{}, &model.BackupCompletion{}, &model.RestoreDrillEvidence{}, &model.Alert{}, &model.DatabaseBackupRepair{}, &model.TaskRepositoryLink{}, &model.RecoveryPoint{}, &model.BackupRepository{}, &model.RepositoryAccessBinding{}, &model.AppCredential{}); err != nil {
+	if err := db.AutoMigrate(&model.User{}, &model.Node{}, &model.Policy{}, &model.PolicyNode{}, &model.NodeOwner{}, &model.Task{}, &model.TaskRun{}, &model.TaskBackupSourceNode{}, &model.TaskCacheSourceNode{}, &model.TaskRunSourceNode{}, &model.AlertSourceNode{}, &model.BackupCompletion{}, &model.RestoreDrillEvidence{}, &model.Alert{}, &model.DatabaseBackupRepair{}, &model.TaskRepositoryLink{}, &model.RecoveryPoint{}, &model.BackupRepository{}, &model.RepositoryAccessBinding{}, &model.AppCredential{}); err != nil {
 		t.Fatal(err)
 	}
 	return db

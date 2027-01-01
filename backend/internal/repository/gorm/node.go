@@ -295,13 +295,39 @@ func checkNodeDrillTargets(tx *gorm.DB, ids []uint) error {
 // any mutation. A point's frozen node is provenance, not a deletion reference:
 // its producing task may have moved while the point remains readable.
 func checkNodeDeletionDependencies(tx *gorm.DB, ids []uint) error {
+	var source struct{ NodeID, TaskID uint }
+	result := tx.Table("task_backup_source_nodes AS s").
+		Select("s.node_id, s.task_id").
+		Joins("JOIN tasks AS t ON t.id = s.task_id").
+		Where("s.node_id IN ? AND t.node_id NOT IN ?", ids, ids).
+		Order("s.node_id, s.task_id").Limit(1).Scan(&source)
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 0 {
+		return &repository.NodeDeletionDependency{NodeID: source.NodeID, TaskID: source.TaskID, Kind: "task_source"}
+	}
+
+	var pausedSource struct{ NodeID, TaskID uint }
+	result = tx.Table("task_run_source_nodes AS s").
+		Select("s.node_id, r.task_id").
+		Joins("JOIN task_runs AS r ON r.id = s.run_id").
+		Where("s.node_id IN ? AND s.pause_writers = ? AND r.status IN ?", ids, true, model.TaskRunActiveStatuses()).
+		Order("s.node_id, r.id").Limit(1).Scan(&pausedSource)
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 0 {
+		return &repository.NodeDeletionDependency{NodeID: pausedSource.NodeID, TaskID: pausedSource.TaskID, Kind: "active_task_run"}
+	}
+
 	var point struct {
 		ID     string
 		NodeID uint
 		TaskID uint
 	}
 	now := time.Now().UTC()
-	result := tx.Table("recovery_points AS p").
+	result = tx.Table("recovery_points AS p").
 		Select("p.id, t.id AS task_id, t.node_id").
 		Joins("LEFT JOIN task_runs AS r ON r.id = p.producing_task_run_id").
 		Joins("JOIN tasks AS t ON t.id = p.producing_task_id OR t.id = r.task_id").
@@ -351,9 +377,11 @@ func checkNodeDeletionDependencies(tx *gorm.DB, ids []uint) error {
 
 	for _, ref := range []struct{ table, column, kind string }{
 		{"backup_asset_recovery_plans", "target_node_id", "recovery_plan"},
+		{"backup_asset_recovery_plans", "database_target_node_id", "recovery_plan"},
 		{"backup_asset_recovery_preflights", "target_node_id", "recovery_preflight"},
 		{"backup_asset_recovery_jobs", "target_node_id", "recovery_job"},
 		{"backup_asset_recovery_node_leases", "node_id", "recovery_node_lease"},
+		{"backup_asset_recovery_node_leases", "database_node_id", "recovery_node_lease"},
 	} {
 		var node struct{ NodeID uint }
 		result := tx.Table(ref.table).Select(ref.column+" AS node_id").Where(ref.column+" IN ?", ids).Order(ref.column).Limit(1).Scan(&node)

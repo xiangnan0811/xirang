@@ -9,18 +9,24 @@ import (
 	"xirang/backend/internal/backupasset/recoverylaunch"
 )
 
-// LaunchCommand contains only authenticated launch selections and IDs retained
-// by Core. Manifest contents and environment are never sent to the helper.
+// LaunchCommand carries authenticated selections. Split database credentials
+// travel only in the private helper frame, never in the application manifest.
 type LaunchCommand struct {
-	Action         string        `json:"action"`
-	ManifestSHA256 string        `json:"manifest_sha256"`
-	Service        string        `json:"service,omitempty"`
-	ImageID        string        `json:"image_id,omitempty"`
-	NetworkID      string        `json:"network_id,omitempty"`
-	ContainerID    string        `json:"container_id,omitempty"`
-	BindIdentities *[]Identity   `json:"bind_identities,omitempty"`
-	ProbePort      *ProbePort    `json:"probe_port,omitempty"`
-	Ports          *[]LaunchPort `json:"ports,omitempty"`
+	BridgeID         string                                `json:"bridge_id,omitempty"`
+	ApplicationPorts []recoverylaunch.SplitPort            `json:"application_ports,omitempty"`
+	PGSplit          *PGSplit                              `json:"pg_split,omitempty"`
+	DatabaseServices []recoverylaunch.SplitDatabaseService `json:"database_services,omitempty"`
+	Action           string                                `json:"action"`
+	PGImports        []PGImportCommand                     `json:"pg_imports,omitempty"`
+	PGContainers     []string                              `json:"pg_containers,omitempty"`
+	ManifestSHA256   string                                `json:"manifest_sha256"`
+	Service          string                                `json:"service,omitempty"`
+	ImageID          string                                `json:"image_id,omitempty"`
+	NetworkID        string                                `json:"network_id,omitempty"`
+	ContainerID      string                                `json:"container_id,omitempty"`
+	BindIdentities   *[]Identity                           `json:"bind_identities,omitempty"`
+	ProbePort        *ProbePort                            `json:"probe_port,omitempty"`
+	Ports            *[]LaunchPort                         `json:"ports,omitempty"`
 }
 
 // ProbePort is a fixed binding proven by the authenticated launch manifest.
@@ -54,19 +60,30 @@ type LaunchMount struct {
 
 // LaunchServiceEvidence contains exact IDs observed after a Compose launch.
 type LaunchServiceEvidence struct {
-	Service     string                 `json:"service"`
-	ContainerID string                 `json:"container_id"`
-	ImageID     string                 `json:"image_id"`
-	NetworkID   string                 `json:"network_id"`
-	Started     *bool                  `json:"started,omitempty"`
-	ProbePort   *ProbePort             `json:"probe_port,omitempty"`
-	Metadata    *LaunchServiceMetadata `json:"metadata,omitempty"`
+	BridgeID         string                 `json:"bridge_id,omitempty"`
+	Service          string                 `json:"service"`
+	ContainerID      string                 `json:"container_id"`
+	ImageID          string                 `json:"image_id"`
+	RepositoryDigest string                 `json:"repository_digest,omitempty"`
+	NetworkID        string                 `json:"network_id"`
+	Started          *bool                  `json:"started,omitempty"`
+	ProbePort        *ProbePort             `json:"probe_port,omitempty"`
+	Metadata         *LaunchServiceMetadata `json:"metadata,omitempty"`
+}
+
+// ValidRepositoryDigest keeps historical and non-auxiliary receipts readable.
+func (e LaunchServiceEvidence) ValidRepositoryDigest() bool {
+	return e.RepositoryDigest == "" || e.Metadata != nil && recoverylaunch.AuxiliaryDigestMatches(e.Metadata.Image, e.RepositoryDigest)
 }
 
 // LaunchResult is non-secret evidence, including project-relative bind paths.
 // Unknown never authorizes a replay.
 type LaunchResult struct {
+	PGIdentities     []string                `json:"pg_identities,omitempty"`
 	Status           recoverydocker.Status   `json:"status"`
+	PGRoleBlocked    bool                    `json:"pg_role_blocked,omitempty"`
+	PGImported       []string                `json:"pg_imported,omitempty"`
+	PGContainers     []string                `json:"pg_containers,omitempty"`
 	ObjectID         string                  `json:"object_id,omitempty"`
 	Ready            bool                    `json:"ready"`
 	BindIdentities   *[]Identity             `json:"bind_identities,omitempty"`
@@ -81,6 +98,48 @@ func validLaunchCommand(c *LaunchCommand) bool {
 	if c == nil || !lowerHex(c.ManifestSHA256, 64) {
 		return false
 	}
+	if c.ApplicationPorts != nil {
+		if c.PGSplit == nil || c.Action != "compose_up" || len(c.ApplicationPorts) == 0 || len(c.ApplicationPorts) > 256 {
+			return false
+		}
+		for _, p := range c.ApplicationPorts {
+			if !p.Valid() {
+				return false
+			}
+		}
+	}
+	if c.PGSplit != nil {
+		if !validPGSplit(c) || c.Action == "describe" && c.PGImports != nil {
+			return false
+		}
+		if c.Action == "pg_import" {
+			if !recoverylaunch.ValidSplitDatabases(c.DatabaseServices) {
+				return false
+			}
+		} else if c.DatabaseServices != nil {
+			return false
+		}
+	} else if c.DatabaseServices != nil || c.Action == "pg_verify" {
+		return false
+	}
+	if c.Action == "pg_import" || c.PGImports != nil {
+		if (c.Action != "pg_import" && c.Action != "compose_up" && c.Action != "pg_verify") || !validPGImports(c.PGImports) {
+			return false
+		}
+		if c.Action == "compose_up" && len(c.PGContainers) != len(c.PGImports) {
+			return false
+		}
+	}
+	if c.PGContainers != nil {
+		if (c.Action != "compose_up" && c.Action != "pg_verify") || len(c.PGImports) == 0 {
+			return false
+		}
+		for _, id := range c.PGContainers {
+			if !lowerHex(id, 64) {
+				return false
+			}
+		}
+	}
 	validService := func(s string) bool {
 		if len(s) == 0 || len(s) > 255 {
 			return false
@@ -94,8 +153,14 @@ func validLaunchCommand(c *LaunchCommand) bool {
 		return true
 	}
 	image := strings.HasPrefix(c.ImageID, "sha256:") && lowerHex(strings.TrimPrefix(c.ImageID, "sha256:"), 64)
-	network := lowerHex(c.NetworkID, 64)
+	network := lowerHex(c.NetworkID, 64) || c.Action == "recheck" && swarmPGID.MatchString(c.NetworkID)
 	container := lowerHex(c.ContainerID, 64)
+	if c.BridgeID != "" && (c.Action != "recheck" || !swarmPGID.MatchString(c.NetworkID) || !lowerHex(c.BridgeID, 64) || c.Ports == nil || len(*c.Ports) == 0) {
+		return false
+	}
+	if c.Action == "recheck" && swarmPGID.MatchString(c.NetworkID) && c.Ports != nil && len(*c.Ports) > 0 && c.BridgeID == "" {
+		return false
+	}
 	if c.Action != "start" && c.BindIdentities != nil {
 		return false
 	}
@@ -126,7 +191,7 @@ func validLaunchCommand(c *LaunchCommand) bool {
 		}
 	}
 	switch c.Action {
-	case "describe", "create_network", "compose_up":
+	case "describe", "create_network", "compose_up", "pg_import", "pg_verify":
 		return c.Service == "" && c.ImageID == "" && c.NetworkID == "" && c.ContainerID == ""
 	case "resolve_image":
 		return validService(c.Service) && c.ImageID == "" && c.NetworkID == "" && c.ContainerID == ""
@@ -151,7 +216,10 @@ func recheckFrame(raw map[string]json.RawMessage, req Request) bool {
 		return false
 	}
 	var command map[string]json.RawMessage
-	if json.Unmarshal(raw["launch"], &command) != nil || !members(command, []string{"action", "manifest_sha256", "service", "image_id", "network_id", "container_id"}, []string{"probe_port", "ports"}) {
+	if json.Unmarshal(raw["launch"], &command) != nil || !members(command, []string{"action", "manifest_sha256", "service", "image_id", "network_id", "container_id"}, []string{"probe_port", "ports", "bridge_id"}) {
+		return false
+	}
+	if _, present := command["bridge_id"]; present && (req.Launch == nil || req.Launch.BridgeID == "") {
 		return false
 	}
 	if value, ok := command["probe_port"]; ok {
@@ -190,8 +258,42 @@ func launchFrame(raw map[string]json.RawMessage, req Request) bool {
 		return false
 	}
 	required := []string{"action", "manifest_sha256"}
+	if req.Launch.PGSplit != nil {
+		if !validPGSplitFrame(command["pg_split"], req.Launch) {
+			return false
+		}
+		required = append(required, "pg_split")
+		if req.Launch.ApplicationPorts != nil {
+			required = append(required, "application_ports")
+			var frames []map[string]json.RawMessage
+			if json.Unmarshal(command["application_ports"], &frames) != nil || len(frames) != len(req.Launch.ApplicationPorts) {
+				return false
+			}
+			for _, frame := range frames {
+				if !members(frame, []string{"service", "host_ip", "host_port", "container_port", "protocol"}, nil) {
+					return false
+				}
+			}
+		}
+		if req.Launch.Action == "pg_import" {
+			required = append(required, "database_services")
+			if !validDatabaseServicesFrame(command["database_services"], req.Launch.DatabaseServices) {
+				return false
+			}
+		}
+	}
 	switch req.Launch.Action {
-	case "describe", "create_network", "compose_up":
+	case "describe", "create_network":
+	case "compose_up", "pg_import", "pg_verify":
+		if req.Launch.Action == "pg_import" || req.Launch.PGImports != nil {
+			if !validPGImportsFrame(command["pg_imports"], req.Launch.PGImports) {
+				return false
+			}
+			required = append(required, "pg_imports")
+			if req.Launch.Action == "compose_up" || req.Launch.Action == "pg_verify" {
+				required = append(required, "pg_containers")
+			}
+		}
 	case "resolve_image":
 		required = append(required, "service")
 	case "create_container":
@@ -217,25 +319,5 @@ func launchFrame(raw map[string]json.RawMessage, req Request) bool {
 			}
 		}
 	}
-	var items []map[string]json.RawMessage
-	if json.Unmarshal(raw["items"], &items) != nil || len(items) != len(req.Items) {
-		return false
-	}
-	for i, item := range items {
-		var required []string
-		switch req.Items[i].Type {
-		case "directory":
-			required = []string{"path", "type"}
-		case "regular":
-			required = []string{"path", "type", "size", "sha256"}
-		case "symlink":
-			required = []string{"path", "type", "link_target"}
-		default:
-			return false
-		}
-		if !members(item, required, nil) {
-			return false
-		}
-	}
-	return true
+	return validItemsFrame(raw["items"], req.Items)
 }

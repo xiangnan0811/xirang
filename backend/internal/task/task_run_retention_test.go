@@ -1510,6 +1510,16 @@ func runTaskRunRetentionCleanupIsAtomic(t *testing.T, db *gorm.DB) {
 	if err := db.Create(&alert).Error; err != nil {
 		t.Fatalf("create retention alert: %v", err)
 	}
+	if err := db.Model(&model.TaskRun{}).Where("id = ?", run.ID).Update("started_at", old).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&model.TaskRunSourceNode{RunID: run.ID, NodeID: taskEntity.NodeID}).Error; err != nil {
+		t.Fatal(err)
+	}
+	sample := model.TaskTrafficSample{TaskID: taskEntity.ID, NodeID: taskEntity.NodeID, RunStartedAt: old, SampledAt: old}
+	if err := db.Create(&sample).Error; err != nil {
+		t.Fatal(err)
+	}
 
 	callbackName := fmt.Sprintf("test:retention-cleanup-rollback-%d", run.ID)
 	injected := false
@@ -1550,6 +1560,12 @@ func runTaskRunRetentionCleanupIsAtomic(t *testing.T, db *gorm.DB) {
 	}
 	if storedAlert.TaskRunID == nil || *storedAlert.TaskRunID != run.ID {
 		t.Fatalf("alert task_run_id=%v after rollback, want %d", storedAlert.TaskRunID, run.ID)
+	}
+	for _, table := range []string{"alert_source_nodes", "traffic_sample_source_nodes"} {
+		var count int64
+		if err := db.Table(table).Count(&count).Error; err != nil || count != 0 {
+			t.Fatalf("%s rows after rollback=%d: %v", table, count, err)
+		}
 	}
 }
 
@@ -2233,5 +2249,6 @@ func openTaskRetentionPostgresDB(t *testing.T, dsn string) *gorm.DB {
 	if err := db.AutoMigrate(&model.RestoreDrillEvidence{}, &model.TaskLog{}, &model.Alert{}, &model.Integration{}, &model.TaskTrafficSample{}, &model.SystemSetting{}); err != nil {
 		t.Fatalf("migrate isolated PostgreSQL retention/settings tables: %v", err)
 	}
+	createRetentionSourceTables(t, db)
 	return db
 }

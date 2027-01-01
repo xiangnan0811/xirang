@@ -100,9 +100,14 @@ func (h *ComposedBackupHandler) Preflight(c *gin.Context) {
 		err := h.tasks.db.WithContext(ctx).First(&credential, id).Error
 		return credential, err
 	}
-	sources := executor.ProbeComposedSources(ctx, model.Task{
+	resolveNode := func(ctx context.Context, id uint) (model.Node, error) {
+		var current model.Node
+		err := h.tasks.db.WithContext(ctx).Preload("SSHKey").Where("archived = ?", false).First(&current, id).Error
+		return current, err
+	}
+	sources := executor.ProbeComposedSourcesWithNodes(ctx, model.Task{
 		NodeID: node.ID, Node: node, ExecutorType: backupsource.ExecutorType, BackupSourcesJSON: raw,
-	}, resolveCredential)
+	}, resolveCredential, resolveNode)
 	ready := len(sources) == len(config.Sources)
 	for _, source := range sources {
 		ready = ready && source.Status == "ready"

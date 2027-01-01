@@ -12,6 +12,18 @@ import (
 type GuidedRecoveryCheckView = recovery.GuidedCheck
 type GuidedLaunchPreviewView = recovery.GuidedLaunchPreview
 
+func (s guidedPreviewService) addPreviewImage(input *recovery.GuidedPreviewInput) {
+	ref := s.image
+	if s.imageID != "" {
+		ref = s.imageID
+		input.Bundled++
+	}
+	input.Images = append(input.Images, ref)
+	if s.platform != "" {
+		input.Platforms = append(input.Platforms, s.platform)
+	}
+}
+
 func (runtime *Runtime) guidedPlanLaunchDetection(ctx context.Context, actor content.DeliveryActor, session content.DeliverySession, planID string) (GuidedRecoveryLaunchDetection, error) {
 	ctx = nonNilRecoveryRuntimeContext(ctx)
 	if runtime == nil || runtime.contentAuthorizer == nil || runtime.contentAuthorizer.db == nil || runtime.contentSession == nil {
@@ -57,7 +69,10 @@ func (runtime *Runtime) PreviewGuidedLaunch(ctx context.Context, actor content.D
 	services := make([]string, 0, len(detection.previewServices))
 	for _, service := range detection.previewServices {
 		services = append(services, service.name)
-		input.Images = append(input.Images, service.image)
+		service.addPreviewImage(input)
+		if service.importedPG {
+			continue
+		}
 		for _, port := range service.ports {
 			input.Ports = append(input.Ports, recovery.GuidedPreviewPort{HostIP: port.HostIP, HostPort: port.HostPort, Protocol: port.Protocol})
 		}

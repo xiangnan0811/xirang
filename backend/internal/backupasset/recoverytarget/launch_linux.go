@@ -6,11 +6,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"io"
-	"os"
 	"path"
 	"sort"
-	"strings"
 
 	"golang.org/x/sys/unix"
 
@@ -52,24 +49,42 @@ func launch(req Request, rootFD, parentFD int, ids IdentitySet, openEngine func(
 		return response(SourceDrift)
 	}
 
-	var manifestItem Item
-	matches := 0
+	inputs := &composeInputs{fd: publishedFD, items: make(map[string]Item, len(req.Items)), pinned: map[string]unix.Stat_t{}}
+	inventory := make([]recoverylaunch.Entry, 0, len(req.Items))
 	for _, item := range req.Items {
-		switch path.Base(item.Path) {
-		case "compose.yml", "compose.yaml", "docker-compose.yml", "docker-compose.yaml":
-			if item.Type == "regular" && item.SHA256 == req.Launch.ManifestSHA256 {
-				manifestItem = item
-				matches++
+		if item.Path == "" {
+			continue
+		}
+		inputs.items[item.Path] = item
+		kind := recoverylaunch.EntryType(item.Type)
+		if item.Type == "regular" {
+			kind = recoverylaunch.RegularFile
+		}
+		inventory = append(inventory, recoverylaunch.Entry{Path: item.Path, Type: kind})
+	}
+	classification, spec, err := recoverylaunch.CompileProjects(inventory, inputs.read)
+	if req.Launch.PGSplit != nil {
+		if req.Launch.Action == "pg_import" {
+			if err != nil || classification.Status != recoverylaunch.Unrecognized {
+				return response(SourceDrift)
 			}
+			spec = splitDatabaseSpec(req.Launch, inputs.items)
+			if spec == nil {
+				return response(SourceDrift)
+			}
+		} else if !authorizedSplitProjection(req.Launch, spec) {
+			return response(SourceDrift)
 		}
 	}
-	if matches != 1 || manifestItem.Size == 0 || manifestItem.Size > 1<<20 {
+	if err == nil && classification.Status == recoverylaunch.Unrecognized && req.Launch.PGSplit == nil && standalonePGImport(req.Launch) {
+		return importLegacyCluster(req, publishedFD, func() bool {
+			return pathsMatch(req, rootFD, parentFD, ids) && matchesFD(publishedFD, publishedID) && childMatches(parentFD, req.Name, publishedID)
+		})
+	}
+	if err != nil || spec == nil || (req.Launch.PGSplit == nil || req.Launch.Action != "pg_import") && (classification.Status != recoverylaunch.Supported || classification.ManifestSHA256 != req.Launch.ManifestSHA256) {
 		return response(SourceDrift)
 	}
-	projectPath := path.Dir(manifestItem.Path)
-	if projectPath == "." {
-		projectPath = ""
-	}
+	projectPath := spec.Root
 	projectFD, err := openDir(publishedFD, relativeOrDot(projectPath))
 	if err != nil {
 		return response(SourceDrift)
@@ -79,59 +94,20 @@ func launch(req Request, rootFD, parentFD int, ids IdentitySet, openEngine func(
 	if err != nil || projectID.Device != publishedID.Device || projectID.MountID != publishedID.MountID {
 		return response(SourceDrift)
 	}
-	manifestName := path.Base(manifestItem.Path)
-	inventory := make([]recoverylaunch.Entry, 0, len(req.Items)-1)
-	for _, item := range req.Items {
-		name := item.Path
-		if projectPath != "" {
-			prefix := projectPath + "/"
-			if !strings.HasPrefix(name, prefix) {
-				continue
-			}
-			name = strings.TrimPrefix(name, prefix)
-		}
-		if name == "" {
-			continue
-		}
-		kind := recoverylaunch.EntryType(item.Type)
-		if item.Type == "regular" {
-			kind = recoverylaunch.RegularFile
-		}
-		inventory = append(inventory, recoverylaunch.Entry{Path: name, Type: kind})
-	}
-	manifestFD, err := unix.Openat2(projectFD, manifestName, &unix.OpenHow{
-		Flags: unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NOFOLLOW | unix.O_NONBLOCK, Resolve: beneath,
-	})
-	if err != nil {
-		return response(SourceDrift)
-	}
-	manifest := os.NewFile(uintptr(manifestFD), "manifest")
-	defer func() { _ = manifest.Close() }()
-	var manifestStat, after unix.Stat_t
-	if unix.Fstat(manifestFD, &manifestStat) != nil || manifestStat.Mode&unix.S_IFMT != unix.S_IFREG ||
-		manifestStat.Size < 0 || uint64(manifestStat.Size) != manifestItem.Size {
-		return response(SourceDrift)
-	}
-	contents, err := io.ReadAll(io.LimitReader(manifest, 1<<20+1))
-	if err != nil || uint64(len(contents)) != manifestItem.Size || unix.Fstat(manifestFD, &after) != nil || !sameStat(manifestStat, after) {
-		return response(SourceDrift)
-	}
-	digest := sha256.Sum256(contents)
-	if hex.EncodeToString(digest[:]) != req.Launch.ManifestSHA256 {
-		return response(SourceDrift)
-	}
-	classification, spec := recoverylaunch.CompileCompose(manifestName, contents, inventory)
-	if classification.Status != recoverylaunch.Supported || classification.ManifestSHA256 != req.Launch.ManifestSHA256 || spec == nil {
-		return response(SourceDrift)
-	}
 	for _, compiled := range spec.Services {
+		if !compatibleComposePlatform(compiled.Platform) {
+			return launchResponse(LaunchResult{Status: recoverydocker.Rejected})
+		}
+		if compiled.RequiresPGImport && req.Launch.Action != "describe" && req.Launch.Action != "check" && len(req.Launch.PGImports) == 0 {
+			return launchResponse(LaunchResult{Status: recoverydocker.Rejected})
+		}
 		if !validLaunchCommand(&LaunchCommand{Action: "resolve_image", ManifestSHA256: req.Launch.ManifestSHA256, Service: compiled.Name}) {
 			return response(SourceDrift)
 		}
 	}
 
 	var service *recoverylaunch.ComposeService
-	if req.Launch.Action != "create_network" && req.Launch.Action != "describe" && req.Launch.Action != "compose_up" {
+	if req.Launch.Action != "create_network" && req.Launch.Action != "describe" && req.Launch.Action != "compose_up" && req.Launch.Action != "pg_import" && req.Launch.Action != "pg_verify" {
 		for i := range spec.Services {
 			if spec.Services[i].Name == req.Launch.Service {
 				service = &spec.Services[i]
@@ -161,6 +137,9 @@ func launch(req Request, rootFD, parentFD int, ids IdentitySet, openEngine func(
 			return response(SourceDrift)
 		}
 		for _, mount := range mounts {
+			if mount.ReadOnly && mount.Type == recoverylaunch.RegularFile && !inputs.verifyFile(path.Join(projectPath, mount.Source)) {
+				return response(SourceDrift)
+			}
 			fd, err := openBind(projectFD, mount.Source, mount.Type)
 			if err != nil {
 				return response(SourceDrift)
@@ -177,19 +156,7 @@ func launch(req Request, rootFD, parentFD int, ids IdentitySet, openEngine func(
 	stable := func() bool {
 		if !pathsMatch(req, rootFD, parentFD, ids) || !matchesFD(publishedFD, publishedID) || !childMatches(parentFD, req.Name, publishedID) ||
 			!matchesFD(projectFD, projectID) || !childMatches(publishedFD, relativeOrDot(projectPath), projectID) ||
-			unix.Fstat(manifestFD, &after) != nil || !sameStat(manifestStat, after) {
-			return false
-		}
-		fd, err := unix.Openat2(projectFD, manifestName, &unix.OpenHow{
-			Flags: unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NOFOLLOW | unix.O_NONBLOCK, Resolve: beneath,
-		})
-		if err != nil {
-			return false
-		}
-		var st unix.Stat_t
-		ok := unix.Fstat(fd, &st) == nil && sameStat(manifestStat, st)
-		_ = unix.Close(fd)
-		if !ok {
+			!inputs.stable() {
 			return false
 		}
 		for _, bind := range binds {
@@ -212,9 +179,11 @@ func launch(req Request, rootFD, parentFD int, ids IdentitySet, openEngine func(
 		return response(SourceDrift)
 	}
 	if req.Launch.Action == "describe" {
-		services := make([]string, len(spec.Services))
-		for i := range spec.Services {
-			services[i] = spec.Services[i].Name
+		services := make([]string, 0, len(spec.Services))
+		for _, s := range spec.Services {
+			if req.Launch.PGSplit == nil || !s.RequiresPGImport {
+				services = append(services, s.Name)
+			}
 		}
 		return launchResponse(LaunchResult{Status: recoverydocker.OK, Services: services})
 	}
@@ -233,9 +202,15 @@ func launch(req Request, rootFD, parentFD int, ids IdentitySet, openEngine func(
 	command := req.Launch
 	result := LaunchResult{}
 	switch command.Action {
-	case "compose_up":
-		return composeUp(req, publishedFD, projectPath, spec, engine, stable)
+	case "compose_up", "pg_import", "pg_verify":
+		return composeUp(req, publishedFD, projectPath, spec, engine, stable, inputs)
 	case "resolve_image":
+		if status := inputs.restore(ctx, engine, *service); status != recoverydocker.OK {
+			return launchResponse(LaunchResult{Status: status})
+		}
+		if service.Copy != nil {
+			return launchResponse(LaunchResult{Status: recoverydocker.OK, ObjectID: service.Copy.ID})
+		}
 		id, status := engine.ResolveImage(ctx, service.Image)
 		result.Status = status
 		if status == recoverydocker.OK {
@@ -248,6 +223,9 @@ func launch(req Request, rootFD, parentFD int, ids IdentitySet, openEngine func(
 			result.ObjectID = string(id)
 		}
 	case "create_container":
+		if service.Copy != nil && command.ImageID != service.Copy.ID {
+			return response(SourceDrift)
+		}
 		containerSpec := containerSpec(req, service, projectPath)
 		id, status := engine.CreateContainer(ctx, containerSpec)
 		result.Status = status

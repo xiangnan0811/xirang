@@ -3,6 +3,8 @@ package provider
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +13,7 @@ import (
 	"time"
 
 	"xirang/backend/internal/backupasset"
+	"xirang/backend/internal/backupsource"
 )
 
 const (
@@ -409,6 +412,81 @@ type RestoreEntry struct {
 	ExpectedSize       int64                        `json:"expected_size"`
 	ExpectedDigest     string                       `json:"expected_digest"`
 	TargetObjectDigest string                       `json:"target_object_digest"`
+	// Only attached by the committed-tree reader. Never accepted over JSON.
+	Fidelity *RestoreFidelity `json:"-"`
+}
+
+// RestoreFidelity is derived from the same full manifest proof as file bytes.
+// A shared parent chain carries directory metadata for leaf-only plans.
+type RestoreFidelity struct {
+	Path           string
+	Mode, UID, GID uint32
+	MtimeNS        int64
+	HardlinkGroup  string
+	Parent         *RestoreFidelity
+	// Non-nil only on one file of a verified whole-tree guided selection.
+	WholeDirectories []*RestoreFidelity `json:"-"`
+}
+
+// OrdinaryFidelity projects authenticated entries without reopening a path or
+// disclosing physical inode numbers. Only in-point groups are reconstructed.
+func (a RsyncCommittedPointRuntimeAccess) OrdinaryFidelity() map[string]*RestoreFidelity {
+	byPath := make(map[string]*RestoreFidelity, len(a.manifestEntries))
+	first := map[rsyncTreeInode]*RestoreFidelity{}
+	for _, e := range a.manifestEntries {
+		m := &RestoreFidelity{Path: e.RelativePath, Mode: e.Mode, UID: e.UID, GID: e.GID, MtimeNS: e.ModTimeNS}
+		if i := strings.LastIndexByte(m.Path, '/'); i >= 0 {
+			m.Parent = byPath[m.Path[:i]]
+		}
+		if e.Kind == rsyncTreeManifestRegular && e.Nlink > 1 {
+			key := rsyncTreeInode{device: e.Device, inode: e.Inode}
+			if prev := first[key]; prev != nil {
+				if prev.HardlinkGroup == "" {
+					sum := sha256.Sum256([]byte(prev.Path))
+					prev.HardlinkGroup = hex.EncodeToString(sum[:])
+				}
+				m.HardlinkGroup = prev.HardlinkGroup
+			} else {
+				first[key] = m
+			}
+		}
+		byPath[m.Path] = m
+	}
+	return byPath
+}
+
+// BindWholeDirectories rechecks the selected files against the pinned manifest
+// before attaching its directory inventory. Leaf-only selections never call it.
+func (a RsyncCommittedPointRuntimeAccess) BindWholeDirectories(ordered []RestoreEntry, byPath map[string]*RestoreFidelity) error {
+	if len(ordered) == 0 || len(byPath) != len(a.manifestEntries) || len(ordered) > len(byPath) {
+		return ErrRsyncRestoreSourceDrift
+	}
+	files := make(map[string]string, len(ordered))
+	for _, item := range ordered {
+		if item.Fidelity == nil || item.Type != backupasset.CatalogEntryFile || byPath[item.Fidelity.Path] != item.Fidelity || item.ExpectedDigest == "" || files[item.Fidelity.Path] != "" {
+			return ErrRsyncRestoreSourceDrift
+		}
+		files[item.Fidelity.Path] = item.ExpectedDigest
+	}
+	dirs := make([]*RestoreFidelity, 0, len(byPath)-len(files))
+	for _, e := range a.manifestEntries {
+		switch e.Kind {
+		case rsyncTreeManifestDirectory:
+			dirs = append(dirs, byPath[e.RelativePath])
+		case rsyncTreeManifestRegular:
+			if e.ContentDigest == "" || files[e.RelativePath] != e.ContentDigest {
+				return ErrRsyncRestoreSourceDrift
+			}
+			delete(files, e.RelativePath)
+		default:
+			return ErrRsyncRestoreSourceDrift
+		}
+	}
+	if len(files) > 0 {
+		return ErrRsyncRestoreSourceDrift
+	}
+	ordered[0].Fidelity.WholeDirectories = dirs
+	return nil
 }
 
 func (entry RestoreEntry) Validate(recoveryPointID string) error {
@@ -450,13 +528,19 @@ func (request RsyncComposedSelectionRequest) GoString() string { return request.
 // selected entry. SourceRoot is the authenticated output mapping containing
 // RelativePath. LinkTarget is the exact stored link text, never a resolved path.
 type RsyncComposedEntry struct {
-	AssetRef      backupasset.AssetRef         `json:"-"`
-	RelativePath  string                       `json:"-"`
-	Type          backupasset.CatalogEntryType `json:"-"`
-	Size          int64                        `json:"-"`
-	ContentDigest string                       `json:"-"`
-	LinkTarget    string                       `json:"-"`
-	SourceRoot    string                       `json:"-"`
+	ManagedInputsMissing bool                         `json:"-"`
+	Inventory            *backupsource.Inventory      `json:"-"`
+	Mode, UID, GID       *uint32                      `json:"-"`
+	MtimeNS              *int64                       `json:"-"`
+	HardlinkGroup        string                       `json:"-"`
+	SealedConfig         *backupsource.SealedConfig   `json:"-"`
+	AssetRef             backupasset.AssetRef         `json:"-"`
+	RelativePath         string                       `json:"-"`
+	Type                 backupasset.CatalogEntryType `json:"-"`
+	Size                 int64                        `json:"-"`
+	ContentDigest        string                       `json:"-"`
+	LinkTarget           string                       `json:"-"`
+	SourceRoot           string                       `json:"-"`
 }
 
 func (RsyncComposedEntry) String() string         { return "RsyncComposedEntry{redacted}" }

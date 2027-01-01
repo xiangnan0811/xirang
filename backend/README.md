@@ -33,14 +33,18 @@ Worker 工具链 v3 的输入身份、保留镜像引用及 v1 签名闭包的�
 
 ## 数据库迁移版本
 
-当前迁移版本：`000109_recovery_workspace_retry`。
+当前迁移版本：`000111_recovery_split_targets`。
 
 该迁移的 SQLite/PostgreSQL 配对文件为：
 
-- `internal/database/migrations/sqlite/000109_recovery_workspace_retry.up.sql`
-- `internal/database/migrations/sqlite/000109_recovery_workspace_retry.down.sql`
-- `internal/database/migrations/postgres/000109_recovery_workspace_retry.up.sql`
-- `internal/database/migrations/postgres/000109_recovery_workspace_retry.down.sql`
+- `internal/database/migrations/sqlite/000111_recovery_split_targets.up.sql`
+- `internal/database/migrations/sqlite/000111_recovery_split_targets.down.sql`
+- `internal/database/migrations/postgres/000111_recovery_split_targets.up.sql`
+- `internal/database/migrations/postgres/000111_recovery_split_targets.down.sql`
+
+首次创建双节点恢复计划后，`000111` 永久阻止降级，即使计划后来被删除；未使用时允许降级。回退旧版须使用升级前备份。
+
+多节点来源任务、恢复后续任务或其准备记录首次写入后，`000110` 永久阻止降级，即使相关记录后来被删除；未使用时允许降级。回退旧版须使用升级前备份。
 
 工作区清理重试迁移仅保存最近一次失败分类和最早重试时间。降级会丢弃这两项提示，待清理作业可再次被领取，原有清理阶段、归属证明和交付记录保持不变。
 升级前必须停止并排空旧版写入者；降级前必须停止并排空新版写入者。会话授权的手动备份及其重试尚可执行时拒绝降级，完成后的历史记录允许降级，但会丢弃该授权来源标记。

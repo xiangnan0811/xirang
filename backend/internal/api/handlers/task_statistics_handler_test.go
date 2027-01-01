@@ -24,7 +24,7 @@ func openTaskStatisticsHandlerDB(t *testing.T) *gorm.DB {
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
-	if err := db.AutoMigrate(&model.Task{}, &model.TaskRun{}, &model.TaskTrafficSample{}, &model.NodeOwner{}); err != nil {
+	if err := db.AutoMigrate(&model.Task{}, &model.TaskRun{}, &model.TaskTrafficSample{}, &model.NodeOwner{}, &model.TaskBackupSourceNode{}, &model.TaskRunSourceNode{}, &model.TrafficSampleSourceNode{}); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
 	return db

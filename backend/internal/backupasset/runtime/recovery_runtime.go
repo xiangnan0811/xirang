@@ -1414,7 +1414,8 @@ func buildManagedRecoveryGraph(
 		return nil, fmt.Errorf("build guided Recovery delivery: %w", err)
 	}
 	workerCoordinator, err := recovery.NewWorkerCoordinator(recovery.WorkerCoordinatorDependencies{
-		DB: dependencies.DB, Audit: dependencies.Audit, SourceLeases: dependencies.SourceLeases,
+		NodeAdmission: dependencies.NodeAdmission,
+		DB:            dependencies.DB, Audit: dependencies.Audit, SourceLeases: dependencies.SourceLeases,
 		LiveRevalidator: dependencies.AuthorityRevalidator, WorkspaceKeys: dependencies.WorkspaceKeys,
 		Target: target, SourceResolver: dependencies.SourceResolver, Now: dependencies.Now,
 		GuidedDelivery: guidedDelivery,
@@ -2800,6 +2801,10 @@ type managedRecoveryPinnedSource struct {
 }
 
 func (managedRecoveryPinnedSource) Close() error { return nil }
+
+func (source managedRecoveryPinnedSource) WithPinnedRecoveryObservation(ctx context.Context) context.Context {
+	return provider.WithPinnedRecoveryObservation(ctx, source.RsyncRestoreSource)
+}
 
 func (source managedRecoveryPinnedSource) FinalizeRecoverySource(ctx context.Context) error {
 	finalizer, ok := source.RsyncRestoreSource.(interface{ FinalizeRecoverySource(context.Context) error })

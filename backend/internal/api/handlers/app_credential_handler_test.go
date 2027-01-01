@@ -13,6 +13,7 @@ import (
 	"xirang/backend/internal/model"
 	"xirang/backend/internal/profile"
 	"xirang/backend/internal/secure"
+	"xirang/backend/internal/task"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/driver/sqlite"
@@ -132,6 +133,40 @@ func TestAppCredentialCreate(t *testing.T) {
 	if hp, ok := dataMap["has_password"].(bool); !ok || !hp {
 		t.Error("has_password should be true")
 	}
+}
+
+func TestAppCredentialRecoveryCandidates(t *testing.T) {
+	db := setupCredentialTestDB(t)
+	h := NewAppCredentialHandler(db)
+	r := setupCredentialRouter(db)
+	r.POST("/credentials", h.Create)
+	r.PUT("/credentials/:id", h.Update)
+	write := func(method, route, name, container string, status int) {
+		t.Helper()
+		payload := fmt.Sprintf(`{"type":"docker-postgres","name":%q,"container_name":%q,"user":"writer","password":"private-test-value"}`, name, container)
+		req := httptest.NewRequest(method, route, strings.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		response := httptest.NewRecorder()
+		r.ServeHTTP(response, req)
+		if response.Code != status || strings.Contains(response.Body.String(), "private-test-value") {
+			t.Fatal("unsafe or invalid credential response", response.Code)
+		}
+	}
+	check := func(unique bool) {
+		t.Helper()
+		ids, err := task.RecoveryCredentialIDs(db, map[uint]string{99: "restored-db"})
+		if unique && (err != nil || ids["restored-db"] != 1) || !unique && err != task.ErrFollowupScope {
+			t.Fatal("wrong credential ownership after API mutation", err)
+		}
+	}
+	write("POST", "/credentials", "owner", "restored-db", 201)
+	check(true)
+	write("POST", "/credentials", "other", "restored-db", 201)
+	check(false)
+	write("PUT", "/credentials/2", "other", "isolated-db", 200)
+	check(true)
+	write("PUT", "/credentials/2", "other", "restored-db", 200)
+	check(false)
 }
 
 func TestAppCredentialCreateMissingContainerName(t *testing.T) {

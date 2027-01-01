@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math"
 	"strconv"
+	"strings"
 	"time"
 
 	"xirang/backend/internal/backupasset"
@@ -54,24 +55,27 @@ type APIService struct {
 }
 
 type RecoveryPlanView struct {
-	SchemaVersion      int                  `json:"schema_version"`
-	ID                 string               `json:"id"`
-	State              PlanState            `json:"state"`
-	Revision           string               `json:"revision"`
-	RepositoryID       string               `json:"repository_id"`
-	RecoveryPointID    string               `json:"recovery_point_id"`
-	TargetMode         TargetMode           `json:"target_mode"`
-	TargetNodeID       uint                 `json:"target_node_id"`
-	TargetRootID       string               `json:"target_root_id"`
-	ConflictPolicy     ConflictPolicy       `json:"conflict_policy"`
-	Security           SecurityDecisionKind `json:"security_decision"`
-	SelectionDigest    string               `json:"selection_digest"`
-	OperationSetDigest string               `json:"operation_set_digest"`
-	DeleteSetDigest    string               `json:"delete_set_digest"`
-	EstimatedItems     int64                `json:"estimated_items"`
-	EstimatedBytes     int64                `json:"estimated_bytes"`
-	CreatedAt          time.Time            `json:"created_at"`
-	UpdatedAt          time.Time            `json:"updated_at"`
+	AbsoluteDestination         string               `json:"absolute_destination,omitempty"`
+	DatabaseTargetNodeID        uint                 `json:"database_target_node_id,omitempty"`
+	DatabaseAbsoluteDestination string               `json:"database_absolute_destination,omitempty"`
+	SchemaVersion               int                  `json:"schema_version"`
+	ID                          string               `json:"id"`
+	State                       PlanState            `json:"state"`
+	Revision                    string               `json:"revision"`
+	RepositoryID                string               `json:"repository_id"`
+	RecoveryPointID             string               `json:"recovery_point_id"`
+	TargetMode                  TargetMode           `json:"target_mode"`
+	TargetNodeID                uint                 `json:"target_node_id"`
+	TargetRootID                string               `json:"target_root_id"`
+	ConflictPolicy              ConflictPolicy       `json:"conflict_policy"`
+	Security                    SecurityDecisionKind `json:"security_decision"`
+	SelectionDigest             string               `json:"selection_digest"`
+	OperationSetDigest          string               `json:"operation_set_digest"`
+	DeleteSetDigest             string               `json:"delete_set_digest"`
+	EstimatedItems              int64                `json:"estimated_items"`
+	EstimatedBytes              int64                `json:"estimated_bytes"`
+	CreatedAt                   time.Time            `json:"created_at"`
+	UpdatedAt                   time.Time            `json:"updated_at"`
 }
 
 // RecoveryPreflightImpactView is an aggregate-only public impact product.
@@ -96,23 +100,26 @@ type RecoveryPreflightSecurityView struct {
 // semantic/final path digests, credentials, permits, exact rows, and binding
 // material while retaining the explicitly public operation summaries.
 type RecoveryPreflightView struct {
-	SchemaVersion      int                           `json:"schema_version"`
-	PlanID             string                        `json:"plan_id"`
-	Persisted          bool                          `json:"persisted"`
-	PlanRevision       string                        `json:"plan_revision,omitempty"`
-	Eligible           bool                          `json:"eligible"`
-	Preferred          bool                          `json:"preferred"`
-	Reasons            []TargetPreflightReason       `json:"reasons"`
-	PreflightID        string                        `json:"preflight_id,omitempty"`
-	PreflightRevision  string                        `json:"preflight_revision,omitempty"`
-	TargetMode         TargetMode                    `json:"target_mode,omitempty"`
-	ConflictPolicy     ConflictPolicy                `json:"conflict_policy,omitempty"`
-	OperationSetDigest string                        `json:"operation_set_digest,omitempty"`
-	DeleteSetDigest    string                        `json:"delete_set_digest,omitempty"`
-	Impact             RecoveryPreflightImpactView   `json:"impact"`
-	Security           RecoveryPreflightSecurityView `json:"security"`
-	ObservedAt         *time.Time                    `json:"observed_at,omitempty"`
-	ExpiresAt          *time.Time                    `json:"expires_at,omitempty"`
+	AbsoluteDestination         string                        `json:"absolute_destination,omitempty"`
+	DatabaseTargetNodeID        uint                          `json:"database_target_node_id,omitempty"`
+	DatabaseAbsoluteDestination string                        `json:"database_absolute_destination,omitempty"`
+	SchemaVersion               int                           `json:"schema_version"`
+	PlanID                      string                        `json:"plan_id"`
+	Persisted                   bool                          `json:"persisted"`
+	PlanRevision                string                        `json:"plan_revision,omitempty"`
+	Eligible                    bool                          `json:"eligible"`
+	Preferred                   bool                          `json:"preferred"`
+	Reasons                     []TargetPreflightReason       `json:"reasons"`
+	PreflightID                 string                        `json:"preflight_id,omitempty"`
+	PreflightRevision           string                        `json:"preflight_revision,omitempty"`
+	TargetMode                  TargetMode                    `json:"target_mode,omitempty"`
+	ConflictPolicy              ConflictPolicy                `json:"conflict_policy,omitempty"`
+	OperationSetDigest          string                        `json:"operation_set_digest,omitempty"`
+	DeleteSetDigest             string                        `json:"delete_set_digest,omitempty"`
+	Impact                      RecoveryPreflightImpactView   `json:"impact"`
+	Security                    RecoveryPreflightSecurityView `json:"security"`
+	ObservedAt                  *time.Time                    `json:"observed_at,omitempty"`
+	ExpiresAt                   *time.Time                    `json:"expires_at,omitempty"`
 }
 
 type RecoveryJobView struct {
@@ -150,12 +157,14 @@ const (
 )
 
 type RecoveryJobProgressView struct {
-	TotalItems     int64 `json:"total_items"`
-	CompletedItems int64 `json:"completed_items"`
-	SucceededItems int64 `json:"succeeded_items"`
-	SkippedItems   int64 `json:"skipped_items"`
-	FailedItems    int64 `json:"failed_items"`
-	BytesWritten   int64 `json:"bytes_written"`
+	TransferTotalBytes     *int64 `json:"transfer_total_bytes,omitempty"`
+	TransferConfirmedBytes *int64 `json:"transfer_confirmed_bytes,omitempty"`
+	TotalItems             int64  `json:"total_items"`
+	CompletedItems         int64  `json:"completed_items"`
+	SucceededItems         int64  `json:"succeeded_items"`
+	SkippedItems           int64  `json:"skipped_items"`
+	FailedItems            int64  `json:"failed_items"`
+	BytesWritten           int64  `json:"bytes_written"`
 }
 
 type RecoveryDeleteCheckpointStatus string
@@ -194,6 +203,7 @@ const (
 )
 
 type RecoveryJobItemView struct {
+	Placement       string                        `json:"placement,omitempty"`
 	ID              string                        `json:"id"`
 	Ordinal         int                           `json:"ordinal"`
 	Operation       RecoveryOperationKind         `json:"operation"`
@@ -258,6 +268,7 @@ type RecoveryResultCleanupView struct {
 // operation products, security products, estimates, locators, and expiry are
 // materialized inside Recovery.
 type CreatePlanIntentRequest struct {
+	DatabaseTarget      *GuidedDatabaseTarget `json:"-"`
 	RequesterID         uint
 	Endpoint            string
 	IdempotencyKey      string
@@ -412,7 +423,25 @@ func (service *APIService) getPlan(
 	if loaded.RowsAffected != 1 || !row.valid() {
 		return RecoveryPlanView{}, ErrRecoveryAPIObjectNotFound
 	}
-	return row.view(), nil
+	view := row.view()
+	if strings.HasPrefix(view.TargetRootID, "guided-") {
+		var split struct{ DatabaseTargetNodeID uint }
+		if err := service.db.WithContext(ctx).Model(&model.BackupAssetRecoveryPlan{}).Where("id = ? AND requester_id = ?", planID, requesterID).Take(&split).Error; err != nil {
+			return RecoveryPlanView{}, recoveryAPIError(ctx)
+		}
+		if split.DatabaseTargetNodeID != 0 {
+			target, err := readSplitTarget(ctx, service.db, planID, split.DatabaseTargetNodeID)
+			if err != nil {
+				return RecoveryPlanView{}, ErrRecoveryAPIUnavailable
+			}
+			if !ValidGuidedAbsoluteDestination(target.X.Directory) || target.X.NodeID != view.TargetNodeID {
+				return RecoveryPlanView{}, ErrRecoveryAPIUnavailable
+			}
+			view.AbsoluteDestination = target.X.Directory
+			view.DatabaseTargetNodeID, view.DatabaseAbsoluteDestination = target.Y.NodeID, target.Y.Directory
+		}
+	}
+	return view, nil
 }
 
 func (service *APIService) GetJob(
@@ -501,19 +530,9 @@ func (service *APIService) ListJobItems(
 			return loadErr
 		}
 		result.Total = int64(len(whole))
-		var rows []recoveryAPIJobItemRow
-		loaded := tx.WithContext(ctx).Table((model.BackupAssetRecoveryJobItem{}).TableName()).
-			Select(`id, ordinal, operation_kind, outcome, estimated_bytes, bytes_written,
-				verified_size, failure_category, created_at, updated_at`).
-			Where("job_id = ?", jobID).Order("ordinal ASC").Order("id ASC").
-			Limit(pageSize).Offset(offset).Find(&rows)
-		if loaded.Error != nil {
-			return loaded.Error
-		}
-		if err := validateRecoveryAPIJobItemRows(rows, offset); err != nil {
-			return err
-		}
-		for _, row := range rows {
+		// Slice the exact product whose allocation and totals were checked.
+		start := min(offset, len(whole))
+		for _, row := range whole[start:min(start+pageSize, len(whole))] {
 			item, mapErr := row.view()
 			if mapErr != nil {
 				return mapErr
@@ -858,6 +877,7 @@ func (row recoveryAPIPlanRow) view() RecoveryPlanView {
 }
 
 type recoveryAPIJobRow struct {
+	DatabaseTargetNodeID    uint
 	ID                      string
 	PlanID                  string
 	PlanTransitionRevision  uint64
@@ -913,6 +933,7 @@ func loadOwnedRecoveryAPIJob(tx *gorm.DB, requesterID uint, jobID string) (recov
 	var row recoveryAPIJobRow
 	loaded := tx.Table((model.BackupAssetRecoveryJob{}).TableName()+" AS jobs").
 		Select(`jobs.id, jobs.plan_id, plans.transition_revision AS plan_transition_revision,
+			plans.database_target_node_id,
 			plans.conflict_policy AS plan_conflict_policy, plans.endpoint AS plan_endpoint, plans.requester_id AS plan_requester_id, jobs.state, jobs.failure_category,
 			jobs.transition_revision, jobs.target_mode, jobs.target_node_id, jobs.target_root_id,
 			jobs.estimated_items, jobs.estimated_bytes, jobs.plaintext_deadline,
@@ -1114,6 +1135,9 @@ func (service *APIService) projectRecoveryAPIDeleteCheckpointTx(
 }
 
 type recoveryAPIJobItemRow struct {
+	EntryID         string
+	SourceOnly      bool
+	placement       string
 	ID              string
 	Ordinal         int
 	OperationKind   string
@@ -1161,7 +1185,7 @@ func (row recoveryAPIJobItemRow) view() (RecoveryJobItemView, error) {
 		return RecoveryJobItemView{}, ErrRecoveryAPIUnavailable
 	}
 	return RecoveryJobItemView{
-		ID: row.ID, Ordinal: row.Ordinal, Operation: operation, Outcome: outcome,
+		ID: row.ID, Ordinal: row.Ordinal, Operation: operation, Outcome: outcome, Placement: row.placement,
 		EstimatedBytes: row.EstimatedBytes, BytesWritten: row.BytesWritten, VerifiedSize: row.VerifiedSize,
 		FailureCategory: failure, CreatedAt: row.CreatedAt.UTC(), UpdatedAt: row.UpdatedAt.UTC(),
 	}, nil
@@ -1177,6 +1201,9 @@ func validateRecoveryAPIJobItemRows(rows []recoveryAPIJobItemRow, firstOrdinal i
 		if err != nil || row.Ordinal != firstOrdinal+index {
 			return ErrRecoveryAPIUnavailable
 		}
+		if row.SourceOnly != (item.Placement == splitSourceOnly && item.Outcome == RecoveryJobItemSucceeded) {
+			return ErrRecoveryAPIUnavailable
+		}
 		switch item.Outcome {
 		case RecoveryJobItemPending:
 			if item.BytesWritten != 0 || item.VerifiedSize != 0 {
@@ -1189,7 +1216,11 @@ func validateRecoveryAPIJobItemRows(rows []recoveryAPIJobItemRow, firstOrdinal i
 		case RecoveryJobItemSucceeded:
 			switch item.Operation {
 			case RecoveryOperationCreate, RecoveryOperationOverwrite:
-				if item.BytesWritten != item.EstimatedBytes || item.VerifiedSize != item.EstimatedBytes {
+				written := item.EstimatedBytes
+				if row.SourceOnly && item.Operation == RecoveryOperationCreate {
+					written = 0
+				}
+				if item.BytesWritten != written || item.VerifiedSize != item.EstimatedBytes {
 					return ErrRecoveryAPIUnavailable
 				}
 			case RecoveryOperationDelete:
@@ -1280,21 +1311,32 @@ func loadValidatedRecoveryAPIJobProduct(
 		return nil, RecoveryJobProgressView{}, ErrRecoveryAPIUnavailable
 	}
 	var rows []recoveryAPIJobItemRow
-	loaded := tx.Table((model.BackupAssetRecoveryJobItem{}).TableName()).
-		Select(`id, ordinal, operation_kind, outcome, estimated_bytes, bytes_written,
-			verified_size, failure_category, created_at, updated_at`).
-		Where("job_id = ?", job.ID).Order("ordinal ASC").Order("id ASC").
-		Limit(exactSelectionMaxItems + 1).Find(&rows)
+	query := tx.Table((model.BackupAssetRecoveryJobItem{}).TableName() + " AS i")
+	fields := `i.id, i.ordinal, i.operation_kind, i.outcome, i.estimated_bytes, i.bytes_written,
+		i.verified_size, i.failure_category, i.created_at, i.updated_at, i.source_only`
+	if job.DatabaseTargetNodeID != 0 {
+		query = query.Joins("LEFT JOIN " + (model.BackupAssetRecoveryPlanItem{}).TableName() + " AS p ON p.id = i.plan_item_id AND p.plan_id = i.plan_id")
+		fields += ", p.entry_id"
+	}
+	loaded := query.Select(fields).Where("i.job_id = ? AND i.plan_id = ?", job.ID, job.PlanID).
+		Order("i.ordinal ASC").Order("i.id ASC").Limit(exactSelectionMaxItems + 1).Find(&rows)
 	if loaded.Error != nil {
 		return nil, RecoveryJobProgressView{}, loaded.Error
 	}
 	if len(rows) > exactSelectionMaxItems {
 		return nil, RecoveryJobProgressView{}, ErrRecoveryAPIUnavailable
 	}
+	var transfer RecoveryJobProgressView
+	if job.DatabaseTargetNodeID != 0 {
+		if err := projectSplitTransfers(tx, job, rows, &transfer); err != nil {
+			return nil, RecoveryJobProgressView{}, err
+		}
+	}
 	progress, err := validateRecoveryAPIJobProduct(job, rows)
 	if err != nil {
 		return nil, RecoveryJobProgressView{}, err
 	}
+	progress.TransferTotalBytes, progress.TransferConfirmedBytes = transfer.TransferTotalBytes, transfer.TransferConfirmedBytes
 	return rows, progress, nil
 }
 

@@ -44,6 +44,7 @@ func setupNodeSummaryRouterRBACFixture(t *testing.T) nodeSummaryRouterRBACFixtur
 	if err := db.AutoMigrate(
 		&model.User{}, &model.TokenRevocation{}, &model.AuditLog{},
 		&model.Node{}, &model.NodeOwner{}, &model.Alert{}, &model.Task{}, &model.TaskRun{}, &model.RestoreDrillEvidence{},
+		&model.TaskBackupSourceNode{}, &model.TaskRunSourceNode{}, &model.AlertSourceNode{},
 	); err != nil {
 		t.Fatalf("migrate test db: %v", err)
 	}

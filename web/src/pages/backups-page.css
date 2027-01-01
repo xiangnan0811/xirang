@@ -82,4 +82,40 @@
       padding-bottom: 6rem;
     }
   }
+
+  .recovery-batch-finish-option:has(:checked) {
+    border-color: hsl(var(--primary) / 0.6);
+  }
+
+  .recovery-batch-col-task {
+    min-width: 140px;
+  }
+
+  .recovery-batch-col-target {
+    min-width: 340px;
+  }
+
+  .recovery-batch-col-status {
+    min-width: 200px;
+  }
+
+  .recovery-batch-compact-action {
+    min-height: calc(var(--spacing) * 11);
+  }
+
+  @media (min-width: 40rem) {
+    .application-port-row {
+      grid-template-columns: minmax(0, 10rem) minmax(0, 1fr);
+    }
+
+    .database-target-panel {
+      padding-left: calc(var(--spacing) * 6);
+    }
+  }
+
+  @media (min-width: 48rem) {
+    .recovery-batch-compact-action {
+      min-height: calc(var(--spacing) * 8);
+    }
+  }
 }

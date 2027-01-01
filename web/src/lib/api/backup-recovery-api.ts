@@ -1,4 +1,5 @@
 import { request, type RequestOptions } from "./core";
+import { isGuidedAbsoluteDestination } from "./guided-destination";
 
 export type RecoveryProduct<T> =
   | { status: "available"; value: T }
@@ -21,6 +22,21 @@ export type RecoveryConflictPolicy =
   | "exact_mirror";
 export type RecoverySecurityDecision = "allow_clean" | "block" | "admin_override";
 
+/** Separate PostgreSQL target bound to a whole-point composed guided restore. */
+export interface RecoveryDatabaseTarget {
+  targetNodeId: number;
+  absoluteDestination: string;
+}
+
+/** Strict paired comparison; single-node plans match only when both targets are undefined. */
+export function sameDatabaseTarget(
+  a?: RecoveryDatabaseTarget,
+  b?: RecoveryDatabaseTarget,
+): boolean {
+  if (a === undefined || b === undefined) return a === undefined && b === undefined;
+  return a.targetNodeId === b.targetNodeId && a.absoluteDestination === b.absoluteDestination;
+}
+
 export interface RecoveryPlan {
   id: string;
   state: RecoveryPlanState;
@@ -30,6 +46,9 @@ export interface RecoveryPlan {
   targetMode: RecoveryTargetMode;
   targetNodeId: number;
   targetRootId: string;
+  /** Application absolute path; present only on split plans paired with `databaseTarget`. */
+  absoluteDestination?: string;
+  databaseTarget?: RecoveryDatabaseTarget;
   conflictPolicy: RecoveryConflictPolicy;
   securityDecision: RecoverySecurityDecision;
   estimatedItems: number;
@@ -81,6 +100,9 @@ export interface RecoveryPreflight {
   preflightId: string | null;
   targetMode: RecoveryTargetMode | null;
   conflictPolicy: RecoveryConflictPolicy | null;
+  /** Application absolute path; present only on split preflights paired with `databaseTarget`. */
+  absoluteDestination?: string;
+  databaseTarget?: RecoveryDatabaseTarget;
   impact: RecoveryImpact;
   security: {
     decision: RecoverySecurityDecision;
@@ -166,14 +188,20 @@ const workspaceReasons = [
   "workspace_missing", "identity_changed", "marker_missing", "marker_invalid", "access", "timeout", "unconfirmed",
 ] as const;
 
-type WorkspaceCleanup =
+export type WorkspaceCleanup =
   | { status: "pending" | "cleaned" }
+  | { status: "stopped"; reason: "workspace_missing" }
   | { status: "retry"; reason: typeof workspaceReasons[number]; retryAt: string };
 
 function mapWorkspaceCleanup(raw: unknown): WorkspaceCleanup | null {
   if (!isRawObject(raw)) return null;
   if (raw.status === "pending" || raw.status === "cleaned") {
     return hasOnlyKeys(raw, new Set(["status"])) ? { status: raw.status } : null;
+  }
+  if (raw.status === "stopped") {
+    return hasOnlyKeys(raw, new Set(["status", "reason"])) && raw.reason === "workspace_missing"
+      ? { status: "stopped", reason: "workspace_missing" }
+      : null;
   }
   if (raw.status !== "retry" || !hasOnlyKeys(raw, new Set(["status", "reason", "retry_at"]))) return null;
   const reason = oneOf(raw.reason, workspaceReasons);
@@ -198,6 +226,8 @@ export interface RecoveryJob {
     skippedItems: number;
     failedItems: number;
     bytesWritten: number;
+    transferTotalBytes?: number;
+    transferConfirmedBytes?: number;
   };
   failureCategory: RecoveryFailureCategory | null;
   deleteCheckpoint: RecoveryDeleteCheckpoint | null;
@@ -212,12 +242,14 @@ export interface RecoveryJob {
 
 export type RecoveryOperation = "create" | "overwrite" | "skip" | "delete";
 export type RecoveryItemOutcome = "pending" | "succeeded" | "skipped" | "failed";
+export type RecoveryItemPlacement = "source_only" | "application" | "database" | "both";
 
 export interface RecoveryJobItem {
   id: string;
   ordinal: number;
   operation: RecoveryOperation;
   outcome: RecoveryItemOutcome;
+  placement?: RecoveryItemPlacement;
   estimatedBytes: number;
   bytesWritten: number;
   verifiedSize: number;
@@ -249,7 +281,7 @@ export interface RecoveryResultPage extends RecoveryPage<RecoveryResult> {
 
 type RawObject = Record<string, unknown>;
 
-const planKeys = new Set([
+const planRequiredKeys = [
   "schema_version",
   "id",
   "state",
@@ -268,7 +300,13 @@ const planKeys = new Set([
   "estimated_bytes",
   "created_at",
   "updated_at",
-]);
+] as const;
+const databaseTargetWireKeys = [
+  "database_target_node_id",
+  "database_absolute_destination",
+] as const;
+const splitWireKeys = [...databaseTargetWireKeys, "absolute_destination"] as const;
+const planKeys = new Set([...planRequiredKeys, ...splitWireKeys]);
 
 function unavailable<T>(): RecoveryProduct<T> {
   return { status: "unavailable", reason: "invalid_product" };
@@ -352,8 +390,41 @@ export function currentRecoveryJobOutcome(job: Pick<RecoveryJob, "outcome" | "gu
   return job.outcome;
 }
 
+/**
+ * Decodes the optional paired `database_target_node_id` / `database_absolute_destination` fields:
+ * null when both are absent, undefined when half-present, malformed or equal to the application node.
+ */
+export function mapDatabaseTargetPair(
+  value: RawObject,
+  applicationNodeId?: number,
+): RecoveryDatabaseTarget | null | undefined {
+  const hasNodeId = Object.hasOwn(value, "database_target_node_id");
+  const hasDestination = Object.hasOwn(value, "database_absolute_destination");
+  if (!hasNodeId && !hasDestination) return null;
+  if (!hasNodeId || !hasDestination) return undefined;
+  const targetNodeId = safePositiveInteger(value.database_target_node_id);
+  const absoluteDestination = value.database_absolute_destination;
+  if (targetNodeId === null || !isGuidedAbsoluteDestination(absoluteDestination)) return undefined;
+  if (applicationNodeId !== undefined && targetNodeId === applicationNodeId) return undefined;
+  return { targetNodeId, absoluteDestination };
+}
+
+/**
+ * Decodes the application `absolute_destination` paired with a split database target:
+ * null when single-node and absent, undefined when half-paired or malformed.
+ */
+export function mapSplitAbsoluteDestination(
+  value: RawObject,
+  databaseTarget: RecoveryDatabaseTarget | null,
+): string | null | undefined {
+  const hasDestination = Object.hasOwn(value, "absolute_destination");
+  if (databaseTarget === null) return hasDestination ? undefined : null;
+  if (!hasDestination || !isGuidedAbsoluteDestination(value.absolute_destination)) return undefined;
+  return value.absolute_destination;
+}
+
 export function mapRecoveryPlanProduct(value: unknown): RecoveryProduct<RecoveryPlan> {
-  if (!isRawObject(value) || !hasOnlyKeys(value, planKeys) || value.schema_version !== 1) {
+  if (!isRawObject(value) || !hasAllowedKeys(value, planKeys, planRequiredKeys) || value.schema_version !== 1) {
     return unavailable();
   }
   const id = opaqueId(value.id);
@@ -376,12 +447,18 @@ export function mapRecoveryPlanProduct(value: unknown): RecoveryProduct<Recovery
   const estimatedBytes = safeCount(value.estimated_bytes);
   const createdAt = utcInstant(value.created_at);
   const updatedAt = utcInstant(value.updated_at);
+  const databaseTarget = targetNodeId === null ? undefined : mapDatabaseTargetPair(value, targetNodeId);
+  const absoluteDestination = databaseTarget === undefined
+    ? undefined
+    : mapSplitAbsoluteDestination(value, databaseTarget);
   if (id === null || state === null || revision === null || repositoryId === null || recoveryPointId === null ||
     targetMode === null || targetNodeId === null || typeof value.target_root_id !== "string" ||
     value.target_root_id.length === 0 || value.target_root_id.length > 32 || conflictPolicy === null ||
     securityDecision === null || selectionDigest === null || operationSetDigest === null || deleteSetDigest === null ||
     estimatedItems === null || estimatedBytes === null || createdAt === null ||
-    updatedAt === null || updatedAt < createdAt || (conflictPolicy === "exact_mirror" && targetMode !== "in_place")) {
+    updatedAt === null || updatedAt < createdAt || (conflictPolicy === "exact_mirror" && targetMode !== "in_place") ||
+    databaseTarget === undefined || absoluteDestination === undefined ||
+    (databaseTarget !== null && (targetMode !== "isolated" || conflictPolicy !== "fail_on_conflict"))) {
     return unavailable();
   }
   return {
@@ -395,6 +472,8 @@ export function mapRecoveryPlanProduct(value: unknown): RecoveryProduct<Recovery
       targetMode,
       targetNodeId,
       targetRootId: value.target_root_id,
+      ...(absoluteDestination !== null ? { absoluteDestination } : {}),
+      ...(databaseTarget !== null ? { databaseTarget } : {}),
       conflictPolicy,
       securityDecision,
       estimatedItems,
@@ -416,7 +495,7 @@ const findingCategories = ["malware", "suspicious", "test_signature"] as const;
 const preflightKeys = new Set([
   "schema_version", "plan_id", "persisted", "plan_revision", "eligible", "preferred", "reasons",
   "preflight_id", "preflight_revision", "target_mode", "conflict_policy", "operation_set_digest",
-  "delete_set_digest", "impact", "security", "observed_at", "expires_at",
+  "delete_set_digest", "impact", "security", "observed_at", "expires_at", ...splitWireKeys,
 ]);
 const preflightBaseKeys = [
   "schema_version", "plan_id", "persisted", "eligible", "preferred", "reasons", "impact", "security",
@@ -469,22 +548,32 @@ export function mapRecoveryPreflightProduct(value: unknown): RecoveryProduct<Rec
   const decision = oneOf(value.security.decision, ["allow_clean", "block", "admin_override"] as const);
   const findingCount = safeCount(value.security.finding_count);
   const overridableCategories = stringArrayOf(value.security.overridable_categories, findingCategories);
+  const databaseTarget = mapDatabaseTargetPair(value);
+  const absoluteDestination = databaseTarget === undefined
+    ? undefined
+    : mapSplitAbsoluteDestination(value, databaseTarget);
   if (planId === null || typeof value.eligible !== "boolean" || typeof value.preferred !== "boolean" ||
     reasons === null || impact === null || decision === null || findingCount === null || overridableCategories === null ||
+    databaseTarget === undefined || absoluteDestination === undefined ||
     (value.preferred && !value.eligible) || (value.eligible && reasons.length > 0) ||
     (decision === "allow_clean" && (findingCount !== 0 || overridableCategories.length !== 0)) ||
     (decision === "block" && (findingCount === 0 || value.eligible)) ||
     (overridableCategories.length > findingCount)) return unavailable();
 
   if (!value.persisted) {
-    if (Object.keys(value).some((key) => !preflightBaseKeys.includes(key as typeof preflightBaseKeys[number]))) {
+    if (Object.keys(value).some((key) =>
+      !preflightBaseKeys.includes(key as typeof preflightBaseKeys[number]) &&
+      !splitWireKeys.includes(key as typeof splitWireKeys[number]))) {
       return unavailable();
     }
     return {
       status: "available",
       value: {
         planId, persisted: false, planRevision: null, eligible: value.eligible, preferred: value.preferred,
-        reasons, preflightId: null, targetMode: null, conflictPolicy: null, impact,
+        reasons, preflightId: null, targetMode: null, conflictPolicy: null,
+        ...(absoluteDestination !== null ? { absoluteDestination } : {}),
+        ...(databaseTarget !== null ? { databaseTarget } : {}),
+        impact,
         security: { decision, findingCount, overridableCategories }, observedAt: null, expiresAt: null,
       },
     };
@@ -502,12 +591,18 @@ export function mapRecoveryPreflightProduct(value: unknown): RecoveryProduct<Rec
     value.preflight_revision.length === 0 || value.preflight_revision.length > 128 || targetMode === null ||
     conflictPolicy === null || digest(value.operation_set_digest) === null || digest(value.delete_set_digest) === null ||
     observedAt === null || expiresAt === null || expiresAt <= observedAt ||
-    (conflictPolicy === "exact_mirror" && targetMode !== "in_place")) return unavailable();
+    (conflictPolicy === "exact_mirror" && targetMode !== "in_place") ||
+    (databaseTarget !== null && (targetMode !== "isolated" || conflictPolicy !== "fail_on_conflict"))) {
+    return unavailable();
+  }
   return {
     status: "available",
     value: {
       planId, persisted: true, planRevision, eligible: value.eligible, preferred: value.preferred, reasons,
-      preflightId, targetMode, conflictPolicy, impact,
+      preflightId, targetMode, conflictPolicy,
+      ...(absoluteDestination !== null ? { absoluteDestination } : {}),
+      ...(databaseTarget !== null ? { databaseTarget } : {}),
+      impact,
       security: { decision, findingCount, overridableCategories }, observedAt, expiresAt,
     },
   };
@@ -595,9 +690,10 @@ function mapResultSet(value: unknown): RecoveryResultSet | null {
   return { id, lifecycle, plaintextDeadline, hardDeadline, createdAt, updatedAt };
 }
 
-const progressKeys = new Set([
+const progressRequiredKeys = [
   "total_items", "completed_items", "succeeded_items", "skipped_items", "failed_items", "bytes_written",
-]);
+] as const;
+const progressKeys = new Set([...progressRequiredKeys, "transfer_total_bytes", "transfer_confirmed_bytes"]);
 const checkpointKeys = new Set(["id", "attempt_id", "expected_plan_revision", "status", "expires_at"]);
 const jobKeys = new Set([
   "schema_version", "id", "plan_id", "state", "revision", "target_mode", "target_node_id", "target_root_id",
@@ -619,7 +715,9 @@ const FINISHED_OUTCOMES: Partial<Record<RecoveryJobOutcome, true>> = {
 
 export function mapRecoveryJobProduct(value: unknown): RecoveryProduct<RecoveryJob> {
   if (!isRawObject(value) || value.schema_version !== 1 || !hasAllowedKeys(value, jobKeys, jobRequiredKeys) ||
-    !isRawObject(value.progress) || !hasOnlyKeys(value.progress, progressKeys)) return unavailable();
+    !isRawObject(value.progress) || !hasAllowedKeys(value.progress, progressKeys, progressRequiredKeys)) {
+    return unavailable();
+  }
   const id = opaqueId(value.id);
   const planId = opaqueId(value.plan_id);
   const outcome = oneOf(value.state, [
@@ -637,6 +735,10 @@ export function mapRecoveryJobProduct(value: unknown): RecoveryProduct<RecoveryJ
   const skippedItems = safeCount(value.progress.skipped_items);
   const failedItems = safeCount(value.progress.failed_items);
   const bytesWritten = safeCount(value.progress.bytes_written);
+  const hasTransferTotal = Object.hasOwn(value.progress, "transfer_total_bytes");
+  const hasTransferConfirmed = Object.hasOwn(value.progress, "transfer_confirmed_bytes");
+  const transferTotalBytes = hasTransferTotal ? safeCount(value.progress.transfer_total_bytes) : null;
+  const transferConfirmedBytes = hasTransferConfirmed ? safeCount(value.progress.transfer_confirmed_bytes) : null;
   const createdAt = utcInstant(value.created_at);
   const updatedAt = utcInstant(value.updated_at);
   const failureCategory = value.failure_category === undefined
@@ -652,13 +754,17 @@ export function mapRecoveryJobProduct(value: unknown): RecoveryProduct<RecoveryJ
     (value.failure_category !== undefined && failureCategory === null) ||
     (value.plaintext_deadline !== undefined && plaintextDeadline === null) || totalItems !== estimatedItems ||
     completedItems !== succeededItems + skippedItems + failedItems || completedItems > totalItems ||
-    bytesWritten > estimatedBytes || guidedReadiness === undefined ||
+    bytesWritten > estimatedBytes || hasTransferTotal !== hasTransferConfirmed ||
+    (hasTransferTotal && (transferTotalBytes === null || transferConfirmedBytes === null ||
+      transferConfirmedBytes > transferTotalBytes)) ||
+    guidedReadiness === undefined ||
     (guidedReadiness !== null && (!FINISHED_OUTCOMES[outcome] ||
       guidedReadiness.checkedAt < Date.parse(createdAt)))) return unavailable();
 
   switch (outcome) {
     case "queued":
-      if (failureCategory !== null || completedItems !== 0 || bytesWritten !== 0) return unavailable();
+      if (failureCategory !== null || completedItems !== 0 || bytesWritten !== 0 ||
+        (transferConfirmedBytes !== null && transferConfirmedBytes !== 0)) return unavailable();
       break;
     case "running":
     case "cancel_requested":
@@ -673,7 +779,8 @@ export function mapRecoveryJobProduct(value: unknown): RecoveryProduct<RecoveryJ
     case "needs_attention":
     case "failed":
       if (failureCategory === null || (failureCategory === "pre_write_failed" &&
-        (outcome !== "failed" || completedItems !== 0 || bytesWritten !== 0))) return unavailable();
+        (outcome !== "failed" || completedItems !== 0 || bytesWritten !== 0 ||
+          (transferConfirmedBytes !== null && transferConfirmedBytes !== 0)))) return unavailable();
       break;
   }
 
@@ -704,7 +811,12 @@ export function mapRecoveryJobProduct(value: unknown): RecoveryProduct<RecoveryJ
     value: {
       id, planId, outcome, revision, targetMode, targetNodeId, targetRootId: value.target_root_id,
       estimatedItems, estimatedBytes,
-      progress: { totalItems, completedItems, succeededItems, skippedItems, failedItems, bytesWritten },
+      progress: {
+        totalItems, completedItems, succeededItems, skippedItems, failedItems, bytesWritten,
+        ...(transferTotalBytes !== null && transferConfirmedBytes !== null
+          ? { transferTotalBytes, transferConfirmedBytes }
+          : {}),
+      },
       failureCategory, deleteCheckpoint, resultSet, plaintextDeadline, guidedReadiness, createdAt, updatedAt,
       ...(workspaceCleanup && { workspaceCleanup }),
     },
@@ -712,8 +824,9 @@ export function mapRecoveryJobProduct(value: unknown): RecoveryProduct<RecoveryJ
 }
 
 const itemPageKeys = new Set(["schema_version", "job_id", "page", "page_size", "total", "items"]);
+const itemPlacements = ["source_only", "application", "database", "both"] as const;
 const itemKeys = new Set([
-  "id", "ordinal", "operation", "outcome", "estimated_bytes", "bytes_written", "verified_size",
+  "id", "ordinal", "operation", "outcome", "placement", "estimated_bytes", "bytes_written", "verified_size",
   "failure_category", "created_at", "updated_at",
 ]);
 
@@ -740,6 +853,8 @@ export function mapRecoveryJobItemPageProduct(value: unknown): RecoveryProduct<R
     const ordinal = safeCount(raw.ordinal);
     const operation = oneOf(raw.operation, ["create", "overwrite", "skip", "delete"] as const);
     const outcome = oneOf(raw.outcome, ["pending", "succeeded", "skipped", "failed"] as const);
+    const hasPlacement = Object.hasOwn(raw, "placement");
+    const placement = hasPlacement ? oneOf(raw.placement, itemPlacements) : null;
     const estimatedBytes = safeCount(raw.estimated_bytes);
     const bytesWritten = safeCount(raw.bytes_written);
     const verifiedSize = safeCount(raw.verified_size);
@@ -747,7 +862,7 @@ export function mapRecoveryJobItemPageProduct(value: unknown): RecoveryProduct<R
     const createdAt = utcInstant(raw.created_at);
     const updatedAt = utcInstant(raw.updated_at);
     if (id === null || ids.has(id) || ordinal === null || ordinal !== expectedPage.offset + index ||
-      operation === null || outcome === null ||
+      operation === null || outcome === null || (hasPlacement && placement === null) ||
       estimatedBytes === null || bytesWritten === null || verifiedSize === null || createdAt === null || updatedAt === null ||
       updatedAt < createdAt || (raw.failure_category !== undefined && failureCategory === null) ||
       (outcome === "failed" && failureCategory === null) || (outcome !== "failed" && failureCategory !== null) ||
@@ -755,14 +870,17 @@ export function mapRecoveryJobItemPageProduct(value: unknown): RecoveryProduct<R
       (outcome === "skipped" && (operation !== "skip" || bytesWritten !== 0)) ||
       (outcome === "succeeded" && (
         operation === "skip" ||
-        ((operation === "create" || operation === "overwrite") &&
-          (bytesWritten !== estimatedBytes || verifiedSize !== estimatedBytes)) ||
+        ((operation === "create" || operation === "overwrite") && (
+          placement === "source_only"
+            ? (bytesWritten !== 0 || verifiedSize !== estimatedBytes)
+            : (bytesWritten !== estimatedBytes || verifiedSize !== estimatedBytes)
+        )) ||
         (operation === "delete" && (bytesWritten !== 0 || verifiedSize !== 0))
       )) || bytesWritten > estimatedBytes) return unavailable();
     ids.add(id);
     items.push({
-      id, ordinal, operation, outcome, estimatedBytes, bytesWritten, verifiedSize,
-      failureCategory, createdAt, updatedAt,
+      id, ordinal, operation, outcome, ...(placement !== null ? { placement } : {}),
+      estimatedBytes, bytesWritten, verifiedSize, failureCategory, createdAt, updatedAt,
     });
   }
   return { status: "available", value: { jobId, page, pageSize, total, items } };

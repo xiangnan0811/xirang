@@ -259,6 +259,18 @@ type RsyncRestoreSource interface {
 	Close() error
 }
 
+// WithPinnedRecoveryObservation borrows only the source's live filesystem
+// evidence. The owner still controls its lifetime. No grant, lease, or scan
+// decision is cached. Providers without a matching proof keep full checks.
+func WithPinnedRecoveryObservation(ctx context.Context, source RsyncRestoreSource) context.Context {
+	if pinned, ok := source.(interface {
+		WithPinnedRecoveryObservation(context.Context) context.Context
+	}); ok {
+		return pinned.WithPinnedRecoveryObservation(ctx)
+	}
+	return ctx
+}
+
 // RsyncRestoreSourceResolver resolves a scalar Rsync source binding to an
 // opaque declared-entry capability. It intentionally accepts no locator,
 // root, task, or provider-private source material.

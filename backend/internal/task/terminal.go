@@ -348,6 +348,9 @@ func (m *Manager) failTaskRunBeforeExecutor(ctx context.Context, runID uint, mes
 			if taskResult.RowsAffected != 1 {
 				return errTaskRunCASLost
 			}
+			if err := updateCacheWriter(tx, taskEntity, run.ID, taskUpdates); err != nil {
+				return err
+			}
 			effectTask.Status = string(taskStatus)
 			effectTask.RetryCount = newRetryCount
 			effectTask.LastError = sanitizedMessage
@@ -594,7 +597,7 @@ func (m *Manager) cancelOwnedRunningTask(taskID uint, message string) (bool, err
 			if updated.RowsAffected != 1 {
 				return errTaskCancelConflict
 			}
-			return nil
+			return restoreCacheWriter(tx, taskEntity)
 		}
 		if taskStatus != StatusPending && taskStatus != StatusRunning && taskStatus != StatusRetrying {
 			return nil
@@ -625,7 +628,10 @@ func (m *Manager) cancelOwnedRunningTask(taskID uint, message string) (bool, err
 		if updated.RowsAffected != 1 {
 			return errTaskCancelConflict
 		}
-		return nil
+		if err := discardPriorCacheWriter(tx, taskEntity); err != nil {
+			return err
+		}
+		return updateCacheWriter(tx, taskEntity, retryRun.ID, taskUpdates)
 	})
 	if err != nil {
 		return false, err
@@ -1136,6 +1142,12 @@ func (m *Manager) terminalizeTaskRunTx(
 			}
 			if result.RowsAffected != 1 {
 				return errTaskRunCASLost
+			}
+			if err := updateCacheWriter(tx, taskEntity, runID, taskUpdates); err != nil {
+				return err
+			}
+			if err := discardPriorCacheWriter(tx, taskEntity); err != nil {
+				return err
 			}
 		}
 
@@ -1887,6 +1899,9 @@ func (m *Manager) executeRetryTaskRunEffect(ctx context.Context, effect model.Ta
 				if updated.RowsAffected != 1 {
 					return errTaskRunCASLost
 				}
+				if err := updateCacheWriter(tx, taskEntity, currentEffect.TaskRunID, updates); err != nil {
+					return err
+				}
 			}
 			return markTaskRunEffectSucceededTx(tx, currentEffect.ID, m.executionOwnerID)
 		}
@@ -1951,6 +1966,9 @@ func (m *Manager) executeRetryTaskRunEffect(ctx context.Context, effect model.Ta
 				if updated.RowsAffected != 1 {
 					return errTaskRunCASLost
 				}
+				if err := updateCacheWriter(tx, taskEntity, latestRun.ID, updates); err != nil {
+					return err
+				}
 				return markTaskRunEffectSucceededTx(tx, currentEffect.ID, m.executionOwnerID)
 			}
 		}
@@ -1986,7 +2004,7 @@ func (m *Manager) executeRetryTaskRunEffect(ctx context.Context, effect model.Ta
 		if latestRun.ManualBackupOnly {
 			retryRun.BackupConfigFingerprint = latestRun.BackupConfigFingerprint
 		}
-		if err := tx.Create(&retryRun).Error; err != nil {
+		if err := freezeChildSources(tx, taskEntity, &retryRun); err != nil {
 			return err
 		}
 		retryRunID = retryRun.ID
@@ -2223,6 +2241,7 @@ func (m *Manager) cancelPendingDurableRun(ctx context.Context, runID, taskID uin
 			if taskUpdated.RowsAffected != 1 {
 				return errTaskRunCASLost
 			}
+			return updateCacheWriter(tx, taskEntity, run.ID, taskUpdates)
 		}
 		return nil
 	})
@@ -2394,7 +2413,7 @@ func (m *Manager) failTaskRunEffect(effect *model.TaskRunEffect, effectErr error
 		if taskUpdated.RowsAffected != 1 {
 			return errTaskRunCASLost
 		}
-		return nil
+		return updateCacheWriter(tx, taskEntity, latestRun.ID, taskUpdates)
 	})
 	if err != nil {
 		return err

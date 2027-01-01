@@ -103,11 +103,11 @@ function ProgressSummary({ job }: { job: RecoveryJob }) {
         </div>
         <div className="min-w-0">
           <dt className="text-muted-foreground">{t("backupAssets.recovery.job.bytesWritten")}</dt>
-          <dd className="mt-0.5 font-mono tabular-nums">{formatBytes(bytesWritten)}</dd>
+          <dd className="mt-0.5 font-mono tabular-nums">{formatBytes(job.progress.transferConfirmedBytes ?? bytesWritten)}</dd>
         </div>
         <div className="min-w-0">
-          <dt className="text-muted-foreground">{t("backupAssets.recovery.impact.estimatedBytes")}</dt>
-          <dd className="mt-0.5 font-mono tabular-nums">{formatBytes(job.estimatedBytes)}</dd>
+          <dt className="text-muted-foreground">{t(job.progress.transferTotalBytes == null ? "backupAssets.recovery.impact.estimatedBytes" : "backupAssets.recovery.job.transferTotal")}</dt>
+          <dd className="mt-0.5 font-mono tabular-nums">{formatBytes(job.progress.transferTotalBytes ?? job.estimatedBytes)}</dd>
         </div>
       </dl>
     </div>
@@ -230,12 +230,15 @@ export function RecoveryJobPanel({
                   <span className="min-w-0 [overflow-wrap:anywhere]">
                     <span className="mr-2 font-mono text-muted-foreground">{item.ordinal + 1}</span>
                     <span className="block">{t(`backupAssets.recovery.job.operation.${item.operation}`)}</span>
+                    {item.placement ? <span className="block">{t(`backupAssets.recovery.job.placement.${item.placement}`)}</span> : null}
                     <span className="block text-[11px] text-muted-foreground">
                       {t(`backupAssets.recovery.job.itemOutcome.${item.outcome}`)}
                       {item.failureCategory ? ` · ${t(`backupAssets.recovery.job.failure.${item.failureCategory}`)}` : ""}
                     </span>
                   </span>
-                  <span className="font-mono tabular-nums text-muted-foreground">{formatBytes(item.bytesWritten)}</span>
+                  <span className="font-mono tabular-nums text-muted-foreground">
+                    {item.placement === "both" && item.bytesWritten > 0 ? "2 × " : null}{formatBytes(item.bytesWritten)}
+                  </span>
                 </li>
               ))}
             </ul>

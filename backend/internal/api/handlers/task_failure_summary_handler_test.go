@@ -39,7 +39,7 @@ type taskFailureSummaryTestData struct {
 
 func newTaskFailureSummaryTestFixture(t *testing.T, engine string) taskFailureSummaryTestFixture {
 	t.Helper()
-	db := openR306DB(t, engine, &model.User{}, &model.Node{}, &model.NodeOwner{}, &model.Task{}, &model.TaskRun{})
+	db := openR306DB(t, engine, &model.User{}, &model.Node{}, &model.NodeOwner{}, &model.Task{}, &model.TaskRun{}, &model.TaskBackupSourceNode{}, &model.TaskRunSourceNode{})
 	now := time.Date(2026, 4, 21, 10, 0, 0, 0, time.UTC)
 
 	users := []model.User{

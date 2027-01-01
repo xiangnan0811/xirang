@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -852,7 +853,7 @@ func TestLaunchDescribeLargeResponse(t *testing.T) {
 		t.Fatalf("valid launch request: %v", err)
 	}
 	var decoded Request
-	if json.Unmarshal(frame.payload, &decoded) != nil || decoded.Launch == nil || *decoded.Launch != *request.Launch || decoded.ExpectedPublishedIdentity == nil {
+	if json.Unmarshal(frame.payload, &decoded) != nil || !reflect.DeepEqual(decoded.Launch, request.Launch) || decoded.ExpectedPublishedIdentity == nil {
 		t.Fatal("launch request fields were lost")
 	}
 	invalid := request

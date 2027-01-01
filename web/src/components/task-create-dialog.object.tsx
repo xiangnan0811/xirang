@@ -3,8 +3,11 @@ import { useTranslation } from "react-i18next";
 import { ArrowRight } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { ChoiceGroup } from "@/components/task-create-dialog.choice";
-import { draftExecutor, type TaskDraft } from "@/components/task-create-dialog.draft";
+import { draftExecutor, type BackupObject, type TaskDraft } from "@/components/task-create-dialog.draft";
+import { InlineAlert } from "@/components/ui/inline-alert";
 import type { TaskRecord } from "@/types/domain";
+
+export type TaskObjectChoice = BackupObject | "application";
 
 type TaskObjectProps = {
   draft: TaskDraft;
@@ -13,12 +16,14 @@ type TaskObjectProps = {
   /** Database sources are admin-written. */
   isAdmin: boolean;
   saving: boolean;
+  /** Handles object selection including `application` (composed v2) vs legacy `composed` (v1). */
+  onSelectObject?: (choice: TaskObjectChoice) => void;
   /** Leaves this editor for a new policy; absent when the host page cannot open one. */
   onCreatePolicy?: () => void;
 };
 
 /** What to back up. A new task chooses it; an existing one shows it, since its saved copies belong to it. */
-export function TaskObject({ draft, setDraft, editingTask, isAdmin, saving, onCreatePolicy }: TaskObjectProps) {
+export function TaskObject({ draft, setDraft, editingTask, isAdmin, saving, onSelectObject, onCreatePolicy }: TaskObjectProps) {
   const { t } = useTranslation();
 
   if (editingTask) {
@@ -41,21 +46,59 @@ export function TaskObject({ draft, setDraft, editingTask, isAdmin, saving, onCr
   }
 
   const adminHint = isAdmin ? undefined : t("taskCreate.adminRequired");
+  const choiceValue: TaskObjectChoice = draft.backupObject === "composed" && draft.composedSourcesVersion === 2
+    ? "application"
+    : draft.backupObject;
+  const hasPreservedV2Settings = draft.backupObject === "composed"
+    && draft.composedSourcesVersion === 1
+    && draft.composedSources.some((source) => (
+      (source.nodeId !== "" && source.nodeId !== draft.nodeId)
+      || source.pauseWriters
+      || source.pauseTargets.length > 0
+    ));
+
+  const handleSelect = (choice: TaskObjectChoice) => {
+    if (onSelectObject) {
+      onSelectObject(choice);
+      return;
+    }
+    if (choice === "application") {
+      setDraft((prev) => ({
+        ...prev,
+        backupObject: "composed",
+        composedSourcesVersion: 2,
+        composedSources: prev.composedSources.map((source) => (source.nodeId === "" ? { ...source, nodeId: prev.nodeId } : source)),
+      }));
+      return;
+    }
+    if (choice === "composed") {
+      setDraft((prev) => ({ ...prev, backupObject: "composed", composedSourcesVersion: 1 }));
+      return;
+    }
+    setDraft((prev) => ({ ...prev, backupObject: choice }));
+  };
+
   return (
     <div className="space-y-3">
       <ChoiceGroup
         legend={t("taskCreate.object.legend")}
-        value={draft.backupObject}
+        value={choiceValue}
         className="sm:grid-cols-2"
         disabled={saving}
-        onChange={(backupObject) => setDraft((prev) => ({ ...prev, backupObject }))}
+        onChange={handleSelect}
         options={[
           { value: "files", label: t("taskCreate.object.files"), hint: t("taskCreate.object.filesHint") },
           { value: "database", label: t("taskCreate.object.database"), hint: adminHint ?? t("taskCreate.object.databaseHint"), disabled: !isAdmin },
+          { value: "application", label: t("taskCreate.object.application"), hint: adminHint ?? t("taskCreate.object.applicationHint"), disabled: !isAdmin },
           { value: "composed", label: t("taskCreate.object.composed"), hint: adminHint ?? t("taskCreate.object.composedHint"), disabled: !isAdmin },
           { value: "command", label: t("taskCreate.object.command"), hint: t("taskCreate.object.commandHint") },
         ]}
       />
+      {hasPreservedV2Settings ? (
+        <InlineAlert tone="warning">
+          {t("taskCreate.object.composedV1PreservesV2Notice")}
+        </InlineAlert>
+      ) : null}
       {draft.backupObject === "database" ? (
         <ChoiceGroup
           legend={t("taskCreate.database.legend")}

@@ -36,6 +36,9 @@ const maxCommandLength = 4096
 // schedule reconciliation.
 var ErrTaskScheduleSyncUnavailable = errors.New("task saved but schedule synchronization unavailable")
 
+// ErrTaskNodeAccessDenied means the actor lost access to a task node.
+var ErrTaskNodeAccessDenied = errors.New("task node access denied")
+
 // TaskRunner is a subset of Manager methods needed by TaskApiService.
 type TaskRunner interface {
 	TriggerManual(taskID uint) (uint, error)
@@ -113,6 +116,7 @@ type CreateTaskInput struct {
 // write-only values.
 type UpdateTaskInput struct {
 	AutoLinkGrant    func(context.Context, repository.TaskRepository, uint) error
+	AuthorizeNodes   func(context.Context, repository.TaskRepository, model.Task, model.Task) error
 	ExpectedRevision string
 
 	Name               *string
@@ -232,6 +236,21 @@ func newValidationError(message string) error {
 // CreateTask
 // ---------------------------------------------------------------------------
 
+// Existing unconfirmed configurations remain readable, but a new source
+// selection must name the exact writers the operator agreed to pause.
+func normalizeSourceSelection(raw string) (string, error) {
+	cfg, err := backupsource.Decode(raw)
+	if err != nil {
+		return "", newValidationError("无效的备份来源")
+	}
+	for _, source := range cfg.Sources {
+		if source.PauseWriters && len(source.PauseTargets) == 0 {
+			return "", newValidationError("请选择并确认要暂停写入的应用")
+		}
+	}
+	return backupsource.Encode(cfg)
+}
+
 // CreateTask creates a new task from the given input. It handles defaults
 func (s *TaskApiService) CreateTask(ctx context.Context, input CreateTaskInput) (model.Task, error) {
 	cronOverride := input.CronSpecSet || strings.TrimSpace(input.CronSpec) != ""
@@ -240,14 +259,11 @@ func (s *TaskApiService) CreateTask(ctx context.Context, input CreateTaskInput) 
 		if input.Enabled != nil && *input.Enabled || strings.TrimSpace(input.ExecutorConfig) != "" {
 			return model.Task{}, newValidationError("组合备份必须以禁用状态创建并通过受管设置启用")
 		}
-		cfg, err := backupsource.Decode(input.BackupSourcesJSON)
+		raw, err := normalizeSourceSelection(input.BackupSourcesJSON)
 		if err != nil {
-			return model.Task{}, newValidationError("无效的备份来源")
+			return model.Task{}, err
 		}
-		input.BackupSourcesJSON, err = backupsource.Encode(cfg)
-		if err != nil {
-			return model.Task{}, newValidationError("无效的备份来源")
-		}
+		input.BackupSourcesJSON = raw
 	}
 
 	HydrateTaskDefaultsFromPolicy(ctx, s.policyRepo, s.nodeRepo, &input)
@@ -478,6 +494,11 @@ func (s *TaskApiService) UpdateTask(ctx context.Context, id uint, input UpdateTa
 		if input.BackupSourcesJSON != nil {
 			candidate.BackupSourcesJSON = *input.BackupSourcesJSON
 		}
+		if input.AuthorizeNodes != nil {
+			if err := input.AuthorizeNodes(ctx, txRepo, *fresh, candidate); err != nil {
+				return err
+			}
+		}
 		if input.CronSpec != nil {
 			candidate.CronSpec = *input.CronSpec
 			// Presence is the provenance boundary: an explicit task edit,
@@ -498,14 +519,11 @@ func (s *TaskApiService) UpdateTask(ctx context.Context, id uint, input UpdateTa
 			}
 		}
 		if nextExecutorType == backupsource.ExecutorType && input.BackupSourcesJSON != nil {
-			cfg, err := backupsource.Decode(candidate.BackupSourcesJSON)
+			raw, err := normalizeSourceSelection(candidate.BackupSourcesJSON)
 			if err != nil {
-				return newValidationError("无效的备份来源")
+				return err
 			}
-			candidate.BackupSourcesJSON, err = backupsource.Encode(cfg)
-			if err != nil {
-				return newValidationError("无效的备份来源")
-			}
+			candidate.BackupSourcesJSON = raw
 		}
 		if input.ExecutorType != nil && previousExecutorType != nextExecutorType &&
 			input.ExecutorSettings == nil && input.ExecutorSecrets == nil {
@@ -606,6 +624,25 @@ func (s *TaskApiService) UpdateTask(ctx context.Context, id uint, input UpdateTa
 			return apperr.WrapDBError(err)
 		}
 		if nextExecutorType == backupsource.ExecutorType && input.BackupSourcesJSON != nil {
+			previous, err := backupsource.Decode(fresh.BackupSourcesJSON)
+			if err != nil {
+				return newValidationError("无效的备份来源")
+			}
+			next, err := backupsource.Decode(candidate.BackupSourcesJSON)
+			if err != nil {
+				return newValidationError("无效的备份来源")
+			}
+			if previous.Version == 2 && next.Version != 2 {
+				writer, ok := txRepo.(interface {
+					ClearBackupSourceNodes(context.Context, uint) error
+				})
+				if !ok {
+					return fmt.Errorf("source node reference storage unavailable")
+				}
+				if err := writer.ClearBackupSourceNodes(ctx, id); err != nil {
+					return err
+				}
+			}
 			if err := syncSourceRefs(ctx, txRepo, id, candidate.BackupSourcesJSON); err != nil {
 				return err
 			}
@@ -674,6 +711,17 @@ func (s *TaskApiService) TriggerTaskAtRevision(ctx context.Context, id uint, rev
 	return runner.TriggerManualAtRevision(ctx, id, revision, policyRevision)
 }
 
+// TriggerTaskForActor binds an operator's identity to protected admission.
+func (s *TaskApiService) TriggerTaskForActor(ctx context.Context, id, userID uint, role, revision, policyRevision string) (uint, error) {
+	runner, ok := s.runner.(interface {
+		TriggerManualForActor(context.Context, uint, uint, string, string, string) (uint, error)
+	})
+	if !ok {
+		return 0, fmt.Errorf("任务执行器不支持节点权限校验")
+	}
+	return runner.TriggerManualForActor(ctx, id, userID, role, revision, policyRevision)
+}
+
 // TriggerManualBackup admits only the restricted single-task backup lane.
 func (s *TaskApiService) TriggerManualBackup(ctx context.Context, taskID, userID uint, role string) (uint, error) {
 	runner, ok := s.runner.(interface {
@@ -709,6 +757,15 @@ type BatchTriggerRevision struct {
 // BulkTriggerTasks triggers multiple tasks by their IDs. It looks up tasks
 // from the DB, reports not-found errors, and triggers each one sequentially.
 func (s *TaskApiService) BulkTriggerTasks(ctx context.Context, taskIDs []uint, revisions map[uint]BatchTriggerRevision) []BulkTriggerResult {
+	return s.bulkTriggerTasks(ctx, taskIDs, revisions, 0, "")
+}
+
+// BulkTriggerTasksForActor rechecks operator ownership at each reservation.
+func (s *TaskApiService) BulkTriggerTasksForActor(ctx context.Context, taskIDs []uint, revisions map[uint]BatchTriggerRevision, userID uint, role string) []BulkTriggerResult {
+	return s.bulkTriggerTasks(ctx, taskIDs, revisions, userID, role)
+}
+
+func (s *TaskApiService) bulkTriggerTasks(ctx context.Context, taskIDs []uint, revisions map[uint]BatchTriggerRevision, userID uint, role string) []BulkTriggerResult {
 	results := make([]BulkTriggerResult, 0, len(taskIDs))
 
 	// Batch query to avoid N+1.
@@ -738,7 +795,13 @@ func (s *TaskApiService) BulkTriggerTasks(ctx context.Context, taskIDs []uint, r
 				results = append(results, BulkTriggerResult{TaskID: tid, Error: "任务版本缺失"})
 				continue
 			}
-			runID, err = s.TriggerTaskAtRevision(ctx, tid, revision.ExpectedRevision, revision.ExpectedPolicyRevision)
+			if role == "operator" {
+				runID, err = s.TriggerTaskForActor(ctx, tid, userID, role, revision.ExpectedRevision, revision.ExpectedPolicyRevision)
+			} else {
+				runID, err = s.TriggerTaskAtRevision(ctx, tid, revision.ExpectedRevision, revision.ExpectedPolicyRevision)
+			}
+		} else if role == "operator" {
+			runID, err = s.TriggerTaskForActor(ctx, tid, userID, role, "", "")
 		} else {
 			runID, err = s.runner.TriggerManual(tid)
 		}

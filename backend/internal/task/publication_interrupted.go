@@ -94,6 +94,13 @@ func (manager *Manager) reportInterruptedPublication(ctx context.Context, taskID
 		if result.Error != nil {
 			return fmt.Errorf("mark interrupted Task aggregate: %w", result.Error)
 		}
+		if result.RowsAffected == 1 {
+			entity := model.Task{ID: taskID, ExecutorType: run.ExecutorTypeSnapshot}
+			if err := discardPriorCacheWriter(tx, entity); err != nil {
+				return err
+			}
+			return updateCacheWriter(tx, entity, taskRunID, map[string]any{"status": targetStatus, "last_error": code})
+		}
 		return nil
 	})
 }

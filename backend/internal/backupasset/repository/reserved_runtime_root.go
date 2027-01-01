@@ -16,6 +16,7 @@ import (
 	"xirang/backend/internal/backupasset/provider"
 	"xirang/backend/internal/backupsource"
 	"xirang/backend/internal/model"
+	"xirang/backend/internal/task/localpaths"
 	"xirang/backend/internal/util"
 )
 
@@ -59,6 +60,11 @@ func (service *Service) validateReservedRuntimeSources(ctx context.Context, cand
 	if err := service.db.WithContext(ctx).Table("tasks").Select("tasks.rsync_source, tasks.rsync_target, tasks.executor_type, tasks.backup_sources_json, COALESCE(nodes.host, '') AS host").Joins("LEFT JOIN nodes ON nodes.id = tasks.node_id").Scan(&tasks).Error; err != nil {
 		return fmt.Errorf("%w: task source proof unavailable", ErrUnsafePrivateRuntimeRoot)
 	}
+	resolve := func(ctx context.Context, id uint) (model.Node, error) {
+		var node model.Node
+		err := service.db.WithContext(ctx).Table("nodes").Select("id", "host").Where("id = ?", id).Take(&node).Error
+		return node, err
+	}
 	for _, task := range tasks {
 		// Restic and legacy Rclone execute both operands over SSH on the node.
 		// Rsync destinations, including those with a remote source, are local.
@@ -69,22 +75,19 @@ func (service *Service) validateReservedRuntimeSources(ctx context.Context, cand
 		if err := check(task.RsyncTarget); err != nil {
 			return err
 		}
-		if strings.TrimSpace(task.Host) != "" {
-			continue
-		}
-		if err := check(task.RsyncSource); err != nil {
-			return err
+		if strings.TrimSpace(task.Host) == "" {
+			if err := check(task.RsyncSource); err != nil {
+				return err
+			}
 		}
 		if task.ExecutorType == backupsource.ExecutorType {
-			config, err := backupsource.Decode(task.BackupSourcesJSON)
+			sources, err := localpaths.Sources(ctx, model.Task{ExecutorType: task.ExecutorType, BackupSourcesJSON: task.BackupSourcesJSON, Node: model.Node{Host: task.Host}}, resolve)
 			if err != nil {
 				return fmt.Errorf("%w: composed source proof unavailable", ErrUnsafePrivateRuntimeRoot)
 			}
-			for _, source := range config.Sources {
-				if source.Kind == backupsource.KindFiles || source.Kind == backupsource.KindSQLite {
-					if err := check(source.Path); err != nil {
-						return err
-					}
+			for _, source := range sources {
+				if err := check(source); err != nil {
+					return err
 				}
 			}
 		}

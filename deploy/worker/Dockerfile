@@ -1,6 +1,6 @@
 # Retained bases and complete APK inputs are pinned by deploy/build-inputs/lock.json.
-FROM docker.io/linnea7171/xirang@sha256:31a232f998a66e6cb2e53bb4d7d1b12ed7cd6f0417cf970711914dfadd5c1da0 AS cgo-builder-inputs
-FROM docker.io/linnea7171/xirang@sha256:fb4e24fd9e0b336389cd86ae7cbfa2d68e3bee281f86254e9d52516b7e9e0b41 AS worker-runtime-inputs
+FROM docker.io/linnea7171/xirang@sha256:2640fc60e3a8eda19c63112a8403cea39c99a3e010ebde403e2bd0f21cbdbca0 AS cgo-builder-inputs
+FROM docker.io/linnea7171/xirang@sha256:d2784f01e0e9e16f54036d17da11331c9092c44b6e228d3283b3509a948325e3 AS worker-runtime-inputs
 
 # Retained golang:1.27.5-alpine3.24 platform images; upstream identities are in the lock.
 FROM docker.io/linnea7171/xirang@sha256:a9170311b242da49b47c49bb92271436e180db03ce3d14c606a3226092e7291b AS worker-builder

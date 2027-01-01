@@ -55,9 +55,80 @@ describe("backup sources mapping", () => {
     expect(wired.sources[0]).toEqual({ id: "files-1", kind: "files", path: "/", output: "root" });
   });
 
+  const tokenA = "a".repeat(64);
+  const tokenB = "b".repeat(64);
+  const overMaxTokens = Array.from({ length: 129 }, (_, index) => index.toString(16).padStart(64, "0"));
+
+  it("maps and round-trips v2 backup_sources with sorted pause_targets and preserves legacy pause_writers", () => {
+    const rawV2 = {
+      version: 2,
+      sources: [
+        {
+          id: "app",
+          kind: "files",
+          node_id: 1,
+          path: "/srv/app",
+          output: "app",
+          excludes: ["*.tmp"],
+          pause_writers: true,
+          pause_targets: [tokenB, tokenA],
+        },
+        { id: "legacy", kind: "files", node_id: 1, path: "/srv/legacy", output: "legacy", pause_writers: true },
+        { id: "assets", kind: "files", node_id: 3, path: "/srv/assets", output: "assets" },
+        { id: "db", kind: "postgres", node_id: 2, credential_id: 4, database: "app", output: "db.dump" },
+      ],
+    };
+    const configV2: BackupSourcesConfig = {
+      version: 2,
+      sources: [
+        {
+          id: "app",
+          kind: "files",
+          nodeId: 1,
+          path: "/srv/app",
+          output: "app",
+          excludes: ["*.tmp"],
+          pauseWriters: true,
+          pauseTargets: [tokenA, tokenB],
+        },
+        { id: "legacy", kind: "files", nodeId: 1, path: "/srv/legacy", output: "legacy", excludes: [], pauseWriters: true },
+        { id: "assets", kind: "files", nodeId: 3, path: "/srv/assets", output: "assets", excludes: [] },
+        { id: "db", kind: "postgres", nodeId: 2, credentialId: 4, database: "app", output: "db.dump" },
+      ],
+    };
+    expect(mapBackupSourcesConfig(rawV2)).toEqual(configV2);
+    expect(wireBackupSourcesConfig(configV2)).toEqual({
+      ...rawV2,
+      sources: [
+        { ...rawV2.sources[0], pause_targets: [tokenA, tokenB] },
+        rawV2.sources[1],
+        rawV2.sources[2],
+        rawV2.sources[3],
+      ],
+    });
+    expect(wireBackupSourcesConfig({
+      version: 2,
+      sources: [{ id: "app", kind: "files", nodeId: 1, path: "/srv/app", output: "app", excludes: [], pauseWriters: false }],
+    }).sources[0]).toEqual({ id: "app", kind: "files", node_id: 1, path: "/srv/app", output: "app" });
+  });
+
   it.each([
-    ["unknown version", { ...rawSources, version: 2 }],
+    ["unknown version", { ...rawSources, version: 3 }],
     ["unknown top-level field", { ...rawSources, extra: true }],
+    ["empty sources", { version: 1, sources: [] }],
+    ["v1 with node_id", { version: 1, sources: [{ id: "files-1", kind: "files", node_id: 1, path: "/a", output: "a" }] }],
+    ["v1 with pause_writers", { version: 1, sources: [{ id: "files-1", kind: "files", path: "/a", output: "a", pause_writers: true }] }],
+    ["v1 with pause_targets", { version: 1, sources: [{ id: "files-1", kind: "files", path: "/a", output: "a", pause_targets: [tokenA] }] }],
+    ["v2 missing node_id", { version: 2, sources: [{ id: "files-1", kind: "files", path: "/a", output: "a" }] }],
+    ["v2 non-positive node_id", { version: 2, sources: [{ id: "files-1", kind: "files", node_id: 0, path: "/a", output: "a" }] }],
+    ["v2 pause_writers on postgres", { version: 2, sources: [{ id: "pg-1", kind: "postgres", node_id: 2, credential_id: 4, database: "app", output: "pg", pause_writers: true }] }],
+    ["v2 pause_targets on postgres", { version: 2, sources: [{ id: "pg-1", kind: "postgres", node_id: 2, credential_id: 4, database: "app", output: "pg", pause_targets: [tokenA] }] }],
+    ["v2 non-boolean pause_writers", { version: 2, sources: [{ id: "files-1", kind: "files", node_id: 1, path: "/a", output: "a", pause_writers: "yes" }] }],
+    ["v2 empty pause_targets", { version: 2, sources: [{ id: "files-1", kind: "files", node_id: 1, path: "/a", output: "a", pause_writers: true, pause_targets: [] }] }],
+    ["v2 pause_targets without pause_writers", { version: 2, sources: [{ id: "files-1", kind: "files", node_id: 1, path: "/a", output: "a", pause_targets: [tokenA] }] }],
+    ["v2 invalid pause_targets token", { version: 2, sources: [{ id: "files-1", kind: "files", node_id: 1, path: "/a", output: "a", pause_writers: true, pause_targets: ["A".repeat(64)] }] }],
+    ["v2 duplicate pause_targets", { version: 2, sources: [{ id: "files-1", kind: "files", node_id: 1, path: "/a", output: "a", pause_writers: true, pause_targets: [tokenA, tokenA] }] }],
+    ["v2 too many pause_targets", { version: 2, sources: [{ id: "files-1", kind: "files", node_id: 1, path: "/a", output: "a", pause_writers: true, pause_targets: overMaxTokens }] }],
     ["unknown kind", { version: 1, sources: [{ id: "x-1", kind: "mysql", output: "db" }] }],
     ["kind-foreign field", { version: 1, sources: [{ id: "files-1", kind: "files", path: "/a", output: "a", database: "x" }] }],
     ["duplicate id", { version: 1, sources: [rawSources.sources[1], rawSources.sources[1]] }],
@@ -167,15 +238,220 @@ describe("composed task API", () => {
     });
   });
 
+  it("maps Compose discovery summaries, planned preservation fields, and application_incomplete", () => {
+    expect(mapComposedPreflightResult({
+      ready: false,
+      sources: [
+        {
+          id: "app",
+          status: "blocked",
+          code: "application_incomplete",
+          compose: {
+            projects: 1,
+            services: 3,
+            named_volumes: 2,
+            images: 2,
+            ready: false,
+            image_bytes: 900712,
+            image_bytes_scope: "project_images",
+            image_status: "download_required",
+            config_files: 2,
+            secret_files: 1,
+            encryption_available: true,
+            config_status: "seal_planned",
+            missing: ["config", "secret", "mount", "image", "architecture", "dependency", "encryption", "project", "future_item", "mount"],
+          },
+        },
+        {
+          id: "planned",
+          status: "ready",
+          compose: {
+            projects: 1,
+            services: 2,
+            named_volumes: 1,
+            images: 1,
+            ready: true,
+            image_bytes_scope: "future_scope",
+            image_status: "future_image_status",
+            config_status: "future_config_status",
+            missing: [],
+          },
+        },
+        {
+          id: "web",
+          status: "ready",
+          compose: {
+            projects: 1,
+            services: 1,
+            named_volumes: 0,
+            images: 1,
+            ready: true,
+          },
+        },
+      ],
+    }, ["app", "planned", "web"])).toEqual({
+      ready: false,
+      sources: [
+        {
+          id: "app",
+          status: "blocked",
+          code: "application_incomplete",
+          compose: {
+            projects: 1,
+            services: 3,
+            namedVolumes: 2,
+            images: 2,
+            ready: false,
+            imageBytes: 900712,
+            imageBytesScope: "project_images",
+            imageStatus: "download_required",
+            configFiles: 2,
+            secretFiles: 1,
+            encryptionAvailable: true,
+            configStatus: "seal_planned",
+            missing: ["config", "secret", "mount", "image", "architecture", "dependency", "encryption", "project", "unknown"],
+          },
+        },
+        {
+          id: "planned",
+          status: "ready",
+          compose: {
+            projects: 1,
+            services: 2,
+            namedVolumes: 1,
+            images: 1,
+            ready: true,
+            imageBytesScope: "unknown",
+            imageStatus: "unknown",
+            configStatus: "unknown",
+            missing: [],
+          },
+        },
+        {
+          id: "web",
+          status: "ready",
+          compose: {
+            projects: 1,
+            services: 1,
+            namedVolumes: 0,
+            images: 1,
+            ready: true,
+          },
+        },
+      ],
+    });
+  });
+
+  it("ignores legacy encrypted field instead of surfacing misleading evidence", () => {
+    const result = mapComposedPreflightResult({
+      ready: true,
+      sources: [{
+        id: "app",
+        status: "ready",
+        compose: {
+          projects: 1,
+          services: 1,
+          named_volumes: 0,
+          images: 1,
+          ready: true,
+          encrypted: true,
+        },
+      }],
+    }, ["app"]);
+    expect(result.sources[0].compose).toEqual({
+      projects: 1,
+      services: 1,
+      namedVolumes: 0,
+      images: 1,
+      ready: true,
+    });
+    expect(result.sources[0].compose).not.toHaveProperty("encrypted");
+  });
+
   it.each([
     ["missing source", { ready: true, sources: [{ id: "a", status: "ready" }] }, ["a", "b"]],
     ["extra source", { ready: true, sources: [{ id: "a", status: "ready" }, { id: "c", status: "ready" }] }, ["a"]],
     ["duplicate source", { ready: true, sources: [{ id: "a", status: "ready" }, { id: "a", status: "ready" }] }, ["a", "b"]],
     ["ready contradicts blocked", { ready: true, sources: [{ id: "a", status: "blocked", code: "unsupported" }] }, ["a"]],
+    ["ready contradicts incomplete compose", { ready: true, sources: [{ id: "a", status: "ready", compose: { projects: 1, services: 1, named_volumes: 0, images: 1, ready: false } }] }, ["a"]],
+    ["malformed compose", { ready: true, sources: [{ id: "a", status: "ready", compose: { projects: -1, services: 1, named_volumes: 0, images: 1, ready: true } }] }, ["a"]],
+    ["null compose", { ready: true, sources: [{ id: "a", status: "ready", compose: null }] }, ["a"]],
+    ["non-string compose image_bytes_scope", { ready: true, sources: [{ id: "a", status: "ready", compose: { projects: 1, services: 1, named_volumes: 0, images: 1, ready: true, image_bytes_scope: 1 } }] }, ["a"]],
+    ["non-string compose image_status", { ready: true, sources: [{ id: "a", status: "ready", compose: { projects: 1, services: 1, named_volumes: 0, images: 1, ready: true, image_status: true } }] }, ["a"]],
+    ["non-string compose config_status", { ready: true, sources: [{ id: "a", status: "ready", compose: { projects: 1, services: 1, named_volumes: 0, images: 1, ready: true, config_status: 1 } }] }, ["a"]],
+    ["non-boolean compose encryption_available", { ready: true, sources: [{ id: "a", status: "ready", compose: { projects: 1, services: 1, named_volumes: 0, images: 1, ready: true, encryption_available: "yes" } }] }, ["a"]],
+    ["secret_files exceeds config_files", { ready: true, sources: [{ id: "a", status: "ready", compose: { projects: 1, services: 1, named_volumes: 0, images: 1, ready: true, config_files: 1, secret_files: 2 } }] }, ["a"]],
+    ["non-array compose missing", { ready: true, sources: [{ id: "a", status: "ready", compose: { projects: 1, services: 1, named_volumes: 0, images: 1, ready: true, missing: "mount" } }] }, ["a"]],
+    ["non-array compose pause_candidates", { ready: true, sources: [{ id: "a", status: "ready", compose: { projects: 1, services: 1, named_volumes: 0, images: 1, ready: true, pause_candidates: "web" } }] }, ["a"]],
+    ["duplicate pause_candidates service", { ready: true, sources: [{ id: "a", status: "ready", compose: { projects: 1, services: 1, named_volumes: 0, images: 1, ready: true, pause_candidates: [{ service: "web", token: "a".repeat(64) }, { service: "web", token: "b".repeat(64) }] } }] }, ["a"]],
+    ["duplicate pause_candidates token", { ready: true, sources: [{ id: "a", status: "ready", compose: { projects: 1, services: 1, named_volumes: 0, images: 1, ready: true, pause_candidates: [{ service: "web", token: "a".repeat(64) }, { service: "worker", token: "a".repeat(64) }] } }] }, ["a"]],
+    ["invalid pause_candidates token", { ready: true, sources: [{ id: "a", status: "ready", compose: { projects: 1, services: 1, named_volumes: 0, images: 1, ready: true, pause_candidates: [{ service: "web", token: "BAD" }] } }] }, ["a"]],
+    ["extra pause_candidates field", { ready: true, sources: [{ id: "a", status: "ready", compose: { projects: 1, services: 1, named_volumes: 0, images: 1, ready: true, pause_candidates: [{ service: "web", token: "a".repeat(64), container_id: "secret" }] } }] }, ["a"]],
     ["unknown status", { ready: false, sources: [{ id: "a", status: "pending" }] }, ["a"]],
     ["non-boolean ready", { ready: "yes", sources: [] }, []],
   ])("rejects a preflight answer with %s", (_label, raw, ids) => {
     expect(() => mapComposedPreflightResult(raw, ids)).toThrow(ComposedPreflightPayloadError);
+  });
+
+  it("maps valid unique pause_candidates and omits empty arrays", () => {
+    const tokenA = "a".repeat(64);
+    const tokenB = "b".repeat(64);
+    expect(mapComposedPreflightResult({
+      ready: true,
+      sources: [
+        {
+          id: "app",
+          status: "ready",
+          compose: {
+            projects: 1,
+            services: 2,
+            named_volumes: 0,
+            images: 1,
+            ready: true,
+            pause_candidates: [{ service: "web", token: tokenB }, { service: "worker", token: tokenA }],
+          },
+        },
+        {
+          id: "empty",
+          status: "ready",
+          compose: {
+            projects: 1,
+            services: 1,
+            named_volumes: 0,
+            images: 1,
+            ready: true,
+            pause_candidates: [],
+          },
+        },
+      ],
+    }, ["app", "empty"])).toEqual({
+      ready: true,
+      sources: [
+        {
+          id: "app",
+          status: "ready",
+          compose: {
+            projects: 1,
+            services: 2,
+            namedVolumes: 0,
+            images: 1,
+            ready: true,
+            pauseCandidates: [{ service: "web", token: tokenB }, { service: "worker", token: tokenA }],
+          },
+        },
+        {
+          id: "empty",
+          status: "ready",
+          compose: {
+            projects: 1,
+            services: 1,
+            namedVolumes: 0,
+            images: 1,
+            ready: true,
+          },
+        },
+      ],
+    });
   });
 
   it("activates with the string revision and maps the returned task", async () => {

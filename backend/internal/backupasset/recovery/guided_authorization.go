@@ -39,6 +39,7 @@ type GuidedStartRequest struct {
 	Destination          string `json:"-"`
 	LaunchManifestDigest string
 	Management           string
+	DatabaseScope        string
 }
 
 func (GuidedStartRequest) String() string           { return "GuidedStartRequest{redacted}" }
@@ -80,7 +81,7 @@ func validateGuidedStartRequest(request GuidedStartRequest, now time.Time) error
 		!validAuthorizationSession(request.Session, request.RequesterID, now) ||
 		!validOpaqueID(request.Session.JTI) || !ValidGuidedRecoveryDestination(request.Destination) ||
 		(request.LaunchManifestDigest != "" && !validDigest(request.LaunchManifestDigest)) ||
-		(request.Management != "" && request.Management != "engine" && request.Management != "compose") {
+		!validGuidedManagement(request.Management, request.DatabaseScope) {
 		return ErrInvalidRecoveryAuthorization
 	}
 	return nil
@@ -103,8 +104,11 @@ func guidedStartIntentDigest(request GuidedStartRequest, plan model.BackupAssetR
 		request.IdempotencyKey, request.Destination, request.LaunchManifestDigest,
 		guidedStartSessionDigest(request.Session),
 	}
-	if request.Management == "compose" {
-		fields = append(fields, "compose")
+	if request.Management == "compose" || request.Management == "postgres_cluster" {
+		fields = append(fields, request.Management)
+	}
+	if request.DatabaseScope != "" {
+		fields = append(fields, request.DatabaseScope)
 	}
 	return framedDigest(guidedStartIntentDomain, fields...)
 }
@@ -156,6 +160,21 @@ func loadGuidedReadyPlan(ctx context.Context, db *gorm.DB, request GuidedStartRe
 		(plan.SecurityDecision != string(SecurityDecisionAllowClean) && plan.SecurityDecision != string(SecurityDecisionAdminOverride)) {
 		return plan, ErrAuthorizationDenied
 	}
+	if lock {
+		// Match preflight: plan, repository, then both targets in ID order.
+		if err := lockRecoveryAuthorityRepositoryTx(ctx, db, plan.RepositoryID); err != nil {
+			return plan, err
+		}
+		if err := BindSplitPlan(ctx, db, plan); err != nil {
+			return plan, err
+		}
+	}
+	if plan.DatabaseTargetNodeID != 0 {
+		s, err := readSplitTarget(ctx, db, plan.ID, plan.DatabaseTargetNodeID)
+		if err != nil || !s.accepts(plan, request) {
+			return plan, ErrSplitTargetUnavailable
+		}
+	}
 	// A scoped target's exact new directory is frozen when its guided plan is
 	// created. A caller cannot redirect the proof to a different leaf.
 	target, scoped, targetErr := loadGuidedTargetTx(ctx, db, plan)
@@ -171,7 +190,8 @@ func loadGuidedReadyPlan(ctx context.Context, db *gorm.DB, request GuidedStartRe
 	if loaded.Error != nil {
 		return plan, loaded.Error
 	}
-	if loaded.RowsAffected != 1 || validateAuthorizationPreflightBindings(plan, preflight, now) != nil {
+	if loaded.RowsAffected != 1 || validateAuthorizationPreflightBindings(plan, preflight, now) != nil ||
+		(request.Management == "postgres_cluster" && !guidedClusterPreflight(preflight, request.LaunchManifestDigest)) {
 		return plan, ErrAuthorizationDenied
 	}
 	return plan, nil
@@ -181,7 +201,7 @@ func loadGuidedReadyPlan(ctx context.Context, db *gorm.DB, request GuidedStartRe
 // proof issuance. It returns no locator or session secret and performs no node
 // mutation. Start repeats these checks under transaction locks.
 func (service *AuthorizationService) GuidedStartIntentDigest(ctx context.Context, request GuidedStartRequest) (string, error) {
-	if request.Management == "compose" && request.LaunchManifestDigest == "" {
+	if (request.Management == "compose" || request.Management == "postgres_cluster") && request.LaunchManifestDigest == "" {
 		return "", ErrInvalidRecoveryAuthorization
 	}
 	if service == nil || service.db == nil {
@@ -198,7 +218,15 @@ func (service *AuthorizationService) GuidedStartIntentDigest(ctx context.Context
 	}
 	plan, err := loadGuidedReadyPlan(ctx, service.db, request, now, false)
 	if err != nil {
+		if errors.Is(err, ErrSplitTargetUnavailable) {
+			return "", err
+		}
 		return "", publicAuthorizationReadError(ctx, err)
+	}
+	if plan.DatabaseTargetNodeID != 0 {
+		if _, err := LoadGuidedSplit(ctx, service.db, plan, ""); err != nil {
+			return "", ErrSplitTargetUnavailable
+		}
 	}
 	return guidedStartIntentDigest(request, plan), nil
 }
@@ -269,6 +297,13 @@ func (service *AuthorizationService) LookupGuidedStartReplay(ctx context.Context
 		return GuidedStartResult{}, true, ErrAuthorizationIdempotencyConflict
 	}
 	request.LaunchManifestDigest = delivery.LaunchManifestDigest
+	if request.Management == "postgres_cluster" {
+		receipts, err := readGuidedReceipts(delivery)
+		if err != nil || receipts.Management != request.Management {
+			return GuidedStartResult{}, true, ErrAuthorizationIdempotencyConflict
+		}
+		request.LaunchManifestDigest = receipts.ClusterDigest
+	}
 	result, found, err := loadGuidedStartReplay(ctx, service.db, request)
 	return result, found, guidedReplayError(ctx, err)
 }
@@ -314,7 +349,7 @@ func guidedReplayError(ctx context.Context, err error) error {
 // grant, job, leases and delivery receipt in a single transaction. Its internal
 // grant secret is generated here and is never returned to the caller.
 func (service *AuthorizationService) StartGuidedRecovery(ctx context.Context, request GuidedStartRequest) (GuidedStartResult, error) {
-	if request.Management == "compose" && request.LaunchManifestDigest == "" {
+	if (request.Management == "compose" || request.Management == "postgres_cluster") && request.LaunchManifestDigest == "" {
 		return GuidedStartResult{}, ErrInvalidRecoveryAuthorization
 	}
 	if service == nil || service.db == nil {
@@ -333,12 +368,20 @@ func (service *AuthorizationService) StartGuidedRecovery(ctx context.Context, re
 		if replay, found, replayErr := loadGuidedStartReplay(ctx, service.db, request); found || replayErr != nil {
 			return replay, guidedReplayError(ctx, replayErr)
 		}
+		if errors.Is(err, ErrSplitTargetUnavailable) {
+			return GuidedStartResult{}, err
+		}
 		return GuidedStartResult{}, publicAuthorizationReadError(ctx, err)
 	}
 	intent := guidedStartIntentDigest(request, plan)
 	claims, err := verifyGuidedStartProof(ctx, service.db, request, intent, now)
 	if err != nil {
 		return GuidedStartResult{}, err
+	}
+	if plan.DatabaseTargetNodeID != 0 {
+		if _, err := LoadGuidedSplit(ctx, service.db, plan, ""); err != nil {
+			return GuidedStartResult{}, ErrSplitTargetUnavailable
+		}
 	}
 	proofDigest := framedDigest(recoveryAuthorizationProofDomain, claims.ID)
 	if used, err := guidedProofUsed(ctx, service.db, proofDigest); err != nil {
@@ -392,6 +435,16 @@ func (service *AuthorizationService) StartGuidedRecovery(ctx context.Context, re
 		observationInput.request.Operation = AuthorizationReceiptWriteAuthorize
 		observationInput.request.Category = AuthorizationReceiptCategoryWrite
 		authority, observeErr := service.observeAuthorizationAuthority(ctx, observationInput)
+		if observeErr == nil && request.Management == "postgres_cluster" {
+			namespace := authority.observation.binding.sourceNamespace
+			if namespace == nil || namespace.observation == nil || !namespace.observation.captured.offlineRsync || namespace.observation.captured.composedSource {
+				return GuidedStartResult{}, ErrAuthorizationDenied
+			}
+		} else if observeErr == nil && request.LaunchManifestDigest != "" {
+			if err := authorizeGuidedDatabase(request.DatabaseScope, authority.observation.binding.security.PrivateEvidence); err != nil {
+				return GuidedStartResult{}, err
+			}
+		}
 		if observeErr == nil {
 			var result GuidedStartResult
 			created := false
@@ -426,9 +479,6 @@ func (service *AuthorizationService) StartGuidedRecovery(ctx context.Context, re
 				} else if used {
 					return ErrAuthorizationProofUsed
 				}
-				if err := lockRecoveryAuthorityRepositoryTx(ctx, tx, lockedPlan.RepositoryID); err != nil {
-					return err
-				}
 				write := normalized
 				write.request.Operation = AuthorizationReceiptWriteAuthorize
 				write.request.Category = AuthorizationReceiptCategoryWrite
@@ -458,7 +508,7 @@ func (service *AuthorizationService) StartGuidedRecovery(ctx context.Context, re
 				if err := tx.WithContext(ctx).Where("id = ?", executed.JobID).Take(&job).Error; err != nil {
 					return err
 				}
-				deliveryIntent, err := guidedDeliveryIntentDigest(lockedPlan, job, request.Destination, request.LaunchManifestDigest, request.Management)
+				deliveryIntent, err := guidedDeliveryIntentDigest(lockedPlan, job, request.Destination, request.LaunchManifestDigest, request.Management, request.DatabaseScope)
 				if err != nil {
 					return ErrAuthorizationDenied
 				}
@@ -469,8 +519,19 @@ func (service *AuthorizationService) StartGuidedRecovery(ctx context.Context, re
 					StartProofDigest: proofDigest, StartSessionDigest: normalized.sessionDigest,
 					Phase: "awaiting_files", Revision: 1, CreatedAt: startedAt, UpdatedAt: startedAt,
 				}
-				if request.Management == "compose" {
-					receipts, err := json.Marshal(guidedReceipts{Version: 1, IntentDigest: deliveryIntent, Management: "compose"})
+				if request.Management == "compose" || request.Management == "postgres_cluster" {
+					initial := guidedReceipts{Version: 1, IntentDigest: deliveryIntent, Management: request.Management, DatabaseScope: request.DatabaseScope}
+					if lockedPlan.DatabaseTargetNodeID != 0 {
+						s, err := readSplitTarget(ctx, tx, lockedPlan.ID, lockedPlan.DatabaseTargetNodeID)
+						if err != nil {
+							return err
+						}
+						initial.Split = &splitDeliveryReceipt{TargetDigest: s.digest(), NodeID: s.Y.NodeID, Directory: s.Y.Directory, NetworkID: s.Y.Network.ID}
+					}
+					if request.Management == "postgres_cluster" {
+						initial.ClusterDigest, delivery.LaunchManifestDigest = request.LaunchManifestDigest, ""
+					}
+					receipts, err := json.Marshal(initial)
 					if err != nil {
 						return ErrAuthorizationUnavailable
 					}

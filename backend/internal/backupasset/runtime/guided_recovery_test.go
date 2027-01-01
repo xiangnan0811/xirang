@@ -2,6 +2,9 @@ package runtime
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -13,11 +16,77 @@ import (
 
 	"xirang/backend/internal/backupasset"
 	"xirang/backend/internal/backupasset/recovery"
+	"xirang/backend/internal/backupasset/recoverylaunch"
 	"xirang/backend/internal/backupasset/recoverytarget"
 	"xirang/backend/internal/model"
 	"xirang/backend/internal/secure"
 	"xirang/backend/internal/settings"
 )
+
+func TestGuidedLegacyClusterDiscovery(t *testing.T) {
+	const sql = "--\n-- PostgreSQL database cluster dump\n--\nCREATE ROLE postgres;\nALTER ROLE postgres WITH SUPERUSER INHERIT CREATEROLE CREATEDB LOGIN REPLICATION BYPASSRLS;\n-- Dumped from database version 16.2\n-- PostgreSQL database cluster dump complete\n--\n"
+	for _, tc := range []string{"host", "docker", "long", "mixed", "missing_proof", "missing_node", "invalid_header", "truncated", "different_digest", "revoked", "read_failure", "large"} {
+		t.Run(tc, func(t *testing.T) {
+			f := newGuidedDiscoveryFixture()
+			f.point.ComposedSource = false
+			f.point.SourceProofStored = true
+			f.point.ProducingNodeID = 2
+			f.point.Semantics = backupasset.PointXirangManifest
+			file := &f.entries[2]
+			file.RelativePath = "app/.xirang-postgres.sql"
+			f.payload = sql
+			ids := []string{file.AssetRef.EntryID}
+			switch tc {
+			case "docker":
+				file.RelativePath = ".xirang-docker-postgres.sql"
+			case "long":
+				f.payload = strings.Replace(sql, "-- PostgreSQL database cluster dump complete", strings.Repeat(" ", 4<<20)+"\n-- PostgreSQL database cluster dump complete", 1)
+			case "large":
+				f.payload = strings.Replace(sql, "-- PostgreSQL database cluster dump complete", strings.Repeat(" ", 5<<20)+"\n-- PostgreSQL database cluster dump complete", 1)
+			case "mixed":
+				ids = append(ids, f.entries[4].AssetRef.EntryID)
+			case "missing_proof":
+				f.point.SourceProofStored = false
+			case "missing_node":
+				f.point.ProducingNodeID = 0
+			case "invalid_header":
+				f.payload = "xx" + sql[2:]
+			case "truncated":
+				f.payload = sql[:len(sql)-20]
+			case "revoked":
+				f.afterClose = func() { f.revoked = true }
+			case "read_failure":
+				f.openErr = errors.New("private detail")
+			}
+			digest := sha256.Sum256([]byte(f.payload))
+			file.ContentDigest = hex.EncodeToString(digest[:])
+			file.Size = int64(len(f.payload))
+			if tc == "different_digest" {
+				file.ContentDigest = strings.Repeat("a", 64)
+			}
+			deps := f.dependencies()
+			deps.maxBytes = 8 << 20
+			result, err := detectGuidedRecoveryLaunch(context.Background(), deps, f.actor, f.session, f.point.RepositoryID, f.point.ID, f.point.Catalog.Generation.ID, ids)
+			switch tc {
+			case "host", "docker", "long", "large":
+				if err != nil || result.Method != "postgres_cluster" || result.Status != recoverylaunch.Supported || result.ManifestDigest != file.ContentDigest || f.openCount != 1 {
+					t.Fatalf("detection=%v err=%v opens=%d", result, err, f.openCount)
+				}
+			case "different_digest", "revoked", "read_failure":
+				if err == nil || result.Method != "" || strings.Contains(err.Error(), "private detail") {
+					t.Fatalf("accepted stale or unavailable source: %v", err)
+				}
+			default:
+				if err != nil || result.Status != recoverylaunch.Unsupported || result.Method != "" {
+					t.Fatalf("unexpected result=%v err=%v", result, err)
+				}
+				if (tc == "mixed" || tc == "missing_proof" || tc == "missing_node") && f.openCount != 0 {
+					t.Fatal("opened an ineligible dump")
+				}
+			}
+		})
+	}
+}
 
 func guidedReadinessReceipt(t *testing.T, jobID, status string, checked time.Time) string {
 	t.Helper()
@@ -186,6 +255,9 @@ func TestGuidedDurableReadsAreOwnerScopedAndProjectOnlySafeFields(t *testing.T) 
 		view, err = runtime.GetGuidedDelivery(ctx, 7, jobID)
 		if err != nil || !view.RecheckAvailable || view.GuidedReadiness == nil || view.GuidedReadiness.Status != status || !view.GuidedReadiness.CheckedAt.Equal(now.Add(time.Minute)) || view.FailureCode != "readiness_timeout" {
 			t.Fatalf("delivery readiness %s: view=%+v err=%v", status, view, err)
+		}
+		if view.BusinessStatus != "unverified" || view.DatabaseStatus != "not_requested" {
+			t.Fatalf("service observation inferred business or database success: %+v", view)
 		}
 	}
 	// Old engine receipts could reach checking without recording whether start
@@ -394,6 +466,73 @@ func TestGuidedDurableReadsAreOwnerScopedAndProjectOnlySafeFields(t *testing.T) 
 		view, err := runtime.GetGuidedDelivery(ctx, 7, jobID)
 		if err != nil || view.Phase != test.wantPhase || view.FailureCode != test.wantFailure || view.FilesPublished != test.published {
 			t.Fatalf("state %s phase %s: view=%+v err=%v", test.jobState, test.phase, view, err)
+		}
+	}
+	// Commit a representative receipt with two logical databases sharing
+	// one instance. The read path must not infer an application start.
+	hash, containerID := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	frame := sha256.New()
+	field := func(s string) {
+		_, _ = frame.Write(binary.BigEndian.AppendUint64(nil, uint64(len(s))))
+		_, _ = frame.Write([]byte(s))
+	}
+	field("xirang/recovery/guided-pg-import/v1")
+	_, _ = frame.Write(binary.BigEndian.AppendUint64(nil, 3))
+	field("intent")
+	field(hash)
+	field(hash)
+	pg := recovery.GuidedLaunchEffect{Kind: "pg_import", EffectID: hex.EncodeToString(frame.Sum(nil))}
+	for _, tc := range []struct{ state, phase, dispatch, wantPhase, wantDB string }{
+		{"canceled", "awaiting_files", "", "awaiting_files", "failed"},
+		{"needs_attention", "starting", "", "failed", "failed"},
+		{"needs_attention", "starting", "import", "unknown", "unknown"},
+		{"failed", "failed", "import", "unknown", "unknown"},
+		{"canceled", "starting", "compose", "unknown", "imported"},
+		{"failed", "failed", "confirmed", "failed", "imported"},
+	} {
+		r := map[string]any{"version": 1, "intent_digest": "intent", "management": "compose", "database_scope": "database"}
+		var published any
+		if tc.phase != "awaiting_files" {
+			published = now
+			r["publication"] = recovery.GuidedPublicationReceipt{Identity: identity}
+		}
+		if tc.dispatch == "import" {
+			r["pending_effect"] = pg
+		}
+		if tc.wantDB == "imported" {
+			r["database"] = recovery.GuidedLaunchEffectReceipt{Effect: pg, PGImported: []string{hash, hash}, PGContainers: []string{containerID, containerID}}
+			if tc.dispatch == "compose" {
+				r["pending_effect"] = recovery.GuidedLaunchEffect{Kind: recovery.GuidedLaunchComposeUp, EffectID: hash}
+			}
+		}
+		data, err := json.Marshal(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sealed, err := secure.EncryptString(string(data))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Exec("UPDATE backup_asset_recovery_jobs SET state=? WHERE id=?", tc.state, jobID).Error; err != nil {
+			t.Fatal(err)
+		}
+		code := ""
+		if tc.phase == "failed" {
+			code = "launch_failed"
+		}
+		if err := db.Exec("UPDATE backup_asset_recovery_deliveries SET phase=?,failure_code=?,published_at=?,publication_evidence_digest=?,encrypted_execution_receipts=? WHERE job_id=?", tc.phase, code, published, hash, sealed, jobID).Error; err != nil {
+			t.Fatal(err)
+		}
+		view, err := runtime.GetGuidedDelivery(ctx, 7, jobID)
+		if err != nil || view.Phase != tc.wantPhase || view.DatabaseStatus != tc.wantDB || view.AppStarted != nil || view.BusinessStatus != "unverified" || tc.wantPhase == "unknown" && view.FailureCode != "dispatch_unknown" {
+			t.Fatalf("case %+v: view=%+v err=%v", tc, view, err)
+		}
+		if tc.wantDB == "imported" {
+			if len(view.DatabaseContainerIDs) != 1 || view.DatabaseContainerIDs[0] != containerID {
+				t.Fatal("shared instance not projected exactly once")
+			}
+		} else if view.DatabaseContainerIDs != nil {
+			t.Fatal("unconfirmed identity projected")
 		}
 	}
 	uncertain, err := secure.EncryptString(`{"version":1,"intent_digest":"intent","prepare_dispatched":true}`)

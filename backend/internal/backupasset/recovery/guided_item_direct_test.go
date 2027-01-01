@@ -51,6 +51,12 @@ func TestGuidedDirectCreateParentObservation(t *testing.T) {
 		}
 	}
 	deep := filepath.Join(jobPath, "nested", "deep")
+	if err := os.Chmod(deep, os.ModeSetgid|0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := prepareRecoveryCreateParents(client, binding, authority, request.Object, live); !errors.Is(err, ErrRecoveryTargetChanged) {
+		t.Fatalf("adopted a private directory with changed group inheritance: %v", err)
+	}
 	if err := os.Chmod(deep, 0o755); err != nil {
 		t.Fatal(err)
 	}

@@ -20,6 +20,7 @@ type ComposedSourceView struct {
 	ID         string                       `json:"id"`
 	Kind       string                       `json:"kind"`
 	Output     string                       `json:"output"`
+	StartedAt  *time.Time                   `json:"started_at,omitempty"`
 	CapturedAt time.Time                    `json:"captured_at"`
 	Verified   bool                         `json:"verified"`
 	OutputRef  backupasset.AssetRef         `json:"output_ref"`
@@ -198,7 +199,7 @@ func (service *Service) ReadComposedSources(ctx context.Context, pointID, genera
 				}
 				parent = &backupasset.AssetRef{RecoveryPointID: pointID, EntryID: *identity.ParentEntryID}
 			}
-			result = append(result, ComposedSourceView{ID: item.ID, Kind: item.Kind, Output: item.Output, CapturedAt: item.CapturedAt.UTC(), Verified: true, OutputRef: ref, OutputType: backupasset.CatalogEntryType(entry.EntryType), ParentRef: parent})
+			result = append(result, ComposedSourceView{ID: item.ID, Kind: item.Kind, Output: item.Output, StartedAt: item.StartedAt, CapturedAt: item.CapturedAt.UTC(), Verified: true, OutputRef: ref, OutputType: backupasset.CatalogEntryType(entry.EntryType), ParentRef: parent})
 		}
 		return nil
 	})

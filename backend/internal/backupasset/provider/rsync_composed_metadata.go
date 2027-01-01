@@ -98,7 +98,7 @@ func AuthenticatedComposedManifestMetadata(ctx context.Context, request RsyncCom
 	if err := scanner.Err(); err != nil {
 		return nil, nil, err
 	}
-	if uint64(len(entries)) != commit.ManifestEntryCount || logicalBytes != commit.LogicalBytes || inventory == nil || inventory.Type != backupasset.CatalogEntryFile || inventory.Size <= 0 || inventory.Size > 2<<20 {
+	if uint64(len(entries)) != commit.ManifestEntryCount || logicalBytes != commit.LogicalBytes || inventory == nil || inventory.Type != backupasset.CatalogEntryFile || inventory.Size <= 0 || inventory.Size > backupsource.MaxInventoryBytes {
 		return nil, nil, fmt.Errorf("%w: invalid composed inventory", backupasset.ErrConflict)
 	}
 	root, err := tree.finalTreePath(request.Attempt.FinalComponent)

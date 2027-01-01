@@ -40,6 +40,8 @@ export interface GuidedProgressState {
   noJobYet: boolean;
   job: RecoveryJob | null;
   delivery: GuidedDelivery | null;
+  /** A job-detail outage must not hide a separately authenticated split receipt or enable actions. */
+  partialDelivery?: GuidedDelivery;
   /** Latest read failure. `unavailable` keeps retrying with backoff; the others stop until `retry`. */
   error: GuidedProgressError | null;
   stopped: boolean;
@@ -185,8 +187,8 @@ export function useGuidedRecoveryProgress(
     const recovery = createBackupRecoveryApi();
     let stopCleanup: (() => void) | undefined;
 
-    const fail = (error: GuidedProgressError) => {
-      setState((current) => ({ ...current, error, stopped: error !== "unavailable" }));
+    const fail = (error: GuidedProgressError, partialDelivery?: GuidedDelivery) => {
+      setState((current) => ({ ...current, error, stopped: error !== "unavailable", partialDelivery }));
     };
 
     void (async () => {
@@ -223,7 +225,10 @@ export function useGuidedRecoveryProgress(
         if (failures.length > 0) {
           const errors = failures.map(classify);
           const error = errors.find((value) => value !== "unavailable") ?? "unavailable";
-          fail(error);
+          const partial = error === "unavailable" && jobResult.status === "rejected" &&
+            deliveryResult.status === "fulfilled" && deliveryResult.value.status === "available"
+            ? deliveryResult.value.value : undefined;
+          fail(error, partial?.databaseTarget && partial.jobId === followedJobId ? partial : undefined);
           if (error !== "unavailable") return;
           // A rate-limited read waits as long as the server asked before the next read; the last view stays.
           const waits = failures.map(rateLimitWaitMs).filter((value): value is number => value !== null);
@@ -244,7 +249,7 @@ export function useGuidedRecoveryProgress(
           const floorKey = guidedBytesFloorKey(followedJobId, delivery.value.progress?.attemptId ?? null);
           const { bytes } = guidedFilesProgress(job.value, delivery.value);
           setState((current) => ({
-            ...current, jobId: followedJobId, job: job.value, delivery: delivery.value, error: null, stopped: false,
+            ...current, jobId: followedJobId, job: job.value, delivery: delivery.value, partialDelivery: undefined, error: null, stopped: false,
             observedAt: Date.now(), cancel: settled ? "idle" : current.cancel,
             bytesFloor: floorKey === null ? null : {
               key: floorKey,
@@ -287,7 +292,7 @@ export function useGuidedRecoveryProgress(
   const cancel = useCallback(async () => {
     const before = stateRef.current;
     const job = before.job;
-    if (!enabled || token === null || job === null || before.scope !== scope || before.cancel === "sending") return;
+    if (!enabled || token === null || job === null || before.partialDelivery || before.scope !== scope || before.cancel === "sending") return;
     setState((current) => (current.scope === scope && current.job?.id === job.id
       ? { ...current, cancel: "sending" }
       : current));
@@ -321,7 +326,7 @@ export function useGuidedRecoveryProgress(
   const recheck = useCallback(async () => {
     const before = stateRef.current;
     const jobIdToCheck = before.job?.id ?? null;
-    if (!enabled || token === null || jobIdToCheck === null || before.scope !== scope ||
+    if (!enabled || token === null || jobIdToCheck === null || before.partialDelivery || before.scope !== scope ||
       before.recheck.status === "sending") return;
     const sameJob = (current: GuidedProgressState) => current.scope === scope && current.job?.id === jobIdToCheck;
     setState((current) => (sameJob(current) ? { ...current, recheck: { status: "sending" } } : current));

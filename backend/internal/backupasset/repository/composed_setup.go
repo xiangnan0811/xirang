@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -84,7 +85,11 @@ func (service *Service) ActivateComposedBackup(ctx context.Context, taskID uint,
 	if err := policy.ValidateTarget(root, "composed_target"); err != nil {
 		return fmt.Errorf("%w: composed target is outside the configured policy", backupasset.ErrForbidden)
 	}
-	if err := validateComposedLexicalSeparation(taskEntity, root); err != nil {
+	local, err := composedSourceLocations(service.db.WithContext(ctx), taskEntity)
+	if err != nil {
+		return err
+	}
+	if err := validateComposedLexicalSeparation(taskEntity, root, local); err != nil {
 		return err
 	}
 	if err := ensureComposedTargetParent(root); err != nil {
@@ -97,7 +102,7 @@ func (service *Service) ActivateComposedBackup(ctx context.Context, taskID uint,
 	if err := provider.ValidateRsyncManagedRootBootstrapSeparation(ctx, root, workspace); err != nil {
 		return rsyncVersioningFilesystemPreflightError(err)
 	}
-	if err := validateComposedLocalSourceSeparation(ctx, taskEntity, root); err != nil {
+	if err := validateComposedLocalSourceSeparation(ctx, taskEntity, root, local); err != nil {
 		return err
 	}
 	// Stable installation-keyed identity allows an authenticated root to be
@@ -171,7 +176,7 @@ func (service *Service) ActivateComposedBackup(ctx context.Context, taskID uint,
 		if !evidence.ExpiresAt.After(service.utcNow()) {
 			return fmt.Errorf("%w: composed preflight expired", backupasset.ErrConflict)
 		}
-		if err := validateComposedLocalSourceSeparation(ctx, taskEntity, root); err != nil {
+		if err := validateComposedLocalSourceSeparation(ctx, taskEntity, root, local); err != nil {
 			return err
 		}
 		currentPolicy, err := rsyncconfinement.LoadPolicyFromEnv()
@@ -221,6 +226,10 @@ func (service *Service) ActivateComposedBackup(ctx context.Context, taskID uint,
 			}
 			if locked.NodeID != taskEntity.NodeID || locked.Node.Host != taskEntity.Node.Host || locked.RsyncTarget != taskEntity.RsyncTarget || locked.BackupSourcesJSON != taskEntity.BackupSourcesJSON || !locked.CreatedAt.Equal(taskEntity.CreatedAt) {
 				return fmt.Errorf("%w: composed Task changed", backupasset.ErrConflict)
+			}
+			currentLocal, err := composedSourceLocations(tx.Clauses(clause.Locking{Strength: "UPDATE"}), locked)
+			if err != nil || !maps.Equal(currentLocal, local) {
+				return fmt.Errorf("%w: composed source nodes changed", backupasset.ErrConflict)
 			}
 			if err := verifyFreshComposedHistory(tx, taskID); err != nil {
 				return err
@@ -289,23 +298,53 @@ func ensureComposedTargetParent(root string) error {
 
 // validateComposedLexicalSeparation rejects target overlap with the private
 // workspace or configured local file sources before any directory is created.
-func validateComposedLexicalSeparation(taskEntity model.Task, root string) error {
+func validateComposedLexicalSeparation(taskEntity model.Task, root string, local map[uint]bool) error {
 	if parent, err := filepath.Abs(os.TempDir()); err == nil && composedPathsOverlap(root, filepath.Join(parent, "xirang-composed-backup")) {
 		return fmt.Errorf("%w: composed workspace and target overlap", backupasset.ErrConflict)
-	}
-	if strings.TrimSpace(taskEntity.Node.Host) != "" {
-		return nil
 	}
 	sources, err := backupsource.Decode(taskEntity.BackupSourcesJSON)
 	if err != nil {
 		return fmt.Errorf("%w: invalid composed sources", backupasset.ErrInvalidState)
 	}
 	for _, source := range sources.Sources {
-		if (source.Kind == backupsource.KindFiles || source.Kind == backupsource.KindSQLite) && composedPathsOverlap(root, source.Path) {
+		if local[source.NodeID] && (source.Kind == backupsource.KindFiles || source.Kind == backupsource.KindSQLite) && composedPathsOverlap(root, source.Path) {
 			return fmt.Errorf("%w: composed source and target overlap", backupasset.ErrConflict)
 		}
 	}
 	return nil
+}
+
+// V1 inherits the primary node. A v2 source may be local even when the
+// primary node is remote, or remote with the same path as the local target.
+func composedSourceLocations(db *gorm.DB, task model.Task) (map[uint]bool, error) {
+	cfg, err := backupsource.Decode(task.BackupSourcesJSON)
+	if err != nil {
+		return nil, fmt.Errorf("%w: invalid composed sources", backupasset.ErrInvalidState)
+	}
+	if cfg.Version == 1 {
+		return map[uint]bool{0: strings.TrimSpace(task.Node.Host) == ""}, nil
+	}
+	ids := make(map[uint]bool)
+	for _, src := range cfg.Sources {
+		ids[src.NodeID] = true
+	}
+	var rows []struct {
+		ID   uint
+		Host string
+	}
+	if err := db.Table("nodes").Select("id, host").Where("archived = ? AND id IN (SELECT node_id FROM task_backup_source_nodes WHERE task_id = ?)", false, task.ID).Order("id").Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	if len(rows) != len(ids) {
+		return nil, fmt.Errorf("%w: incomplete source node binding", backupasset.ErrForbidden)
+	}
+	for _, row := range rows {
+		if !ids[row.ID] {
+			return nil, fmt.Errorf("%w: invalid source node binding", backupasset.ErrForbidden)
+		}
+		ids[row.ID] = strings.TrimSpace(row.Host) == ""
+	}
+	return ids, nil
 }
 
 func composedOwnedByProcess(info os.FileInfo) bool {
@@ -332,16 +371,13 @@ func validateFreshComposedTask(taskEntity model.Task, expected int64) error {
 
 // Local filesystem sources must remain outside the repository. The provider
 // checks directory ancestry and regular files through trusted descriptors.
-func validateComposedLocalSourceSeparation(ctx context.Context, taskEntity model.Task, root string) error {
-	if strings.TrimSpace(taskEntity.Node.Host) != "" {
-		return nil
-	}
+func validateComposedLocalSourceSeparation(ctx context.Context, taskEntity model.Task, root string, local map[uint]bool) error {
 	config, err := backupsource.Decode(taskEntity.BackupSourcesJSON)
 	if err != nil {
 		return fmt.Errorf("%w: invalid composed sources", backupasset.ErrInvalidState)
 	}
 	for _, source := range config.Sources {
-		if source.Kind != backupsource.KindFiles && source.Kind != backupsource.KindSQLite {
+		if !local[source.NodeID] || source.Kind != backupsource.KindFiles && source.Kind != backupsource.KindSQLite {
 			continue
 		}
 		if composedPathsOverlap(root, source.Path) {

@@ -504,15 +504,20 @@ func (h *TaskHandler) taskResponseWithMetaTx(ctx context.Context, tx *gorm.DB, t
 
 type taskReadRow struct {
 	model.Task            `gorm:"embedded"`
-	LastFinishedAt        *time.Time                 `gorm:"column:last_finished_at"`
-	LastFinishedCreatedAt *time.Time                 `gorm:"column:last_finished_created_at"`
-	LastFinishedRunID     *uint                      `gorm:"column:last_finished_run_id"`
-	LastFinishedStatus    *string                    `gorm:"column:last_finished_status"`
-	LastDurationMs        *int64                     `gorm:"column:last_duration_ms"`
-	LatestVerifyStatus    *string                    `gorm:"column:latest_verify_status"`
-	LatestRunStatus       *string                    `gorm:"column:latest_run_status"`
-	LatestRunID           *uint                      `gorm:"column:latest_run_id"`
-	LatestAnyRunID        *uint                      `gorm:"column:latest_any_run_id"`
+	LastFinishedAt        *time.Time `gorm:"column:last_finished_at"`
+	LastFinishedCreatedAt *time.Time `gorm:"column:last_finished_created_at"`
+	LastFinishedRunID     *uint      `gorm:"column:last_finished_run_id"`
+	LastFinishedStatus    *string    `gorm:"column:last_finished_status"`
+	LastDurationMs        *int64     `gorm:"column:last_duration_ms"`
+	LatestVerifyStatus    *string    `gorm:"column:latest_verify_status"`
+	LatestRunStatus       *string    `gorm:"column:latest_run_status"`
+	LatestRunID           *uint      `gorm:"column:latest_run_id"`
+	LatestAnyRunID        *uint      `gorm:"column:latest_any_run_id"`
+	HiddenStatus          bool
+	HiddenError           bool
+	HiddenRetry           bool
+	HiddenTime            bool
+	HiddenVerification    bool
 	HasActiveRun          bool                       `gorm:"-"`
 	HasQueuedExecution    bool                       `gorm:"-"`
 	ActiveRunStatus       *string                    `gorm:"-"`
@@ -521,6 +526,29 @@ type taskReadRow struct {
 }
 
 func (row *taskReadRow) projectVerification() {
+	// Task state caches the last execution, which may predate a source edit.
+	// Never fall back to that cache when the execution is not visible.
+	if row.HiddenError {
+		row.LastError = ""
+	}
+	if row.HiddenVerification {
+		row.VerifyStatus = "none"
+	}
+	if row.HiddenRetry {
+		row.RetryCount = 0
+	}
+	if row.HiddenTime {
+		row.LastRunAt = nil
+	}
+	if row.HiddenStatus {
+		row.Status = model.TaskRunStatusPending
+		if row.LatestRunStatus != nil {
+			row.Status = *row.LatestRunStatus
+		}
+		if row.ActiveRunStatus != nil {
+			row.Status, row.LastRunAt = *row.ActiveRunStatus, row.ActiveStartedAt
+		}
+	}
 	if row.DatabaseRepair != nil && row.DatabaseRepair.State == "ready" && (row.DatabaseRepair.LastFinishedRelation == "before_repair" || row.DatabaseRepair.LastFinishedRelation == "unknown" && row.LatestVerifyStatus != nil && *row.LatestVerifyStatus == "passed") {
 		row.VerifyStatus = "none"
 		return
@@ -666,6 +694,8 @@ func projectTaskActivity(ctx context.Context, tx *gorm.DB, tasks []taskReadRow, 
 	candidates := tx.WithContext(ctx).Table("task_runs AS visible_candidate").Select("visible_candidate.*")
 	if needOwnerFilter {
 		candidates = middleware.DrillRunVisibility(candidates, "visible_candidate", userID)
+		condition, args := model.TaskSourceOwnership("visible_candidate.task_id", "visible_candidate.id", userID)
+		candidates = candidates.Where(condition, args...)
 	}
 	if err := tx.WithContext(ctx).Raw(`
 		SELECT active.task_id, selected.status, selected.started_at,
@@ -719,7 +749,29 @@ func hasTaskTable(ctx context.Context, db *gorm.DB, table string) (bool, error) 
 	}
 }
 
-func taskReadQuery(db *gorm.DB, hasRuns bool) *gorm.DB {
+// taskNodesVisible checks the primary node and all explicit v2 source nodes.
+func taskNodesVisible(taskEntity model.Task, owned map[uint]struct{}) bool {
+	ids, err := model.TaskNodeIDs(taskEntity)
+	if err != nil {
+		return false
+	}
+	for _, id := range ids {
+		if _, ok := owned[id]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func ownedTaskNodeSet(ids []uint) map[uint]struct{} {
+	owned := make(map[uint]struct{}, len(ids))
+	for _, id := range ids {
+		owned[id] = struct{}{}
+	}
+	return owned
+}
+
+func taskReadQuery(db *gorm.DB, hasRuns, needOwnerFilter bool, userID uint) *gorm.DB {
 	query := db.Model(&model.Task{}).Preload("Node").Preload("Policy")
 	if !hasRuns {
 		return query.Select("tasks.*")
@@ -728,7 +780,21 @@ func taskReadQuery(db *gorm.DB, hasRuns bool) *gorm.DB {
 	if db.Name() == "sqlite" {
 		finishedOrder = model.SQLiteTaskTimeOrder(finishedOrder)
 	}
-	return query.Select("tasks.*, latest_finished_runs.id AS last_finished_run_id, latest_finished_runs.status AS last_finished_status, latest_finished_runs.created_at AS last_finished_created_at, latest_finished_runs.finished_at AS last_finished_at, latest_finished_runs.duration_ms AS last_duration_ms, latest_backup_run.id AS latest_run_id, latest_any_run.id AS latest_any_run_id, latest_backup_run.verify_status AS latest_verify_status, latest_backup_run.status AS latest_run_status").Joins(
+	fields := "tasks.*, latest_finished_runs.id AS last_finished_run_id, latest_finished_runs.status AS last_finished_status, latest_finished_runs.created_at AS last_finished_created_at, latest_finished_runs.finished_at AS last_finished_at, latest_finished_runs.duration_ms AS last_duration_ms, latest_backup_run.id AS latest_run_id, latest_any_run.id AS latest_any_run_id, latest_backup_run.verify_status AS latest_verify_status, latest_backup_run.status AS latest_run_status"
+	var scope string
+	var args []any
+	if needOwnerFilter {
+		condition, params := model.TaskSourceOwnership("candidate.task_id", "candidate.id", userID)
+		scope, args = " AND "+condition, params
+		// latest_any_run is internal evidence for repair ordering. It must
+		// still see hidden runs but must never supply response metadata.
+		fields += `, (hidden_cache.status IS NOT NULL) AS hidden_status,
+		 (hidden_cache.last_run_at IS NOT NULL) AS hidden_time,
+		 (hidden_cache.last_error IS NOT NULL) AS hidden_error,
+		 (hidden_cache.retry_count IS NOT NULL) AS hidden_retry,
+		 (hidden_cache.verify_status IS NOT NULL) AS hidden_verification`
+	}
+	query = query.Select(fields).Joins(
 		`LEFT JOIN task_runs AS latest_finished_runs ON latest_finished_runs.id = (
 			SELECT candidate.id FROM task_runs AS candidate
 			WHERE candidate.task_id = tasks.id
@@ -737,22 +803,15 @@ func taskReadQuery(db *gorm.DB, hasRuns bool) *gorm.DB {
 			  AND candidate.finished_at IS NOT NULL
 			  AND candidate.status IN ?
 			  AND LOWER(TRIM(COALESCE(candidate.trigger_type, ''))) NOT IN ('restore', 'drill', 'migration')
-			ORDER BY `+finishedOrder+` DESC, candidate.id DESC LIMIT 1
-		)`, model.TaskRunNodeIDLegacyUnknown, model.TaskRunTerminalStatuses()).Joins(
-		`LEFT JOIN task_runs AS latest_backup_run ON latest_backup_run.id = (
-			SELECT candidate.id FROM task_runs AS candidate
-			WHERE candidate.task_id = tasks.id
-			  AND candidate.node_id_snapshot = tasks.node_id
-			  AND candidate.node_id_snapshot > ?
-			  AND LOWER(TRIM(COALESCE(candidate.trigger_type, ''))) NOT IN ('restore', 'drill', 'migration')
-			ORDER BY candidate.id DESC LIMIT 1
-		)`, model.TaskRunNodeIDLegacyUnknown).Joins(
+			`+scope+` ORDER BY `+finishedOrder+` DESC, candidate.id DESC LIMIT 1
+		)`, append([]any{model.TaskRunNodeIDLegacyUnknown, model.TaskRunTerminalStatuses()}, args...)...).Joins(
 		`LEFT JOIN task_runs AS latest_any_run ON latest_any_run.id = (
 			SELECT candidate.id FROM task_runs AS candidate
 			WHERE candidate.task_id = tasks.id
 			  AND LOWER(TRIM(COALESCE(candidate.trigger_type, ''))) NOT IN ('restore', 'drill', 'migration')
 			ORDER BY candidate.id DESC LIMIT 1
 		)`)
+	return model.JoinTaskStatus(query, needOwnerFilter, userID, nil)
 }
 
 // List godoc
@@ -816,9 +875,13 @@ func (h *TaskHandler) List(c *gin.Context) {
 		query := tx.WithContext(ctx).Model(&model.Task{}).Where("tasks.archived_at IS NULL")
 		if needFilter {
 			query = query.Where("tasks.node_id IN ?", nodeIDs)
-		}
-		if status != "" {
-			query = query.Where("tasks.status = ?", status)
+			hidden, err := model.TaskIDsWithUnownedSources(tx.WithContext(ctx), nodeIDs)
+			if err != nil {
+				return err
+			}
+			if len(hidden) != 0 {
+				query = query.Where("tasks.id NOT IN ?", hidden)
+			}
 		}
 		if filterNodeID != nil {
 			query = query.Where("tasks.node_id = ?", *filterNodeID)
@@ -832,13 +895,28 @@ func (h *TaskHandler) List(c *gin.Context) {
 			query = query.Where("tasks.name LIKE ? ESCAPE '\\' OR tasks.command LIKE ? ESCAPE '\\' OR tasks.rsync_source LIKE ? ESCAPE '\\' OR tasks.rsync_target LIKE ? ESCAPE '\\'", fuzzyKeyword, fuzzyKeyword, fuzzyKeyword, fuzzyKeyword)
 		}
 
+		// Use the same visibility rule for filtering, ordering and output. A
+		// status filter must not reveal an otherwise hidden cached execution.
+		const visibleStatus = model.VisibleTaskStatus
+		const visibleLastRun = `(CASE WHEN hidden_cache.last_run_at IS NULL THEN tasks.last_run_at ELSE NULL END)`
+		filterVisibleStatus := needFilter && hasRuns
+		if status != "" && !filterVisibleStatus {
+			query = query.Where("tasks.status = ?", status)
+		}
+		findQuery := taskReadQuery(query.Session(&gorm.Session{}), hasRuns, needFilter, middleware.CurrentUserID(c))
+		if filterVisibleStatus {
+			orderClause = strings.NewReplacer("tasks.status", visibleStatus, "tasks.last_run_at", visibleLastRun).Replace(orderClause)
+			if status != "" {
+				findQuery = findQuery.Where(visibleStatus+" = ?", status)
+				query = findQuery.Session(&gorm.Session{})
+			}
+		}
 		if err := query.Count(&total).Error; err != nil {
 			return err
 		}
 
 		var tasks []taskReadRow
 		offset := (pg.Page - 1) * pg.PageSize
-		findQuery := taskReadQuery(query, hasRuns)
 		if err := findQuery.Order(orderClause).Offset(offset).Limit(pg.PageSize).Find(&tasks).Error; err != nil {
 			return err
 		}
@@ -877,11 +955,17 @@ func (h *TaskHandler) List(c *gin.Context) {
 // @Failure      404  {object}  handlers.Response
 // @Router       /tasks/{id} [get]
 func (h *TaskHandler) Get(c *gin.Context) {
-	ctx := c.Request.Context()
 	id, ok := parseID(c, "id")
 	if !ok {
 		return
 	}
+	h.respondTaskSnapshot(c, id, "")
+}
+
+// A write response has the committed revision and omits read-only activity
+// metadata, but must apply the same execution visibility as a fresh detail read.
+func (h *TaskHandler) respondTaskSnapshot(c *gin.Context, id uint, committedRevision string) {
+	ctx := c.Request.Context()
 	allowPreview := h.canExposePreview(c)
 	var response taskResponse
 	notFound := false
@@ -900,7 +984,7 @@ func (h *TaskHandler) Get(c *gin.Context) {
 			return err
 		}
 		var row taskReadRow
-		readQuery := taskReadQuery(tx.WithContext(ctx), hasRuns).Where("tasks.id = ?", id)
+		readQuery := taskReadQuery(tx.WithContext(ctx), hasRuns, needFilter, middleware.CurrentUserID(c)).Where("tasks.id = ?", id)
 		if err := readQuery.First(&row).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				notFound = true
@@ -908,18 +992,12 @@ func (h *TaskHandler) Get(c *gin.Context) {
 			}
 			return err
 		}
-		if needFilter {
-			owned := false
-			for _, nodeID := range nodeIDs {
-				if nodeID == row.NodeID {
-					owned = true
-					break
-				}
-			}
-			if !owned {
-				forbidden = true
-				return nil
-			}
+		if needFilter && !taskNodesVisible(row.Task, ownedTaskNodeSet(nodeIDs)) {
+			forbidden = true
+			return nil
+		}
+		if committedRevision != "" && task.TaskRevision(row.Task) != committedRevision {
+			return task.ErrTaskRevisionConflict
 		}
 		rows := []taskReadRow{row}
 		if err := projectTaskActivity(ctx, tx, rows, hasRuns, needFilter, middleware.CurrentUserID(c)); err != nil {
@@ -931,15 +1009,24 @@ func (h *TaskHandler) Get(c *gin.Context) {
 		row = rows[0]
 		row.projectVerification()
 		row.Node = row.Node.Sanitized()
-		response = h.taskResponseWithMetaTx(ctx, tx, row.Task, row.latestTerminalMeta())
-		response.HasActiveRun = &row.HasActiveRun
-		response.HasQueuedExecution = &row.HasQueuedExecution
-		response.ActiveRunStatus = row.ActiveRunStatus
-		response.ActiveStartedAt = row.ActiveStartedAt
-		response.DatabaseRepair = row.DatabaseRepair
+		if committedRevision != "" {
+			row.Progress = nil
+			response = h.taskResponseWithMetaTx(ctx, tx, row.Task, nil)
+		} else {
+			response = h.taskResponseWithMetaTx(ctx, tx, row.Task, row.latestTerminalMeta())
+			response.HasActiveRun = &row.HasActiveRun
+			response.HasQueuedExecution = &row.HasQueuedExecution
+			response.ActiveRunStatus = row.ActiveRunStatus
+			response.ActiveStartedAt = row.ActiveStartedAt
+			response.DatabaseRepair = row.DatabaseRepair
+		}
 		redactTaskPreview(&response, allowPreview)
 		return nil
 	})
+	if errors.Is(err, task.ErrTaskRevisionConflict) {
+		respondConflict(c, "任务已保存，随后发生变更，请刷新查看")
+		return
+	}
 	if err != nil {
 		respondInternalError(c, err)
 		return
@@ -1108,8 +1195,31 @@ func (h *TaskHandler) Update(c *gin.Context) {
 	}
 
 	input.AutoLinkGrant = taskAutoLinkGrant(c)
+	if middleware.CurrentRole(c) == "operator" {
+		userID := middleware.CurrentUserID(c)
+		input.AuthorizeNodes = func(ctx context.Context, repo repository.TaskRepository, previous, candidate model.Task) error {
+			transaction, ok := repo.(interface{ TransactionDB() *gorm.DB })
+			if !ok {
+				return fmt.Errorf("task transaction authorization unavailable")
+			}
+			for _, entity := range []model.Task{previous, candidate} {
+				allowed, err := model.TaskNodesOwned(transaction.TransactionDB().WithContext(ctx), entity, userID, true)
+				if err != nil {
+					return err
+				}
+				if !allowed {
+					return task.ErrTaskNodeAccessDenied
+				}
+			}
+			return nil
+		}
+	}
 	taskEntity, err := h.service().UpdateTask(c.Request.Context(), id, input)
 	if err != nil {
+		if errors.Is(err, task.ErrTaskNodeAccessDenied) {
+			respondForbidden(c, "无权访问该任务")
+			return
+		}
 		if errors.Is(err, task.ErrTaskArchived) {
 			respondConflict(c, "任务已归档，无法修改")
 			return
@@ -1127,6 +1237,10 @@ func (h *TaskHandler) Update(c *gin.Context) {
 		} else {
 			respondInternalError(c, err)
 		}
+		return
+	}
+	if middleware.CurrentRole(c) == "operator" {
+		h.respondTaskSnapshot(c, id, task.TaskRevision(taskEntity))
 		return
 	}
 	response := h.taskResponse(c.Request.Context(), taskEntity)
@@ -1168,6 +1282,10 @@ func (h *TaskHandler) Delete(c *gin.Context) {
 	}
 	result, err := h.archiveService().Archive(archiveRequestContext(c), id)
 	if err != nil {
+		if errors.Is(err, task.ErrManualBackupForbidden) {
+			respondForbidden(c, "无权访问该任务")
+			return
+		}
 		if errors.Is(err, task.ErrTaskArchiveNotFound) {
 			respondNotFound(c, "任务不存在")
 			return
@@ -1277,16 +1395,24 @@ func (h *TaskHandler) Trigger(c *gin.Context) {
 	var err error
 	if conditional {
 		runID, err = h.service().TriggerLinkedManualBackup(c.Request.Context(), id, middleware.CurrentUserID(c), middleware.CurrentRole(c), revisions[0])
-	} else if protectedConditional {
-		policyRevision := ""
-		if values := query["expected_policy_revision"]; len(values) != 0 {
-			policyRevision = values[0]
-		}
-		runID, err = h.service().TriggerTaskAtRevision(c.Request.Context(), id, protectedRevisions[0], policyRevision)
 	} else if IsManualBackupTrigger(c) {
 		runID, err = h.service().TriggerManualBackup(c.Request.Context(), id, middleware.CurrentUserID(c), middleware.CurrentRole(c))
 	} else {
-		runID, err = h.service().TriggerTask(id)
+		policyRevision := ""
+		revision := ""
+		if protectedConditional {
+			revision = protectedRevisions[0]
+			if values := query["expected_policy_revision"]; len(values) != 0 {
+				policyRevision = values[0]
+			}
+		}
+		if middleware.CurrentRole(c) == "operator" {
+			runID, err = h.service().TriggerTaskForActor(c.Request.Context(), id, middleware.CurrentUserID(c), middleware.CurrentRole(c), revision, policyRevision)
+		} else if protectedConditional {
+			runID, err = h.service().TriggerTaskAtRevision(c.Request.Context(), id, revision, policyRevision)
+		} else {
+			runID, err = h.service().TriggerTask(id)
+		}
 	}
 	if err != nil {
 		auditError := err.Error()
@@ -1346,7 +1472,26 @@ func (h *TaskHandler) Cancel(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if err := h.runner.Cancel(id); err != nil {
+	var err error
+	if middleware.CurrentRole(c) == "operator" {
+		runner, ok := h.runner.(interface{ CancelForActor(uint, uint) error })
+		if !ok {
+			respondInternalError(c, fmt.Errorf("任务执行器不支持节点权限校验"))
+			return
+		}
+		err = runner.CancelForActor(id, middleware.CurrentUserID(c))
+	} else {
+		err = h.runner.Cancel(id)
+	}
+	if errors.Is(err, task.ErrManualBackupForbidden) {
+		respondForbidden(c, "无权访问该任务")
+		return
+	}
+	if errors.Is(err, task.ErrManualBackupAdmissionUnavailable) {
+		respondServiceUnavailable(c, "暂时无法确认任务权限")
+		return
+	}
+	if err != nil {
 		respondBadRequest(c, err.Error())
 		return
 	}
@@ -1440,8 +1585,21 @@ func (h *TaskHandler) Pause(c *gin.Context) {
 	}
 	var req TaskPauseRequest
 	_ = c.ShouldBindJSON(&req) // optional body
-	if err := h.runner.Pause(id, req.CancelRunning); err != nil {
+	var err error
+	if middleware.CurrentRole(c) == "operator" {
+		runner, ok := h.runner.(interface{ PauseForActor(uint, bool, uint) error })
+		if !ok {
+			respondInternalError(c, fmt.Errorf("任务执行器不支持节点权限校验"))
+			return
+		}
+		err = runner.PauseForActor(id, req.CancelRunning, middleware.CurrentUserID(c))
+	} else {
+		err = h.runner.Pause(id, req.CancelRunning)
+	}
+	if err != nil {
 		switch {
+		case errors.Is(err, task.ErrManualBackupForbidden):
+			respondForbidden(c, "无权访问该任务")
 		case errors.Is(err, task.ErrPauseCancellationConflict):
 			respondConflict(c, "任务已暂停，但取消当前运行发生冲突")
 		case errors.Is(err, task.ErrPauseCancellationUnavailable):
@@ -1473,7 +1631,26 @@ func (h *TaskHandler) Resume(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if err := h.runner.Resume(id); err != nil {
+	var err error
+	if middleware.CurrentRole(c) == "operator" {
+		runner, ok := h.runner.(interface{ ResumeForActor(uint, uint) error })
+		if !ok {
+			respondInternalError(c, fmt.Errorf("任务执行器不支持节点权限校验"))
+			return
+		}
+		err = runner.ResumeForActor(id, middleware.CurrentUserID(c))
+	} else {
+		err = h.runner.Resume(id)
+	}
+	if err != nil {
+		if errors.Is(err, task.ErrManualBackupForbidden) {
+			respondForbidden(c, "无权访问该任务")
+			return
+		}
+		if errors.Is(err, task.ErrTaskRevisionConflict) {
+			respondConflict(c, "任务已被其他请求修改，请刷新后重试")
+			return
+		}
 		if errors.Is(err, task.ErrTaskArchived) {
 			respondConflict(c, "任务已归档，无法恢复")
 			return
@@ -1500,7 +1677,22 @@ func (h *TaskHandler) SkipNext(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if err := h.runner.SetSkipNext(id); err != nil {
+	var err error
+	if middleware.CurrentRole(c) == "operator" {
+		runner, ok := h.runner.(interface{ SetSkipNextForActor(uint, uint) error })
+		if !ok {
+			respondInternalError(c, fmt.Errorf("任务执行器不支持节点权限校验"))
+			return
+		}
+		err = runner.SetSkipNextForActor(id, middleware.CurrentUserID(c))
+	} else {
+		err = h.runner.SetSkipNext(id)
+	}
+	if err != nil {
+		if errors.Is(err, task.ErrManualBackupForbidden) {
+			respondForbidden(c, "无权访问该任务")
+			return
+		}
 		respondBadRequest(c, err.Error())
 		return
 	}
@@ -1772,7 +1964,7 @@ func (h *TaskHandler) BatchTrigger(c *gin.Context) {
 
 	// Batch query to avoid N+1
 	var tasks []model.Task
-	if lookupErr := h.db.Select("id", "node_id").Where("id IN ?", req.TaskIDs).Find(&tasks).Error; lookupErr != nil {
+	if lookupErr := h.db.WithContext(c.Request.Context()).Select("id", "node_id", "executor_type", "backup_sources_json").Where("id IN ?", req.TaskIDs).Find(&tasks).Error; lookupErr != nil {
 		respondInternalError(c, lookupErr)
 		return
 	}
@@ -1787,12 +1979,10 @@ func (h *TaskHandler) BatchTrigger(c *gin.Context) {
 			results = append(results, task.BulkTriggerResult{TaskID: tid, Error: "任务不存在"})
 			continue
 		}
-		if needFilter {
-			if _, ok := allowedNodeIDSet[t.NodeID]; !ok {
-				blockedCount++
-				results = append(results, task.BulkTriggerResult{TaskID: tid, Error: "无权操作该任务"})
-				continue
-			}
+		if needFilter && !taskNodesVisible(t, allowedNodeIDSet) {
+			blockedCount++
+			results = append(results, task.BulkTriggerResult{TaskID: tid, Error: "无权操作该任务"})
+			continue
 		}
 		tasksToTrigger = append(tasksToTrigger, tid)
 	}
@@ -1805,7 +1995,7 @@ func (h *TaskHandler) BatchTrigger(c *gin.Context) {
 	}
 
 	if len(tasksToTrigger) > 0 {
-		svcResults := h.service().BulkTriggerTasks(c.Request.Context(), tasksToTrigger, revisions)
+		svcResults := h.service().BulkTriggerTasksForActor(c.Request.Context(), tasksToTrigger, revisions, middleware.CurrentUserID(c), middleware.CurrentRole(c))
 		for _, r := range svcResults {
 			if r.Error != "" {
 				failureCount++
@@ -1878,32 +2068,65 @@ func (h *TaskHandler) Logs(c *gin.Context) {
 	if !ok {
 		return
 	}
-	query := h.db.Where("task_id = ?", id)
-	if middleware.CurrentRole(c) == "operator" {
-		visibleRuns := h.db.Model(&model.TaskRun{}).Select("task_runs.id").Where("task_runs.task_id = ?", id)
-		visibleRuns = middleware.DrillRunVisibility(visibleRuns, "task_runs", middleware.CurrentUserID(c))
-		query = query.Where("task_run_id IS NULL OR task_run_id IN (?)", visibleRuns)
-	}
-
-	if level := strings.TrimSpace(c.Query("level")); level != "" {
-		query = query.Where("LOWER(level) = LOWER(?)", level)
-	}
-	if rawBeforeID := strings.TrimSpace(c.Query("before_id")); rawBeforeID != "" {
-		if parsed, err := strconv.ParseUint(rawBeforeID, 10, 64); err == nil && parsed > 0 {
-			query = query.Where("id < ?", parsed)
-		}
-	}
-
-	limit := 200
-	if rawLimit := strings.TrimSpace(c.Query("limit")); rawLimit != "" {
-		if parsed, err := strconv.Atoi(rawLimit); err == nil && parsed > 0 && parsed <= 500 {
-			limit = parsed
-		}
-	}
-
+	ctx := c.Request.Context()
 	var logs []model.TaskLog
-	if err := query.Order("id desc").Limit(limit).Find(&logs).Error; err != nil {
+	forbidden := false
+	err := h.runTaskReadTx(ctx, func(tx *gorm.DB) error {
+		query := tx.WithContext(ctx).Where("task_id = ?", id)
+		if middleware.CurrentRole(c) == "operator" {
+			var entity model.Task
+			result := tx.WithContext(ctx).Select("id", "node_id", "executor_type", "backup_sources_json").Where("id = ?", id).Limit(1).Find(&entity)
+			if result.Error != nil {
+				return result.Error
+			}
+			if result.RowsAffected == 0 {
+				forbidden = true
+				return nil
+			}
+			allowed, err := model.TaskNodesOwned(tx.WithContext(ctx), entity, middleware.CurrentUserID(c), false)
+			if err != nil {
+				return err
+			}
+			if !allowed {
+				forbidden = true
+				return nil
+			}
+			liveCondition, liveArgs := model.TaskSourceOwnership("tasks.id", "", middleware.CurrentUserID(c))
+			var visibleTaskCount int64
+			if err := tx.WithContext(ctx).Model(&model.Task{}).Where("tasks.id = ?", id).Where(liveCondition, liveArgs...).Count(&visibleTaskCount).Error; err != nil {
+				return err
+			}
+			if visibleTaskCount == 0 {
+				forbidden = true
+				return nil
+			}
+			condition, args := model.TaskSourceOwnership("task_runs.task_id", "task_runs.id", middleware.CurrentUserID(c))
+			visibleRuns := tx.WithContext(ctx).Model(&model.TaskRun{}).Select("task_runs.id").Where("task_runs.task_id = ?", id).Where(condition, args...)
+			visibleRuns = middleware.DrillRunVisibility(visibleRuns, "task_runs", middleware.CurrentUserID(c))
+			query = query.Where("task_run_id IS NULL OR task_run_id IN (?)", visibleRuns)
+		}
+		if level := strings.TrimSpace(c.Query("level")); level != "" {
+			query = query.Where("LOWER(level) = LOWER(?)", level)
+		}
+		if rawBeforeID := strings.TrimSpace(c.Query("before_id")); rawBeforeID != "" {
+			if parsed, err := strconv.ParseUint(rawBeforeID, 10, 64); err == nil && parsed > 0 {
+				query = query.Where("id < ?", parsed)
+			}
+		}
+		limit := 200
+		if rawLimit := strings.TrimSpace(c.Query("limit")); rawLimit != "" {
+			if parsed, err := strconv.Atoi(rawLimit); err == nil && parsed > 0 && parsed <= 500 {
+				limit = parsed
+			}
+		}
+		return query.Order("id desc").Limit(limit).Find(&logs).Error
+	})
+	if err != nil {
 		respondInternalError(c, err)
+		return
+	}
+	if forbidden {
+		respondForbidden(c, "无权访问该任务")
 		return
 	}
 	respondOK(c, sanitizeTaskLogsForResponse(logs))

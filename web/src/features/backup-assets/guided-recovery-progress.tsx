@@ -1,4 +1,4 @@
-import { Check, CircleDashed, CircleDot, HelpCircle, Link2, Loader2, X } from "lucide-react";
+import { Check, CircleDashed, CircleDot, HelpCircle, Link2, Loader2, RefreshCw, X } from "lucide-react";
 import { useEffect, useId, useState } from "react";
 import { useTranslation } from "react-i18next";
 
@@ -17,15 +17,18 @@ import {
 } from "@/components/ui/confirm-dialog";
 import { InlineAlert } from "@/components/ui/inline-alert";
 import { toast } from "@/components/ui/toast-sonner";
-import type { GuidedCheckResult } from "@/lib/api/guided-recovery-api";
+import type { RecoveryDatabaseTarget } from "@/lib/api/backup-recovery-api";
+import type { GuidedCheckResult, GuidedDelivery } from "@/lib/api/guided-recovery-api";
 import { cn, formatBytes, getLocale } from "@/lib/utils";
 
 import { defaultBackupAssetsRouteState, serializeBackupAssetsRoute } from "./backup-assets-route-state";
 import {
   GUIDED_DL,
+  GuidedEvidenceBadge,
   GuidedAccessRows,
   GuidedDetails,
   GuidedElapsedRow,
+  GuidedEvidenceSection,
   GuidedManagementSection,
   GuidedRecheck,
 } from "./guided-recovery-detail";
@@ -35,11 +38,15 @@ import {
   guidedAppStartConfirmed,
   guidedCancelable,
   guidedCurrentReadiness,
-  guidedFailureKey,
+  guidedDeliveryFailureKey,
+  guidedEvidenceView,
   guidedFilesProgress,
+  guidedIsSplitDelivery,
+  guidedNeedsReadOnlyRecheck,
   guidedProgressView,
   guidedRecheckable,
   guidedServerNow,
+  guidedSplitView,
   guidedStageOperation,
   guidedStageSince,
   guidedTiming,
@@ -47,7 +54,9 @@ import {
   type GuidedRecoveryRoute,
   type GuidedStepStatus,
 } from "./guided-recovery-model";
+import { GuidedSplitResults } from "./guided-split-results";
 import { guidedBytesFloorKey, useGuidedRecoveryProgress } from "./use-guided-recovery-progress";
+import { RecoveryFollowupReceiptPanel } from "./recovery-followup-receipt";
 import { WorkspaceCleanupNotice } from "./workspace-cleanup-notice";
 import { useRecoveryTargetOptions } from "./use-recovery-target-options";
 
@@ -60,7 +69,12 @@ export interface GuidedRecoveryProgressProps {
   jobId: string | null;
   /** Called once with `{ planId, jobId }` when a plan-only route resolves to its job. */
   onRouteChange?: (route: GuidedRecoveryRoute) => void;
+  onDelivery?: (delivery: GuidedDelivery) => void;
   pollIntervalMs?: number;
+  /** Enables standalone read-only follow-up receipt lookup (used on history detail only, not batch rows). */
+  showFollowupReceipt?: boolean;
+  /** Expected PostgreSQL target for batch callers to detect missing or drifted receipts. */
+  expectedDatabaseTarget?: RecoveryDatabaseTarget;
 }
 
 const SUMMARY_TONE: Record<GuidedProgressSummary, "info" | "success" | "warning" | "destructive"> = {
@@ -119,7 +133,10 @@ export function GuidedRecoveryProgress({
   planId,
   jobId,
   onRouteChange,
+  onDelivery,
   pollIntervalMs,
+  showFollowupReceipt = false,
+  expectedDatabaseTarget,
 }: GuidedRecoveryProgressProps) {
   const { t } = useTranslation();
   const headingId = useId();
@@ -127,14 +144,27 @@ export function GuidedRecoveryProgress({
   const { state, enabled, retry, cancel, recheck } = useGuidedRecoveryProgress(
     planId, jobId, onRouteChange, pollIntervalMs,
   );
-  const { job, delivery } = state;
-  const targets = useRecoveryTargetOptions(job?.targetNodeId ?? null);
+  const { job, delivery, partialDelivery } = state;
+  useEffect(() => {
+    if (partialDelivery !== undefined) return;
+    if (delivery && delivery.jobId === jobId && job?.planId === planId) onDelivery?.(delivery);
+  }, [delivery, job?.planId, jobId, onDelivery, partialDelivery, planId]);
+  const targets = useRecoveryTargetOptions(partialDelivery !== undefined ? null : job?.targetNodeId ?? null);
   const answered: GuidedCheckResult | null = state.recheck.status === "done" ? state.recheck.result : null;
-  const view = job !== null && delivery !== null
-    ? guidedProgressView(job, delivery, guidedCurrentReadiness(job, delivery, answered))
+  const view = partialDelivery === undefined && job !== null && delivery !== null
+    ? guidedProgressView(
+      job, delivery, guidedCurrentReadiness(job, delivery, answered, expectedDatabaseTarget), expectedDatabaseTarget,
+    )
     : null;
-  const progress = delivery?.progress ?? null;
-  const tick = useTick(view !== null && !view.terminal);
+  const progress = partialDelivery === undefined ? delivery?.progress ?? null : null;
+  const tick = useTick(partialDelivery === undefined && view !== null && !view.terminal);
+
+  const resolveNodeLabel = (id: number) => {
+    const matched = targets.nodes.status === "ready"
+      ? targets.nodes.items.find((node) => node.id === id) ?? null
+      : null;
+    return matched?.name ?? t(`${P}.split.nodeFallback`, { id });
+  };
 
   if (!enabled) {
     return <InlineAlert tone="warning">{t(`${P}.unavailable`)}</InlineAlert>;
@@ -167,6 +197,120 @@ export function GuidedRecoveryProgress({
     </InlineAlert>
   );
 
+  if (partialDelivery !== undefined) {
+    const partialView = guidedProgressView(null, partialDelivery, null, expectedDatabaseTarget);
+    const partialSplit = guidedSplitView(partialDelivery, partialView, expectedDatabaseTarget);
+    const partialActualDbTarget = partialDelivery.databaseTarget ?? null;
+    const partialDbNodeLabel = partialActualDbTarget !== null
+      ? resolveNodeLabel(partialActualDbTarget.targetNodeId)
+      : t(`${P}.split.nodeUnknown`);
+    const partialMissingFields = partialSplit.missingEvidence.filter((field) => !(field === "target" && partialSplit.drift === "missing"));
+    return (
+      <section aria-labelledby={headingId} data-testid="guided-partial-delivery" className="grid min-w-0 gap-4">
+        <div className="flex flex-wrap items-center gap-2">
+          <h3 id={headingId} className="text-sm font-semibold">{t(`${P}.title`)}</h3>
+          <span role="status">
+            <Badge tone="warning">{t(`${P}.badge.unknown`)}</Badge>
+          </span>
+        </div>
+
+        <InlineAlert tone="warning">
+          <span className="block">{t(`${P}.partialJobUnavailable`)}</span>
+          {state.stopped ? (
+            <Button type="button" size="sm" variant="outline" className="mt-2" onClick={retry}>
+              {t("common.retry")}
+            </Button>
+          ) : null}
+        </InlineAlert>
+
+        {partialSplit.drift !== "none" ? (
+          <InlineAlert tone={partialSplit.drift === "mismatch" ? "critical" : "warning"}>
+            <div data-testid="guided-split-drift" className="grid gap-1">
+              <span className="block">{t(`${P}.split.drift.${partialSplit.drift}`)}</span>
+              {expectedDatabaseTarget !== undefined ? (
+                <span className="block font-mono text-xs [overflow-wrap:anywhere]">
+                  {t(`${P}.split.expectedTarget`, {
+                    node: resolveNodeLabel(expectedDatabaseTarget.targetNodeId),
+                    path: expectedDatabaseTarget.absoluteDestination,
+                  })}
+                </span>
+              ) : null}
+              {partialSplit.drift === "mismatch" && partialActualDbTarget !== null ? (
+                <span className="block font-mono text-xs [overflow-wrap:anywhere]">
+                  {t(`${P}.split.actualTarget`, {
+                    node: resolveNodeLabel(partialActualDbTarget.targetNodeId),
+                    path: partialActualDbTarget.absoluteDestination,
+                  })}
+                </span>
+              ) : null}
+            </div>
+          </InlineAlert>
+        ) : null}
+
+        {partialMissingFields.length > 0 ? (
+          <InlineAlert tone="warning" live={false}>
+            <span data-testid="guided-split-missing" className="block">
+              {t(`${P}.split.missingEvidence`, {
+                fields: partialMissingFields.map((field) => t(`${P}.split.missingField.${field}`)).join(
+                  getLocale().startsWith("zh") ? "、" : ", ",
+                ),
+              })}
+            </span>
+          </InlineAlert>
+        ) : null}
+
+        {partialDelivery.databaseReason === "pg_role_blocked" ? (
+          <InlineAlert tone="critical" live={false}>{t("backupAssets.guided.error.pg_role_blocked")}</InlineAlert>
+        ) : null}
+        {partialDelivery.fidelityLimited ? (
+          <InlineAlert tone="warning" live={false}>{t(`${P}.fidelityLimited`)}</InlineAlert>
+        ) : null}
+
+        <div className="grid min-w-0 gap-3 md:grid-cols-2">
+            <section
+              data-testid="guided-partial-card-app"
+              className="grid min-w-0 content-start gap-2 rounded-lg border border-border p-3"
+            >
+              <h4 className="text-xs font-semibold [overflow-wrap:anywhere]">
+                {t(`${P}.split.appCardTitle`, { node: t(`${P}.split.nodeUnknown`) })}
+              </h4>
+              <p className="min-w-0 font-mono text-xs text-muted-foreground [overflow-wrap:anywhere]">
+                {partialDelivery.absoluteDestination ?? partialDelivery.destination}
+              </p>
+              <dl className={GUIDED_DL}>
+                <dt className="text-muted-foreground sm:self-center">{t(`${P}.split.labels.files`)}</dt>
+                <dd className="min-w-0">
+                  <GuidedEvidenceBadge status={partialSplit.appFiles} />
+                </dd>
+              </dl>
+            </section>
+
+            <section
+              data-testid="guided-partial-card-database"
+              className="grid min-w-0 content-start gap-2 rounded-lg border border-border p-3"
+            >
+              <h4 className="text-xs font-semibold [overflow-wrap:anywhere]">
+                {t(`${P}.split.databaseCardTitle`, { node: partialDbNodeLabel })}
+              </h4>
+              <p className="min-w-0 font-mono text-xs text-muted-foreground [overflow-wrap:anywhere]">
+                {partialActualDbTarget?.absoluteDestination ?? t(`${P}.split.status.not_reported`)}
+              </p>
+              <dl className={GUIDED_DL}>
+                <dt className="text-muted-foreground sm:self-center">{t(`${P}.split.labels.files`)}</dt>
+                <dd className="min-w-0">
+                  <GuidedEvidenceBadge status={partialSplit.databaseFiles} />
+                </dd>
+                <dt className="text-muted-foreground sm:self-center">{t(`${P}.split.labels.databaseImport`)}</dt>
+                <dd className="min-w-0">
+                  <GuidedEvidenceBadge status={partialSplit.database} />
+                </dd>
+              </dl>
+            </section>
+        </div>
+      </section>
+    );
+  }
+
   if (job === null || delivery === null || view === null) {
     return errorAlert ?? (
       <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground">
@@ -191,7 +335,7 @@ export function GuidedRecoveryProgress({
   const failureKey = view.readiness !== null
     ? null
     : settled
-      ? guidedFailureKey(delivery.failureCode)
+      ? guidedDeliveryFailureKey(delivery, view)
       : view.summary === "failed"
         ? job.failureCategory !== null
           ? `backupAssets.recovery.job.failure.${job.failureCategory}`
@@ -231,8 +375,33 @@ export function GuidedRecoveryProgress({
     (view.terminal && SUMMARY_TONE[view.summary] === "success")
     ? null
     : issue;
+  const isSplit = guidedIsSplitDelivery(delivery, expectedDatabaseTarget);
+  const split = isSplit ? guidedSplitView(delivery, view, expectedDatabaseTarget) : null;
   const sending = state.cancel === "sending";
-  const recheckable = guidedRecheckable(delivery, view);
+  const recheckable = guidedRecheckable(delivery, view, expectedDatabaseTarget);
+  const evidence = guidedEvidenceView(delivery, view);
+  const needsReadOnlyRecheck = guidedNeedsReadOnlyRecheck(delivery, view, expectedDatabaseTarget);
+  const appNodeLabel = resolveNodeLabel(job.targetNodeId);
+  const actualDatabaseTarget = delivery.databaseTarget ?? null;
+  const databaseNodeLabel = actualDatabaseTarget !== null
+    ? resolveNodeLabel(actualDatabaseTarget.targetNodeId)
+    : t(`${P}.split.nodeUnknown`);
+  const splitHeadlineText = split?.headlineKey != null
+    ? [
+      t(`${P}.split.headline.${split.headlineKey}`, {
+        node: split.headlineKey === "appUnknown" ? appNodeLabel : databaseNodeLabel,
+      }),
+      delivery.appStarted === false && split.headlineKey !== "databaseKeptOnCancel"
+        ? t(`${P}.split.appNotStarted`)
+        : null,
+    ].filter((part) => part !== null).join(" ")
+    : null;
+  const splitHeadlineTone = split?.headlineKey === "databaseFailed" || split?.headlineKey === "appFailedDatabaseKept"
+    ? "critical"
+    : "warning";
+  const splitMissingFields = split !== null && view.terminal
+    ? split.missingEvidence.filter((field) => !(field === "target" && split.drift === "missing"))
+    : [];
 
   // One source for the bar, its text and its accessible value; the floor keeps it from moving back across reads.
   const files = guidedFilesProgress(job, delivery);
@@ -242,21 +411,32 @@ export function GuidedRecoveryProgress({
     floor.key === guidedBytesFloorKey(job.id, progress?.attemptId ?? null)
     ? Math.min(files.estimatedBytes, Math.max(files.bytes, floor.bytes))
     : files.bytes;
+  // Split transfers number ordinary files across Y and X, not logical manifest items, so never pair the file index with totalItems.
+  const isSplitTransfer = isSplit ||
+    (job.progress.transferTotalBytes !== undefined && job.progress.transferConfirmedBytes !== undefined);
   const itemCounts = { completed: number.format(files.completedItems), items: number.format(files.totalItems) };
+  const logicalItemsText = t(`${P}.transfer.logicalItems`, itemCounts);
+  const bytesText = `${formatBytes(shownBytes)} / ${formatBytes(files.estimatedBytes)}`;
   // Without a byte estimate (only empty items) the count alone is shown, never "0 B / 0 B".
-  const filesText = files.estimatedBytes > 0
-    ? t(`${P}.transfer.value`, { done: formatBytes(shownBytes), total: formatBytes(files.estimatedBytes), ...itemCounts })
-    : t(`${P}.transfer.items`, itemCounts);
+  const filesText = isSplitTransfer
+    ? (files.estimatedBytes > 0 ? bytesText : logicalItemsText)
+    : files.estimatedBytes > 0
+      ? t(`${P}.transfer.value`, { done: formatBytes(shownBytes), total: formatBytes(files.estimatedBytes), ...itemCounts })
+      : t(`${P}.transfer.items`, itemCounts);
+  const filesAriaText = isSplitTransfer && files.estimatedBytes > 0
+    ? `${bytesText} · ${logicalItemsText}`
+    : filesText;
   let currentText: string | null = null;
   if (current && files.item !== null) {
     const { stage, index, size, transferred } = files.item;
-    const position = index <= files.totalItems
+    const position = !isSplitTransfer && index <= files.totalItems
       ? `${number.format(index)}/${number.format(files.totalItems)}`
       : number.format(index);
     const amount = size === null || size === 0 || stage === "preparing"
       ? null
       : stage === "uploading" && transferred !== null ? `${formatBytes(transferred)} / ${formatBytes(size)}` : formatBytes(size);
-    currentText = [t(`${P}.current.${stage}`, { position }), amount].filter((part) => part !== null).join(" · ");
+    const currentKey = isSplitTransfer ? `${P}.currentFile.${stage}` : `${P}.current.${stage}`;
+    currentText = [t(currentKey, { position }), amount].filter((part) => part !== null).join(" · ");
   } else if (current && operation !== null && view.filesPublished) {
     currentText = t(`${P}.live.operations.${operation}`);
   }
@@ -266,11 +446,30 @@ export function GuidedRecoveryProgress({
   for (const candidate of [answered, view.readiness]) {
     if (candidate !== null && (latestCheck === null || candidate.checkedAt > latestCheck.checkedAt)) latestCheck = candidate;
   }
-  const original = view.readiness !== null ? guidedProgressView(job, delivery, null) : view;
+  const original = view.readiness !== null
+    ? guidedProgressView(job, delivery, null, expectedDatabaseTarget)
+    : view;
   const finishedOutcome = settled && delivery.failureCode !== null
-    ? t(guidedFailureKey(delivery.failureCode))
+    ? t(guidedDeliveryFailureKey(delivery, original))
     : t(`${P}.badge.${original.summary}`);
-  const appReady = guidedAppReady(delivery, view.readiness);
+  const appReady = guidedAppReady(delivery, view.readiness, expectedDatabaseTarget);
+  const databaseContainerIds = delivery.databaseContainerIds ?? [];
+  const splitBlocksSuccess = split !== null && split.blocksSuccess;
+  const splitAppStartConfirmed = guidedAppStartConfirmed(delivery);
+  const dbIdSet = new Set(databaseContainerIds);
+  const splitAppServices = delivery.management?.services.filter((service) => !dbIdSet.has(service.containerId)) ?? [];
+  const splitAppManageable = view.filesPublished &&
+    splitAppStartConfirmed &&
+    delivery.management !== null &&
+    splitAppServices.length > 0 &&
+    (delivery.management.management === "engine" ||
+      (delivery.management.management === "compose" &&
+        delivery.management.projectName !== null &&
+        delivery.management.projectName.trim() !== ""));
+  const showSingleManagement = !isSplit &&
+    (databaseContainerIds.length > 0 || (delivery.management !== null && delivery.databaseStatus !== "imported")) &&
+    view.filesPublished;
+  const showSplitManagement = split?.drift === "none" && (databaseContainerIds.length > 0 || splitAppManageable);
 
   const copyLink = async () => {
     const path = serializeBackupAssetsRoute({
@@ -308,7 +507,66 @@ export function GuidedRecoveryProgress({
         </Button>
       </div>
 
+      {split !== null && split.drift !== "none" ? (
+        <InlineAlert tone={split.drift === "mismatch" ? "critical" : "warning"}>
+          <div data-testid="guided-split-drift" className="grid gap-1">
+            <span className="block">{t(`${P}.split.drift.${split.drift}`)}</span>
+            {expectedDatabaseTarget !== undefined ? (
+              <span className="block font-mono text-xs [overflow-wrap:anywhere]">
+                {t(`${P}.split.expectedTarget`, {
+                  node: resolveNodeLabel(expectedDatabaseTarget.targetNodeId),
+                  path: expectedDatabaseTarget.absoluteDestination,
+                })}
+              </span>
+            ) : null}
+            {split.drift === "mismatch" && actualDatabaseTarget !== null ? (
+              <span className="block font-mono text-xs [overflow-wrap:anywhere]">
+                {t(`${P}.split.actualTarget`, {
+                  node: resolveNodeLabel(actualDatabaseTarget.targetNodeId),
+                  path: actualDatabaseTarget.absoluteDestination,
+                })}
+              </span>
+            ) : null}
+          </div>
+        </InlineAlert>
+      ) : null}
+
+      {splitMissingFields.length > 0 ? (
+        <InlineAlert tone="warning" live={false}>
+          <span data-testid="guided-split-missing" className="block">
+            {t(`${P}.split.missingEvidence`, {
+              fields: splitMissingFields.map((field) => t(`${P}.split.missingField.${field}`)).join(
+                getLocale().startsWith("zh") ? "、" : ", ",
+              ),
+            })}
+          </span>
+        </InlineAlert>
+      ) : null}
+
+      {splitHeadlineText !== null ? (
+        <InlineAlert tone={splitHeadlineTone}>
+          <span data-testid="guided-split-headline" className="block">{splitHeadlineText}</span>
+        </InlineAlert>
+      ) : failureKey !== null ? (
+        <InlineAlert tone={view.summary === "failed" ? "critical" : "warning"}>
+          <span className="block">{t(failureKey)}</span>
+          {/* A started app already shows its files are there; otherwise say they are kept. */}
+          {view.filesPublished && !guidedAppStartConfirmed(delivery) ? (
+            <span className="mt-1 block">{t(`${P}.filesKept`)}</span>
+          ) : null}
+        </InlineAlert>
+      ) : null}
+
       <WorkspaceCleanupNotice cleanup={job.workspaceCleanup} />
+
+      {delivery.databaseReason === "pg_role_blocked" && failureKey !== "backupAssets.guided.error.pg_role_blocked" ? (
+        <InlineAlert tone="critical" live={false}>{t("backupAssets.guided.error.pg_role_blocked")}</InlineAlert>
+      ) : null}
+      {delivery.fidelityLimited ? (
+        <InlineAlert tone="warning" live={false}>
+          {t(`${P}.fidelityLimited`)}
+        </InlineAlert>
+      ) : null}
 
       {/* Beside the status so a phone reaches it without scrolling. */}
       {showRecheck ? (
@@ -321,7 +579,24 @@ export function GuidedRecoveryProgress({
         />
       ) : null}
 
-      {view.filesPublished && view.terminal ? (
+      {needsReadOnlyRecheck ? (
+        <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border bg-muted/30 p-3 text-xs">
+          <p className="min-w-0 flex-1 basis-48 text-muted-foreground">{t(`${P}.readOnlyRecheck.hint`)}</p>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            className="touch-target min-h-11 shrink-0 lg:min-h-8"
+            onClick={retry}
+          >
+            <RefreshCw aria-hidden className="size-4" />
+            {t(`${P}.readOnlyRecheck.action`)}
+          </Button>
+        </div>
+      ) : null}
+
+      {view.filesPublished && view.terminal && delivery.phase === "succeeded" && !splitBlocksSuccess &&
+        delivery.databaseStatus !== "failed" && delivery.databaseStatus !== "unknown" && delivery.databaseStatus !== "pending" ? (
         <InlineAlert tone="info" live={false}>
           <p>{t(`${P}.verifyBusiness`)}</p>
           <details className="mt-2">
@@ -331,15 +606,24 @@ export function GuidedRecoveryProgress({
           </details>
         </InlineAlert>
       ) : null}
-      {failureKey !== null ? (
-        <InlineAlert tone={view.summary === "failed" ? "critical" : "warning"}>
-          <span className="block">{t(failureKey)}</span>
-          {/* A started app already shows its files are there; otherwise say they are kept. */}
-          {view.filesPublished && !guidedAppStartConfirmed(delivery) ? (
-            <span className="mt-1 block">{t(`${P}.filesKept`)}</span>
-          ) : null}
-        </InlineAlert>
-      ) : null}
+
+      {split !== null ? (
+        <GuidedSplitResults
+          split={split}
+          appNodeLabel={appNodeLabel}
+          appLocationPrefix={rootLabel ?? ""}
+          appFolderPath={folderPath}
+          appAbsolute={delivery.absoluteDestination !== null}
+          databaseNodeLabel={databaseNodeLabel}
+          databasePath={actualDatabaseTarget?.absoluteDestination ?? null}
+          management={delivery.management}
+          appFilesPublished={view.filesPublished}
+          appNodeHost={targetNode?.host ?? null}
+          appReady={appReady}
+        />
+      ) : (
+        <GuidedEvidenceSection items={evidence} />
+      )}
       {errorAlert}
       {progress !== null && shownIssue !== null ? (
         <InlineAlert
@@ -356,28 +640,40 @@ export function GuidedRecoveryProgress({
         </InlineAlert>
       ) : null}
 
-      <dl className={GUIDED_DL}>
-        <dt className="text-muted-foreground">{t(`${P}.folder`)}</dt>
-        <dd className="min-w-0 font-mono [overflow-wrap:anywhere]">
-          {folderPrefix}
-          {folderPrefix !== "" ? (delivery.absoluteDestination === null ? " / " : " · ") : null}
-          {/* Break after each path separator first; overflow-wrap still splits a segment too long for a line. */}
-          {folderPath.split("/").flatMap((segment, index) => (
-            index === 0 ? [segment] : ["/", <wbr key={index} />, segment]
-          ))}
-        </dd>
-        <GuidedElapsedRow timing={timing} />
-        {/* Only what the status badge does not already say. */}
-        {view.app === "not_started" || view.app === "unconfirmed" ? (
-          <>
-            <dt className="text-muted-foreground">{t(`${P}.app`)}</dt>
-            <dd>{t(`${P}.appState.${view.app}`)}</dd>
-          </>
-        ) : null}
-        {delivery.management !== null && view.filesPublished ? (
-          <GuidedAccessRows info={delivery.management} nodeHost={targetNode?.host ?? null} ready={appReady} />
-        ) : null}
-      </dl>
+      {split === null ? (
+        <dl className={GUIDED_DL}>
+          <dt className="text-muted-foreground">{t(`${P}.folder`)}</dt>
+          <dd className="min-w-0 font-mono [overflow-wrap:anywhere]">
+            {folderPrefix}
+            {folderPrefix !== "" ? (delivery.absoluteDestination === null ? " / " : " · ") : null}
+            {/* Break after each path separator first; overflow-wrap still splits a segment too long for a line. */}
+            {folderPath.split("/").flatMap((segment, index) => (
+              index === 0 ? [segment] : ["/", <wbr key={index} />, segment]
+            ))}
+          </dd>
+          <GuidedElapsedRow timing={timing} />
+          {/* Only what the status badge does not already say. */}
+          {view.app === "not_started" || view.app === "unconfirmed" ? (
+            <>
+              <dt className="text-muted-foreground">{t(`${P}.app`)}</dt>
+              <dd>{t(`${P}.appState.${view.app}`)}</dd>
+            </>
+          ) : null}
+          {delivery.management !== null && view.filesPublished ? (
+            <GuidedAccessRows info={delivery.management} nodeHost={targetNode?.host ?? null} ready={appReady} />
+          ) : null}
+        </dl>
+      ) : timing.elapsedMs !== null || view.app === "not_started" || view.app === "unconfirmed" ? (
+        <dl className={GUIDED_DL}>
+          <GuidedElapsedRow timing={timing} />
+          {view.app === "not_started" || view.app === "unconfirmed" ? (
+            <>
+              <dt className="text-muted-foreground">{t(`${P}.app`)}</dt>
+              <dd>{t(`${P}.appState.${view.app}`)}</dd>
+            </>
+          ) : null}
+        </dl>
+      ) : null}
 
       {files.totalItems > 0 ? (
         <div className="grid min-w-0 gap-1.5">
@@ -392,7 +688,7 @@ export function GuidedRecoveryProgress({
               aria-valuemin={0}
               aria-valuemax={files.estimatedBytes}
               aria-valuenow={shownBytes}
-              aria-valuetext={filesText}
+              aria-valuetext={filesAriaText}
               className="block h-1.5 overflow-hidden rounded-full bg-muted"
             >
               <span
@@ -403,20 +699,25 @@ export function GuidedRecoveryProgress({
             </span>
           ) : null}
           {currentText !== null ? <p className="break-words text-xs tabular-nums">{currentText}</p> : null}
+          {isSplitTransfer && files.estimatedBytes > 0 ? (
+            <p className="text-xs text-muted-foreground tabular-nums">{logicalItemsText}</p>
+          ) : null}
         </div>
       ) : null}
 
-      <ol aria-label={t(`${P}.stepsLabel`)} className="grid gap-2">
-        {view.steps.map(({ key, status }) => (
-          <li key={key} className="flex min-w-0 items-start gap-2">
-            <span className="mt-0.5"><StepIcon status={status} still={!fresh} /></span>
-            <span className={cn("min-w-0 text-sm", status === "pending" && "text-muted-foreground")}>
-              {t(`${P}.step.${key}`)}
-              <span className="sr-only">{` — ${t(`${P}.stepStatus.${status}`)}`}</span>
-            </span>
-          </li>
-        ))}
-      </ol>
+      {split === null ? (
+        <ol aria-label={t(`${P}.stepsLabel`)} className="grid gap-2">
+          {view.steps.map(({ key, status }) => (
+            <li key={key} className="flex min-w-0 items-start gap-2">
+              <span className="mt-0.5"><StepIcon status={status} still={!fresh} /></span>
+              <span className={cn("min-w-0 text-sm", status === "pending" && "text-muted-foreground")}>
+                {t(`${P}.step.${key}`)}
+                <span className="sr-only">{` — ${t(`${P}.stepStatus.${status}`)}`}</span>
+              </span>
+            </li>
+          ))}
+        </ol>
+      ) : null}
 
       {state.cancel !== "idle" && state.cancel !== "sending" ? (
         <InlineAlert tone={state.cancel === "conflict" ? "info" : "warning"}>
@@ -475,15 +776,26 @@ export function GuidedRecoveryProgress({
         }}
       />
 
-      {delivery.management !== null && view.filesPublished ? (
+      {showSingleManagement || showSplitManagement ? (
         <GuidedManagementSection
           jobId={job.id}
           info={delivery.management}
+          databaseContainerIds={databaseContainerIds}
           folder={[folderPrefix, folderPath].filter((part) => part !== "").join(
             delivery.absoluteDestination === null ? " / " : " · ",
           )}
           absoluteFolder={delivery.absoluteDestination}
+          split={split !== null ? {
+            appNodeLabel,
+            databaseNodeLabel,
+            appPublished: view.filesPublished,
+            appStartConfirmed: splitAppStartConfirmed,
+          } : undefined}
         />
+      ) : null}
+
+      {showFollowupReceipt && delivery.phase === "succeeded" && delivery.filesPublished && delivery.finishedAt !== null && !splitBlocksSuccess ? (
+        <RecoveryFollowupReceiptPanel key={job.id} jobId={job.id} />
       ) : null}
     </section>
   );

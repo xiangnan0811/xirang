@@ -81,7 +81,10 @@ function pendingItem(ordinal: number) {
   };
 }
 
-function jobForExecutionState(executionState: BackupExportExecutionState) {
+function jobForExecutionState(
+  executionState: BackupExportExecutionState,
+  fixedDeadline?: string,
+) {
   const active = executionState === "queued" || executionState === "running" || executionState === "retry_wait" ||
     executionState === "sealing" || executionState === "cancel_requested" || executionState === "expiring";
   const cancelable = executionState === "queued" || executionState === "running" || executionState === "retry_wait" ||
@@ -117,13 +120,17 @@ function jobForExecutionState(executionState: BackupExportExecutionState) {
     raw.can_download = executionState === "ready";
   }
   if (executionState === "ready") {
+    // Keep the sealed attempt lease on the same baseline as the fixed deadline.
+    if (fixedDeadline !== undefined) {
+      raw.absolute_deadline = fixedDeadline;
+    }
     raw.attempt = {
       attempt_number: 1,
       state: "sealed",
       item_count: 1,
       logical_bytes: 5,
       provider_bytes: 3,
-      lease_expires_at: new Date(Date.now() + 30 * 60 * 1000).toISOString(),
+      lease_expires_at: fixedDeadline ?? new Date(Date.now() + 30 * 60 * 1000).toISOString(),
     };
   }
   if (executionState === "failed" || executionState === "source_expired") {
@@ -298,21 +305,19 @@ function rawExportTicket(
   });
 
   it("rejects a ready artifact timestamp before creation below millisecond precision", () => {
-    const raw = jobForExecutionState("ready");
+    const raw = jobForExecutionState("ready", "2027-01-01T00:01:00Z");
     raw.created_at = "2027-01-01T00:00:00.0009Z";
     raw.ready_at = "2027-01-01T00:00:00.0001Z";
     raw.expires_at = "2027-01-01T00:00:01Z";
-    raw.absolute_deadline = "2027-01-01T00:01:00Z";
 
     expect(() => mapBackupExportJob(raw)).toThrow("invalid backup export response");
   });
 
   it("accepts equal ready and creation instants at nanosecond precision across offsets", () => {
-    const raw = jobForExecutionState("ready");
+    const raw = jobForExecutionState("ready", "2027-01-01T00:01:00Z");
     raw.created_at = "2027-01-01T08:00:00.000123456+08:00";
     raw.ready_at = "2027-01-01T00:00:00.000123456Z";
     raw.expires_at = "2027-01-01T00:00:01Z";
-    raw.absolute_deadline = "2027-01-01T00:01:00Z";
 
     expect(mapBackupExportJob(raw)).toMatchObject({
       createdAt: "2027-01-01T00:00:00.000123456Z",
@@ -383,20 +388,18 @@ function rawExportTicket(
   it.each(FRACTIONAL_PRECISION_PAIRS)(
     "accepts equal creation and ready instants at %i-digit fractional precision across offsets",
     (_digits, fraction) => {
-      const raw = jobForExecutionState("ready");
+      const raw = jobForExecutionState("ready", zuluSecondAfter);
       raw.created_at = plusEightInstant(fraction);
       raw.ready_at = zuluInstant(fraction);
       raw.expires_at = zuluSecondAfter;
-      raw.absolute_deadline = zuluSecondAfter;
 
       expect(() => mapBackupExportJob(raw)).not.toThrow();
     },
   );
 
   it("accepts a ready artifact that outlives its execution deadline at nanosecond precision across offsets", () => {
-    const raw = jobForExecutionState("ready");
+    const raw = jobForExecutionState("ready", "2030-01-01T00:00:00.000000002Z");
     raw.created_at = "2030-01-01T00:00:00.000000001Z";
-    raw.absolute_deadline = "2030-01-01T00:00:00.000000002Z";
     raw.ready_at = "2030-01-01T08:00:00.000000002+08:00";
     raw.expires_at = "2030-01-01T00:00:00.000000003Z";
 
@@ -420,11 +423,10 @@ function rawExportTicket(
   it.each(FRACTIONAL_PRECISION_PAIRS)(
     "accepts a strictly later artifact expiry at %i-digit fractional precision across offsets",
     (_digits, fraction, nextFraction) => {
-      const raw = jobForExecutionState("ready");
+      const raw = jobForExecutionState("ready", zuluSecondAfter);
       raw.created_at = zuluSecondBefore;
       raw.ready_at = plusEightInstant(fraction);
       raw.expires_at = zuluInstant(nextFraction);
-      raw.absolute_deadline = zuluSecondAfter;
 
       expect(() => mapBackupExportJob(raw)).not.toThrow();
     },
@@ -433,11 +435,10 @@ function rawExportTicket(
   it.each(FRACTIONAL_PRECISION_PAIRS)(
     "rejects an artifact expiry equal to ready time at %i-digit fractional precision across offsets",
     (_digits, fraction) => {
-      const raw = jobForExecutionState("ready");
+      const raw = jobForExecutionState("ready", zuluSecondAfter);
       raw.created_at = zuluSecondBefore;
       raw.ready_at = plusEightInstant(fraction);
       raw.expires_at = zuluInstant(fraction);
-      raw.absolute_deadline = zuluSecondAfter;
 
       expect(() => mapBackupExportJob(raw)).toThrow("invalid backup export response");
     },

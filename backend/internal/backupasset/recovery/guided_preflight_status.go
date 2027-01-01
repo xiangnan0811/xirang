@@ -13,12 +13,15 @@ import (
 // GuidedPreflightStatus exposes an existing review, never an authorization.
 // RemainingMS is calculated on the server, not from the browser's wall clock.
 type GuidedPreflightStatus struct {
-	SchemaVersion int    `json:"schema_version"`
-	PlanID        string `json:"plan_id"`
-	PlanRevision  string `json:"plan_revision"`
-	Status        string `json:"status"`
-	RemainingMS   int64  `json:"remaining_ms"`
-	PreflightID   string `json:"preflight_id,omitempty"`
+	AbsoluteDestination         string `json:"absolute_destination,omitempty"`
+	DatabaseTargetNodeID        uint   `json:"database_target_node_id,omitempty"`
+	DatabaseAbsoluteDestination string `json:"database_absolute_destination,omitempty"`
+	SchemaVersion               int    `json:"schema_version"`
+	PlanID                      string `json:"plan_id"`
+	PlanRevision                string `json:"plan_revision"`
+	Status                      string `json:"status"`
+	RemainingMS                 int64  `json:"remaining_ms"`
+	PreflightID                 string `json:"preflight_id,omitempty"`
 }
 
 // ReadGuidedPreflight performs no probe, grant or state transition. Intent and
@@ -44,6 +47,14 @@ func ReadGuidedPreflight(ctx context.Context, db *gorm.DB, owner uint, id string
 	}
 	view := GuidedPreflightStatus{SchemaVersion: 1, PlanID: id, PlanRevision: strconv.FormatUint(plan.TransitionRevision, 10),
 		Status: "draft", RemainingMS: plan.PreflightExpiresAt.Sub(now).Milliseconds()}
+	if plan.DatabaseTargetNodeID != 0 {
+		target, err := readSplitTarget(ctx, db, plan.ID, plan.DatabaseTargetNodeID)
+		if err != nil {
+			return empty, ErrRecoveryAPIUnavailable
+		}
+		view.AbsoluteDestination = target.X.Directory
+		view.DatabaseTargetNodeID, view.DatabaseAbsoluteDestination = target.Y.NodeID, target.Y.Directory
+	}
 	if view.RemainingMS <= 0 {
 		view.Status, view.RemainingMS = "expired", 0
 		return view, nil

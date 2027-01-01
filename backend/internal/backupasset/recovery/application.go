@@ -106,6 +106,7 @@ type RecoveryPlanTargetEnumerationRequest struct {
 	MaxBytes        int64                            `json:"-"`
 	ExpiresAt       time.Time                        `json:"-"`
 	directPath      string
+	split           bool
 	directPlanID    string
 }
 
@@ -299,7 +300,7 @@ func (materializer *ProductionApplicationMaterializer) MaterializeCreatePlan(
 		TargetMode: intent.TargetMode, TargetNodeID: intent.TargetNodeID, TargetRootID: intent.TargetRootID,
 		ConflictPolicy: intent.ConflictPolicy, Items: targetSecurity.Items,
 		MaxRows: materializer.policy.MaxTargetRows, MaxBytes: materializer.policy.MaxTargetBytes,
-		ExpiresAt: expiresAt, directPath: intent.AbsoluteDestination,
+		ExpiresAt: expiresAt, directPath: intent.AbsoluteDestination, split: intent.DatabaseTarget != nil,
 	})
 	if err != nil {
 		return CreatePlanRequest{}, err
@@ -329,6 +330,24 @@ func (materializer *ProductionApplicationMaterializer) MaterializeCreatePlan(
 				SecurityDecision: security.Security.Decision, PreflightRevision: revision,
 			},
 		},
+	}
+	if intent.DatabaseTarget != nil {
+		authority, ok := materializer.targets.(*recoveryPlanTargetEnumerationAuthority)
+		if !ok || request.directTarget == nil {
+			return CreatePlanRequest{}, ErrSplitTargetUnavailable
+		}
+		// The source scan and initial X observation have already consumed their
+		// own budget. Both SSH probes are individually bounded and must finish
+		// within the original plan lifetime, even on cold guests.
+		splitCtx, stop := context.WithTimeout(nonNilRecoveryAPIContext(ctx), expiresAt.Sub(materializer.now().UTC()))
+		defer stop()
+		request.split, err = prepareSplitPlan(splitCtx, authority.db, intent, request)
+		if splitCtx.Err() != nil {
+			return CreatePlanRequest{}, splitCtx.Err()
+		}
+		if err != nil {
+			return CreatePlanRequest{}, err
+		}
 	}
 	if request.Plan.ValidateAt(now) != nil {
 		return CreatePlanRequest{}, ErrRecoveryPlanUnavailable
@@ -666,14 +685,29 @@ func (service *ApplicationService) Preflight(
 		privateRequest.ExpectedPlanRevision != request.ExpectedPlanRevision {
 		return RecoveryPreflightView{}, ErrTargetPreflightUnavailable
 	}
+	var split *GuidedSplitView
+	if plans, ok := service.plans.(*PlanService); ok {
+		split, err = checkSplitPreflight(ctx, plans.db, request)
+		if err != nil {
+			return RecoveryPreflightView{}, err
+		}
+	}
 	result, err := service.preflights.EvaluateAndPersist(nonNilRecoveryAPIContext(ctx), privateRequest)
 	if err != nil {
 		return RecoveryPreflightView{}, diagnosePreflightFailure(ctx, "evaluation", "", err, err)
 	}
-	return ProjectPreflightResult(result)
+	view, err := ProjectPreflightResult(result)
+	if err == nil && split != nil {
+		view.AbsoluteDestination = split.ApplicationDirectory
+		view.DatabaseTargetNodeID, view.DatabaseAbsoluteDestination = split.DatabaseNodeID, split.DatabaseDirectory
+	}
+	return view, err
 }
 
 func validateCreatePlanIntent(intent CreatePlanIntentRequest) error {
+	if y := intent.DatabaseTarget; y != nil && (y.NodeID == 0 || y.NodeID == intent.TargetNodeID || intent.AbsoluteDestination == "" || !ValidGuidedAbsoluteDestination(y.Directory) || y.Resolve == nil) {
+		return ErrInvalidRecoveryPlan
+	}
 	if intent.RequesterID == 0 || (intent.Endpoint != "/api/v1/recovery-plans" && intent.Endpoint != GuidedPlanEndpoint) ||
 		len(intent.IdempotencyKey) < 16 || len(intent.IdempotencyKey) > 256 ||
 		strings.TrimSpace(intent.IdempotencyKey) != intent.IdempotencyKey ||

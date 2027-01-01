@@ -29,10 +29,7 @@ func (c *Client) InspectContainerPorts(ctx context.Context, container ContainerI
 			Running *bool `json:"Running"`
 		} `json:"State"`
 		NetworkSettings *struct {
-			Ports map[string][]struct {
-				HostIP   string `json:"HostIp"`
-				HostPort string `json:"HostPort"`
-			} `json:"Ports"`
+			Ports map[string][]enginePortBinding `json:"Ports"`
 		} `json:"NetworkSettings"`
 	}
 	if !ok || resp.StatusCode != http.StatusOK || !decodeJSON(body, &result) || result.ID != container || result.State == nil || result.State.Running == nil {
@@ -44,6 +41,12 @@ func (c *Client) InspectContainerPorts(ctx context.Context, container ContainerI
 	if result.NetworkSettings == nil || result.NetworkSettings.Ports == nil {
 		return Unknown
 	}
+	return compareRuntimePorts(expected, result.NetworkSettings.Ports)
+}
+
+// HostConfig records intent. Only NetworkSettings reports the bindings
+// Docker actually installed. A null entry is an exposed, unpublished port.
+func compareRuntimePorts(expected []Port, actualPorts map[string][]enginePortBinding) Status {
 	matchesBinding := func(port Port, ip, number string) bool {
 		if number != strconv.Itoa(int(port.HostPort)) {
 			return false
@@ -66,7 +69,7 @@ func (c *Client) InspectContainerPorts(ctx context.Context, container ContainerI
 		if port.HostIP != "" && wanted == nil {
 			return Rejected
 		}
-		bindings := result.NetworkSettings.Ports[strconv.Itoa(int(port.ContainerPort))+"/"+port.Protocol]
+		bindings := actualPorts[strconv.Itoa(int(port.ContainerPort))+"/"+port.Protocol]
 		matched := false
 		for _, binding := range bindings {
 			if matchesBinding(port, binding.HostIP, binding.HostPort) {
@@ -78,7 +81,7 @@ func (c *Client) InspectContainerPorts(ctx context.Context, container ContainerI
 			return Unknown
 		}
 	}
-	for key, bindings := range result.NetworkSettings.Ports {
+	for key, bindings := range actualPorts {
 		for _, binding := range bindings {
 			matched := false
 			for _, port := range expected {

@@ -99,6 +99,34 @@ describe("GuidedRecoveryNotificationsCard", () => {
     expect(card.querySelector("time")).toHaveAttribute("dateTime", created);
   });
 
+  it("网络漂移或未就绪复查后撤销原成功通知并保留原时间与详情入口", async () => {
+    const user = userEvent.setup();
+    let outcome = "success";
+    server.use(
+      http.get(`${API}/recovery-jobs/notifications`, () => unread([{ ...failedNotice, outcome }])),
+      http.post(`${API}/recovery-jobs/:id/notification-read`, () => ok({ schema_version: 1 })),
+    );
+
+    renderCard();
+
+    const card = await screen.findByRole("region", { name: "恢复结果" });
+    expect(await within(card).findByText("文件已交付 · 应用就绪 · 业务数据待核实")).toBeInTheDocument();
+
+    outcome = "unknown";
+    act(() => announceGuidedRecoveryChange());
+    expect(await within(card).findByText("结果待确认")).toBeInTheDocument();
+    expect(within(card).queryByText("文件已交付 · 应用就绪 · 业务数据待核实")).not.toBeInTheDocument();
+    expect(card.querySelector("time")).toHaveAttribute("dateTime", created);
+
+    outcome = "partial";
+    act(() => announceGuidedRecoveryChange());
+    expect(await within(card).findByText("文件已恢复，启动未完成")).toBeInTheDocument();
+    expect(within(card).queryByText("结果待确认")).not.toBeInTheDocument();
+
+    await user.click(within(card).getByRole("button", { name: "查看恢复结果：文件已恢复，启动未完成，作业 22222222" }));
+    expect(navigateMock).toHaveBeenCalledWith(`/app/backups/recovery?planId=${PLAN_A}&jobId=${JOB_A}&guided=1`);
+  });
+
   it("无未读时显示空状态，读取失败时显示错误并可重试", async () => {
     const user = userEvent.setup();
     let fail = true;

@@ -203,12 +203,19 @@ func TestComposedDatabaseDockerActiveGroupRetainsStage(t *testing.T) {
 		_ = exec.Command("docker", "exec", container, "sh", "-c", `if [ -f "$1/survivor" ]; then kill "$(cat "$1/survivor")" 2>/dev/null || :; fi; rm -rf "$1"`, "sh", stage).Run()
 	})
 	stageSetup := `d=$(mktemp -d "${TMPDIR:-/tmp}/xirang-composed-container-XXXXXXXX") || exit 76`
-	worker := strings.Replace(composedDatabaseAction, stageSetup, "d="+stage+`; mkdir "$d" || exit 76`, 1)
-	dump := `run pg_dump --no-password --format=custom > "$d/dump" 2>/dev/null &&`
-	worker = strings.Replace(worker, dump, `sleep 30 </dev/null >/dev/null 2>&1 & printf "%s\n" "$!" > "$d/survivor"; false &&`, 1)
-	if worker == composedDatabaseAction || strings.Contains(worker, dump) || strings.Contains(worker, stageSetup) {
-		t.Fatal("container worker test hooks not found")
+	// Intercept the executable in the leased worker, independent of dump
+	// options. Both injections must match before running the fixture.
+	const launch = `"$@" & child=$!`
+	if strings.Count(composedDatabaseAction, stageSetup) != 1 || strings.Count(composedDatabaseAction, launch) != 1 {
+		t.Fatal("container worker test hooks missing or ambiguous")
 	}
+	worker := strings.Replace(composedDatabaseAction, stageSetup, "d="+stage+`; mkdir "$d" || exit 76`, 1)
+	worker = strings.Replace(worker, launch, `if [ "$1" = pg_dump ]; then
+            sleep 30 </dev/null >/dev/null 2>&1 &
+            printf "%s\n" "$!" > "$d/survivor"
+            return 1
+        fi
+        `+launch, 1)
 	req, err := json.Marshal(composedDatabaseRequest{Kind: "postgres", Type: "docker-postgres", Container: container, User: "postgres", Database: "postgres", BudgetMillis: 5000})
 	if err != nil {
 		t.Fatal(err)

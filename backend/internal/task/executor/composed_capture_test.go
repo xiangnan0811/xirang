@@ -416,7 +416,7 @@ func TestComposedRsyncReaderNamespaceProof(t *testing.T) {
 	out := t.TempDir()
 	var diagnostics, stdout bytes.Buffer
 	proofWriter := &composedRsyncProofWriter{diagnostic: &diagnostics, nonce: nonce}
-	args := []string{"-a", "-e", ssh, "--rsync-path", composedRsyncProofCommand(model.Task{}, source, nonce), "--", composedRsyncOperand("fake:"+source, source, true), out + "/"}
+	args := []string{"-a", "-e", ssh, "--rsync-path", composedRsyncProofCommand(model.Task{}, source, nonce, nil), "--", composedRsyncOperand("fake:"+source, source, true), out + "/"}
 	if err := runComposedRsyncCommand(context.Background(), model.Task{}, args, "", out, nil, &stdout, proofWriter); err != nil {
 		t.Fatalf("rsync: %v: %s", err, diagnostics.String())
 	}
@@ -491,7 +491,7 @@ func TestComposedRsyncProofFallsBackWithoutPython(t *testing.T) {
 	nonce := strings.Repeat("f", 64)
 	var diagnostics, stdout bytes.Buffer
 	writer := &composedRsyncProofWriter{diagnostic: &diagnostics, nonce: nonce}
-	args := []string{"-a", "-e", ssh, "--rsync-path", composedRsyncProofCommand(model.Task{}, source, nonce), "--", "fake:" + source, out + "/"}
+	args := []string{"-a", "-e", ssh, "--rsync-path", composedRsyncProofCommand(model.Task{}, source, nonce, nil), "--", "fake:" + source, out + "/"}
 	if err := runComposedRsyncCommand(context.Background(), model.Task{}, args, "", out, nil, &stdout, writer); err != nil {
 		t.Fatalf("fallback capture: %v: %s", err, diagnostics.String())
 	}

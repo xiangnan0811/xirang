@@ -19,10 +19,39 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
+	"xirang/backend/internal/backupasset/recoverylaunch"
 	"xirang/backend/internal/backupsource"
 	"xirang/backend/internal/model"
 	"xirang/backend/internal/sshutil"
 )
+
+// Start at owners, ACLs and policies referenced by this database, never at
+// the cluster's login list. Walk only inherited grants down to their members.
+// PG16 moved inheritance from the member role to each membership edge.
+const composedPGMemberships = `SET search_path = pg_catalog;
+WITH RECURSIVE db AS (SELECT oid FROM pg_database WHERE datname=current_database()),
+roots(id) AS (
+ SELECT DISTINCT d.refobjid FROM pg_shdepend d, db
+ WHERE d.refclassid='pg_authid'::regclass AND
+ (d.dbid=db.oid OR (d.dbid=0 AND d.classid='pg_database'::regclass AND d.objid=db.oid))
+ UNION SELECT datdba FROM pg_database WHERE datname=current_database()
+ UNION SELECT setrole FROM pg_db_role_setting,db WHERE setdatabase=db.oid AND setrole<>0
+), inherited AS (
+ SELECT DISTINCT m.roleid, m.member FROM pg_auth_members m
+ JOIN pg_roles child ON child.oid=m.member JOIN pg_roles parent ON parent.oid=m.roleid
+ WHERE parent.rolname !~ '^pg_' AND child.rolname !~ '^pg_'
+ AND COALESCE((to_jsonb(m)->>'inherit_option')::boolean,child.rolinherit)
+), needed(id) AS (
+ SELECT id FROM roots UNION SELECT m.member FROM needed n JOIN inherited m ON m.roleid=n.id
+), roles AS (
+ SELECT r.oid,r.rolname,r.rolcanlogin FROM needed n JOIN pg_roles r ON r.oid=n.id WHERE r.rolname !~ '^pg_'
+)
+SELECT json_build_object('database',current_database(),
+ 'properties',CASE WHEN current_database()='postgres' THEN ` + recoverylaunch.PGDatabaseProperties + ` END,
+ 'roots',COALESCE((SELECT json_agg(rolname ORDER BY rolname) FROM roles JOIN roots ON roots.id=roles.oid),'[]'),
+ 'logins',COALESCE((SELECT json_agg(rolname ORDER BY rolname) FROM roles WHERE rolcanlogin),'[]'),
+ 'edges',COALESCE((SELECT json_agg(json_build_array(p.rolname,c.rolname) ORDER BY p.rolname,c.rolname)
+ FROM inherited m JOIN roles p ON p.oid=m.roleid JOIN roles c ON c.oid=m.member),'[]'))`
 
 // This action is owned by Xirang. The request is delivered on stdin, never as
 // shell text or process arguments. The snapshot and dump are validated before
@@ -41,6 +70,7 @@ with nullcontext(tempfile.mkdtemp(prefix="xirang-composed-")) as d:
     namespace_before = None
     namespace_after = None
     output = os.path.join(d, "capture")
+    prefix = b""
     if r["kind"] == "sqlite":
         if r.get("proof_nonce"):
             namespace_before = namespace_try("sqlite", r["path"])
@@ -68,6 +98,7 @@ with nullcontext(tempfile.mkdtemp(prefix="xirang-composed-")) as d:
                 raise ValueError("SQLite integrity check failed")
     else:
         env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "LC_ALL": "C", "PGCONNECT_TIMEOUT": "10", "PGPASSWORD": r.get("password", ""), "PGUSER": r["user"], "PGDATABASE": r["database"]}
+        env["XIRANG_ROLE_QUERY"] = r.get("role_query", "")
         if r["type"] == "docker-postgres":
             # This owner uses only tools present in supported stock PostgreSQL
             # images. Its input remains open as a lease; no shell text comes
@@ -113,11 +144,15 @@ setsid sh -c '
         return "$status"
     }
     if [ "$mode" = probe ]; then
-        run psql --no-password --tuples-only --command="SELECT 1" >/dev/null 2>&1 &&
+        run psql -X --no-password --tuples-only --command="SELECT 1" >/dev/null 2>&1 &&
         run pg_dump --version >/dev/null 2>&1 && run pg_restore --version >/dev/null 2>&1
     else
-        run pg_dump --no-password --format=custom > "$d/dump" 2>/dev/null &&
-        run pg_restore --list "$d/dump" >/dev/null 2>&1 && run cat "$d/dump"
+        roles() {
+            [ -z "$XIRANG_ROLE_QUERY" ] || run psql -X -w -qAt -v ON_ERROR_STOP=1 --command="$XIRANG_ROLE_QUERY" 2>/dev/null
+        }
+        roles && run pg_dump --no-password --format=custom --quote-all-identifiers --no-tablespaces > "$d/dump" 2>/dev/null &&
+        run pg_restore --list "$d/dump" >/dev/null 2>&1 && roles &&
+        { [ "$mode" = verify-export ] || run cat "$d/dump"; }
     fi
     result=$?
     printf "done:%s\n" "$result" > "$d/events"
@@ -196,7 +231,8 @@ exit "$result"
 '''
             seconds = max(1, (r.get("budget_millis", 1800000) + 999) // 1000)
             receipt = os.urandom(16).hex()
-            args = ["docker", "exec", "-i", "-e", "PGPASSWORD", "-e", "PGCONNECT_TIMEOUT", "-e", "PGUSER", "-e", "PGDATABASE", r["container"], "sh", "-c", script, script, "probe" if r.get("probe") else "capture", str(seconds), receipt]
+            mode = "verify-export" if r.get("verify_export") else "probe" if r.get("probe") else "capture"
+            args = ["docker", "exec", "-i", "-e", "PGPASSWORD", "-e", "PGCONNECT_TIMEOUT", "-e", "PGUSER", "-e", "PGDATABASE", "-e", "XIRANG_ROLE_QUERY", r["container"], "sh", "-c", script, script, mode, str(seconds), receipt]
             with open(output, "xb") as f, tempfile.TemporaryFile() as errors:
                 child = subprocess.Popen(args, env=env, stdin=subprocess.PIPE, stdout=f, stderr=errors)
                 def clean_failure(status):
@@ -232,26 +268,41 @@ exit "$result"
                     child.stdin.close()
                 if status != 0:
                     sys.exit(75 if clean_failure(status) else 76)
+            if mode == "verify-export":
+                # Only two role snapshots leave the leased container. The
+                # archive remains private there and has already been removed.
+                with open(output, "rb") as f:
+                    before = f.readline(256 * 1024)
+                    if not before.endswith(b"\n") or before != f.readline(256 * 1024) or f.read(1) or json.loads(before)["database"] != r["database"]:
+                        sys.exit(75)
         else:
             env.update(PGHOST=r["host"], PGPORT=r["port"])
             def run(args, out=None):
                 subprocess.run(args, env=env, stdin=subprocess.DEVNULL, stdout=out or subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
             if r.get("probe"):
-                run(["psql", "--no-password", "--tuples-only", "--command=SELECT 1"])
+                run(["psql", "-X", "--no-password", "--tuples-only", "--command=SELECT 1"])
                 run(["pg_dump", "--version"])
                 run(["pg_restore", "--version"])
             else:
+                query = env["XIRANG_ROLE_QUERY"]
+                def roles():
+                    if not query:
+                        return b""
+                    return subprocess.check_output(["psql", "-X", "-w", "-qAt", "-v", "ON_ERROR_STOP=1", "--command=" + query], env=env, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                before = roles()
                 with open(output, "xb") as f:
-                    run(["pg_dump", "--no-password", "--format=custom"], f)
+                    run(["pg_dump", "--no-password", "--format=custom", "--quote-all-identifiers", "--no-tablespaces"], f)
                 run(["pg_restore", "--list", output])
+                # Keep the dump native. The prefix is only on the leased wire.
+                prefix = before + roles()
         if r.get("probe"):
             sys.stdout.buffer.write(b"XIRANG-COMPOSED-PROBE-1\n")
             sys.exit(0)
     with open(output, "rb") as f:
-        digest = hashlib.sha256()
+        digest = hashlib.sha256(prefix)
         for chunk in iter(lambda: f.read(1024 * 1024), b""):
             digest.update(chunk)
-        size = f.tell()
+        size = f.tell() + len(prefix)
         if size <= 0:
             raise ValueError("empty database capture")
         if r.get("proof_nonce"):
@@ -260,6 +311,7 @@ exit "$result"
             sys.stdout.buffer.write(evidence)
         else:
             sys.stdout.buffer.write(("XIRANG-COMPOSED-1 %d %s\n" % (size, digest.hexdigest())).encode("ascii"))
+        sys.stdout.buffer.write(prefix)
         f.seek(0)
         shutil.copyfileobj(f, sys.stdout.buffer, 1024 * 1024)
 `
@@ -372,8 +424,10 @@ type composedDatabaseRequest struct {
 	Container    string `json:"container,omitempty"`
 	Database     string `json:"database,omitempty"`
 	Probe        bool   `json:"probe,omitempty"`
+	VerifyExport bool   `json:"verify_export,omitempty"`
 	ProofNonce   string `json:"proof_nonce,omitempty"`
 	BudgetMillis int64  `json:"budget_millis,omitempty"`
+	RoleQuery    string `json:"role_query,omitempty"`
 }
 
 func composedValidDatabase(s string) bool {
@@ -418,10 +472,19 @@ func composedDatabaseRequestFor(ctx context.Context, src backupsource.Source, re
 		cfg.Port = "5432"
 	}
 	req.Type, req.Host, req.Port, req.User, req.Password, req.Container = cred.Type, cfg.Host, cfg.Port, cfg.User, cfg.Password, cfg.Container
+	if id, _, service, ok := composePGProof(ctx, src.ID); ok {
+		if req.Type != "docker-postgres" || service == "" || len(id) != 64 || strings.Trim(id, "0123456789abcdef") != "" || !composePGCredentialMatches(ctx, src.ID, req.Container) {
+			return composedDatabaseRequest{}, errors.New("PostgreSQL source instance mismatch")
+		}
+		req.Container = id
+	}
 	return req, nil
 }
 
-func captureComposedDatabase(ctx context.Context, task model.Task, src backupsource.Source, resolve composedResolver, output string, proof *composedRemoteProof) error {
+func captureComposedDatabase(ctx context.Context, task model.Task, src backupsource.Source, resolve composedResolver, output string, proof *composedRemoteProof, inventory ...*backupsource.InventoryItem) error {
+	if src.Kind == backupsource.KindPostgres && !composedValidDatabase(src.Database) {
+		return errors.New("invalid PostgreSQL source database")
+	}
 	req, err := composedDatabaseRequestFor(ctx, src, resolve)
 	if err != nil {
 		return err
@@ -430,7 +493,15 @@ func captureComposedDatabase(ctx context.Context, task model.Task, src backupsou
 	if err != nil {
 		return err
 	}
-	runErr := runComposedDatabaseActionWithProof(ctx, task, req, f, proof)
+	var out io.Writer = f
+	var roles *pgCapturedDump
+	if src.Kind == backupsource.KindPostgres && len(inventory) > 0 && inventory[0].StartedAt != nil {
+		req.RoleQuery = composedPGMemberships
+		roles = &pgCapturedDump{Writer: f, database: src.Database}
+		_, roles.project, roles.service, _ = composePGProof(ctx, src.ID)
+		out = roles
+	}
+	runErr := runComposedDatabaseActionWithProof(ctx, task, req, out, proof)
 	closeErr := f.Close()
 	if runErr != nil {
 		return runErr
@@ -438,7 +509,57 @@ func captureComposedDatabase(ctx context.Context, task model.Task, src backupsou
 	if closeErr != nil {
 		return closeErr
 	}
+	if roles != nil {
+		if len(roles.payload) == 0 {
+			return errors.New("PostgreSQL role evidence missing")
+		}
+		sealed, err := backupsource.SealConfig(src.Output, roles.payload)
+		if err != nil {
+			return errors.New("PostgreSQL role evidence sealing failed")
+		}
+		inventory[0].PGRoleEvidence = string(sealed)
+	}
 	return nil
+}
+
+type pgCapturedDump struct {
+	io.Writer
+	database         string
+	project, service string
+	payload          []byte
+}
+
+func (p *pgCapturedDump) receive(wire io.Reader) error {
+	reader := bufio.NewReaderSize(wire, 256<<10)
+	first, err := reader.ReadSlice('\n')
+	if err != nil {
+		return errors.New("PostgreSQL role evidence unavailable or oversized")
+	}
+	before := bytes.Clone(first)
+	after, err := reader.ReadSlice('\n')
+	if err != nil || !bytes.Equal(before, after) {
+		return errors.New("PostgreSQL role dependencies changed during capture")
+	}
+	var scope struct {
+		Database string `json:"database"`
+	}
+	if json.Unmarshal(before, &scope) != nil || scope.Database != p.database {
+		return errors.New("PostgreSQL role evidence database mismatch")
+	}
+	if magic, err := reader.Peek(5); err != nil || string(magic) != "PGDMP" {
+		return errors.New("invalid PostgreSQL archive")
+	}
+	hash := sha256.New()
+	if _, err = io.Copy(io.MultiWriter(p.Writer, hash), reader); err != nil {
+		return errors.New("incomplete PostgreSQL archive")
+	}
+	p.payload, err = json.Marshal(struct {
+		Digest  string          `json:"digest"`
+		Roles   json.RawMessage `json:"roles"`
+		Project string          `json:"project_path,omitempty"`
+		Service string          `json:"service,omitempty"`
+	}{hex.EncodeToString(hash.Sum(nil)), before, p.project, p.service})
+	return err
 }
 
 // consumeComposedDatabaseFrame verifies the complete helper response, including
@@ -487,7 +608,15 @@ func consumeComposedDatabaseFrameWithProof(input io.Reader, output io.Writer, pr
 			}
 		}
 		hash := sha256.New()
-		if _, err := io.CopyN(io.MultiWriter(output, hash), reader, size); err != nil {
+		if pg, ok := output.(*pgCapturedDump); ok {
+			limited := &io.LimitedReader{R: reader, N: size}
+			if err := pg.receive(io.TeeReader(limited, hash)); err != nil {
+				return err
+			}
+			if limited.N != 0 {
+				return errors.New("incomplete PostgreSQL archive")
+			}
+		} else if _, err := io.CopyN(io.MultiWriter(output, hash), reader, size); err != nil {
 			return fmt.Errorf("incomplete database source frame")
 		}
 		if !bytes.Equal(hash.Sum(nil), expected) {
@@ -506,7 +635,12 @@ func runComposedDatabaseAction(ctx context.Context, task model.Task, req compose
 
 func runComposedDatabaseActionWithProof(ctx context.Context, task model.Task, req composedDatabaseRequest, output io.Writer, proof *composedRemoteProof) error {
 	timeout := 30 * time.Minute
-	if req.Probe {
+	if req.VerifyExport {
+		if !req.Probe || req.Type != "docker-postgres" || req.Kind != backupsource.KindPostgres || len(req.Container) != 64 || strings.Trim(req.Container, "0123456789abcdef") != "" || !composedValidDatabase(req.Database) {
+			return errors.New("PostgreSQL export verification requires a bound source")
+		}
+		req.RoleQuery = composedPGMemberships
+	} else if req.Probe {
 		timeout = 20 * time.Second
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)

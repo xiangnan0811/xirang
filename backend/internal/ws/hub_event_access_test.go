@@ -60,7 +60,7 @@ func TestEventAuthorizationPostgres(t *testing.T) {
 
 func testEventAuthorization(t *testing.T, db *gorm.DB) {
 	t.Helper()
-	if err := db.AutoMigrate(&model.Task{}, &model.TaskRun{}, &model.TaskLog{}, &model.RestoreDrillEvidence{}, &model.NodeOwner{}); err != nil {
+	if err := db.AutoMigrate(&model.Task{}, &model.TaskRun{}, &model.TaskLog{}, &model.RestoreDrillEvidence{}, &model.NodeOwner{}, &model.TaskBackupSourceNode{}, &model.TaskCacheSourceNode{}, &model.TaskRunSourceNode{}); err != nil {
 		t.Fatal(err)
 	}
 	for i := uint(1); i <= 3; i++ {
@@ -115,7 +115,10 @@ func testEventAuthorization(t *testing.T, db *gorm.DB) {
 		h.clients[c] = struct{}{}
 		return c
 	}
+	var renewed, renewedFiltered *client
 	good := mk("operator", 11, 1)
+	filtered := mk("operator", 11, 1)
+	filtered.filterTaskID = &task.ID
 	narrow := mk("operator", 11, 2)
 	denied := mk("operator", 12, 1)
 	viewer := mk("viewer", 0)
@@ -150,7 +153,14 @@ func testEventAuthorization(t *testing.T, db *gorm.DB) {
 		for _, c := range want {
 			allowed[c] = true
 		}
-		for _, c := range []*client{good, narrow, denied, viewer, unknown} {
+		allowed[filtered] = allowed[good]
+		if renewed != nil {
+			allowed[renewedFiltered] = allowed[renewed]
+		}
+		for _, c := range []*client{good, filtered, narrow, denied, viewer, unknown, renewed, renewedFiltered} {
+			if c == nil {
+				continue
+			}
 			select {
 			case e := <-c.send:
 				if !allowed[c] || e.LogID != id {
@@ -236,6 +246,160 @@ func testEventAuthorization(t *testing.T, db *gorm.DB) {
 		t.Fatal(err)
 	}
 	send(13, &run.ID, good, viewer)
+
+	// Grant a node after connection. Only reauthenticated connections may
+	// receive events requiring the new node, even for the same user ID.
+	if err := db.Where("user_id = ? AND node_id = ?", 11, 3).Delete(&model.NodeOwner{}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if !h.canAccessTask(good.access, task.ID) {
+		t.Fatal("original connection lacks primary node")
+	}
+	if err := db.Create(&model.NodeOwner{UserID: 11, NodeID: 3}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("INSERT INTO task_backup_source_nodes (task_id, node_id) VALUES (?, ?)", task.ID, 3).Error; err != nil {
+		t.Fatal(err)
+	}
+	h.mu.Lock()
+	renewed = mk("operator", 11, 1, 3)
+	renewedFiltered = mk("operator", 11, 1, 3)
+	renewedFiltered.filterTaskID = &task.ID
+	h.mu.Unlock()
+	send(14, nil, renewed, viewer)
+	if h.canAccessTask(denied.access, task.ID) || h.canAccessTask(good.access, task.ID) || !h.canAccessTask(renewed.access, task.ID) {
+		t.Fatal("filtered subscription did not check newly added source")
+	}
+	checkReplay := func(oldCount, newCount int) {
+		t.Helper()
+		for _, filter := range []*uint{nil, &task.ID} {
+			for _, tc := range []struct {
+				c    *client
+				want int
+			}{{good, oldCount}, {renewed, newCount}} {
+				events, err := h.loadBackfillEvents(0, filter, tc.c.access)
+				if err != nil || len(events) != tc.want {
+					t.Fatalf("replay %v: got %d want %d err %v", tc.c.access, len(events), tc.want, err)
+				}
+			}
+		}
+	}
+	checkReplay(0, 3)
+	if err := db.Where("user_id = ? AND node_id = ?", 11, 3).Delete(&model.NodeOwner{}).Error; err != nil {
+		t.Fatal(err)
+	}
+	send(15, nil, viewer)
+	checkReplay(0, 0)
+	if h.canAccessTask(renewed.access, task.ID) {
+		t.Fatal("filtered subscription retained revoked source access")
+	}
+	if err := db.Create(&model.NodeOwner{UserID: 11, NodeID: 3}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("DELETE FROM task_backup_source_nodes WHERE task_id = ?", task.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("INSERT INTO task_run_source_nodes (run_id, node_id, pause_writers) VALUES (?, ?, ?)", ordinary.ID, 3, false).Error; err != nil {
+		t.Fatal(err)
+	}
+	send(16, &ordinary.ID, renewed, viewer)
+	send(17, nil, good, renewed, denied, viewer)
+	checkReplay(2, 3)
+	// The log itself remains visible after removing the secondary source. Its
+	// attached status must not reveal a different run requiring that source.
+	if err := db.Model(&task).Update("status", "failed").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Model(&ordinary).Update("status", "success").Error; err != nil {
+		t.Fatal(err)
+	}
+	hidden := model.TaskRun{TaskID: task.ID, TriggerType: "manual", Status: "failed"}
+	if err := db.Create(&hidden).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&model.TaskRunSourceNode{RunID: hidden.ID, NodeID: 3}).Error; err != nil {
+		t.Fatal(err)
+	}
+	checkStatus := func() {
+		t.Helper()
+		for _, tc := range []struct {
+			access AccessScope
+			want   string
+		}{{good.access, "pending"}, {renewed.access, "failed"}, {denied.access, "pending"}, {admin.access, "failed"}} {
+			events, err := h.loadBackfillEvents(0, &task.ID, tc.access)
+			if err != nil || len(events) == 0 {
+				t.Fatalf("replay status: %v", err)
+			}
+			for _, event := range events {
+				if event.Status != tc.want {
+					t.Fatalf("user=%d status=%q want=%q", tc.access.UserID, event.Status, tc.want)
+				}
+			}
+		}
+	}
+	if err := db.Create(&model.TaskCacheSourceNode{TaskID: task.ID, RunID: hidden.ID, NodeID: 3, Field: "status"}).Error; err != nil {
+		t.Fatal(err)
+	}
+	checkStatus()
+	if err := db.Delete(&hidden).Error; err != nil {
+		t.Fatal(err)
+	}
+	checkStatus()
+	if events, err := h.loadBackfillEvents(0, &task.ID, denied.access); err != nil || len(events) != 1 || events[0].TaskRunID != nil {
+		t.Fatalf("historical source leaked in replay: events=%+v err=%v", events, err)
+	}
+	if err := db.Exec("DELETE FROM task_run_source_nodes WHERE run_id = ?", ordinary.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		access AccessScope
+		want   string
+	}{{good.access, "success"}, {renewed.access, "failed"}, {denied.access, "success"}} {
+		events, err := h.loadBackfillEvents(0, &task.ID, tc.access)
+		if err != nil || len(events) == 0 || events[0].Status != tc.want {
+			t.Fatalf("older visible execution status: %+v %v", events, err)
+		}
+	}
+
+	// Inaccessible rows must not consume the 500-event replay window.
+	cursor := model.TaskLog{TaskID: other.ID, Level: "info", Message: "cursor"}
+	if err := db.Create(&cursor).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("INSERT INTO task_backup_source_nodes (task_id, node_id) VALUES (?, ?)", task.ID, 3).Error; err != nil {
+		t.Fatal(err)
+	}
+	logs := make([]model.TaskLog, 501)
+	for i := range logs {
+		logs[i] = model.TaskLog{TaskID: task.ID, Level: "info", Message: "hidden"}
+	}
+	if err := db.CreateInBatches(logs, 100).Error; err != nil {
+		t.Fatal(err)
+	}
+	visibleLog := model.TaskLog{TaskID: other.ID, Level: "info", Message: "visible"}
+	if err := db.Create(&visibleLog).Error; err != nil {
+		t.Fatal(err)
+	}
+	events, err := h.loadBackfillEvents(cursor.ID, nil, good.access)
+	if err != nil || len(events) != 1 || events[0].LogID != visibleLog.ID {
+		t.Fatalf("replay limit applied before ownership: events=%+v err=%v", events, err)
+	}
+	if err := db.Exec("DELETE FROM task_backup_source_nodes WHERE task_id = ?", task.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	for _, table := range []string{"task_backup_source_nodes", "task_run_source_nodes"} {
+		if err := db.Migrator().RenameTable(table, table+"_unavailable"); err != nil {
+			t.Fatal(err)
+		}
+		send(18, &ordinary.ID, viewer)
+		if events, err := h.loadBackfillEvents(0, nil, good.access); err == nil || len(events) != 0 {
+			t.Fatalf("%s failure must hide replay: events=%+v err=%v", table, events, err)
+		}
+		if err := db.Migrator().RenameTable(table+"_unavailable", table); err != nil {
+			t.Fatal(err)
+		}
+	}
 	cancel()
 	<-done
 	if err := db.Callback().Query().After("gorm:query").Register("fail_after_rows", func(tx *gorm.DB) {

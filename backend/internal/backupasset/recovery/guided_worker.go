@@ -7,12 +7,14 @@ import (
 	"math"
 	"net"
 	"path"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	"xirang/backend/internal/backupasset"
+	"xirang/backend/internal/backupasset/provider"
 	"xirang/backend/internal/backupasset/recoverydocker"
 	"xirang/backend/internal/backupasset/recoverylaunch"
 	"xirang/backend/internal/backupasset/recoverytarget"
@@ -31,6 +33,7 @@ const (
 // GuidedDeliveryRequest is derived by the worker from the locked executed
 // plan, job, and delivery intent, never from an adapter-supplied path.
 type GuidedDeliveryRequest struct {
+	DatabaseNodeID                                                uint                    `json:"-"`
 	JobID, AttemptID, NodeLeaseID, WorkerID                       string                  `json:"-"`
 	PlanID, PlanBindingDigest                                     string                  `json:"-"`
 	AttemptFence, NodeFence, TransitionRevision                   uint64                  `json:"-"`
@@ -60,6 +63,39 @@ type guidedCheckingPermitKey struct{}
 type guidedPermitEvidenceKey struct{}
 type guidedReadyCompletionKey struct{}
 
+// One opening covers only acquiring/staging a helper and the pre-run check
+// for its first frame. The callback immediately before SSH exec always takes a
+// fresh observation. Nothing is retained on the claim, transport or permit.
+type guidedOpeningKey struct{}
+
+type guidedOpening struct {
+	observed observedRecoveryAuthority
+}
+
+func guidedOpeningContext(ctx context.Context) context.Context {
+	if current, _ := ctx.Value(guidedOpeningKey{}).(*guidedOpening); current != nil {
+		return ctx
+	}
+	return context.WithValue(ctx, guidedOpeningKey{}, new(guidedOpening))
+}
+
+func (coordinator *WorkerCoordinator) guidedPermitTx(ctx context.Context, claim RecoveryWorkerClaim, expected *GuidedDeliveryRequest, validate func(*gorm.DB, recoveryAuthorityTargetFacts, model.BackupAssetRecoveryDelivery, GuidedDeliveryRequest) error) error {
+	opening, _ := ctx.Value(guidedOpeningKey{}).(*guidedOpening)
+	if opening == nil {
+		return coordinator.guidedEffectTx(ctx, claim, expected, validate)
+	}
+	observed := &opening.observed
+	if !observed.observedAt.IsZero() && (observed.claim.JobID != claim.JobID || observed.claim.AttemptID != claim.AttemptID || expected == nil || observed.binding.PlanID != expected.PlanID || observed.binding.PlanBindingDigest != expected.PlanBindingDigest) {
+		return ErrRecoveryWorkerFenceLost
+	}
+	if observed.observedAt.IsZero() || (!observed.observation.expiresAt.IsZero() && !coordinator.now().Before(observed.observation.expiresAt)) {
+		return coordinator.guidedEffectTx(context.WithValue(ctx, guidedPermitEvidenceKey{}, &opening.observed), claim, expected, validate)
+	}
+	// Only the external observation is reused. Re-lock the plan, committed
+	// source, grant, both nodes, attempt, delivery and current target proof.
+	return coordinator.guidedEffectWithObservationTx(ctx, claim, expected, opening.observed, validate)
+}
+
 func (permit GuidedDeliveryPermit) Validate(ctx context.Context, request GuidedDeliveryRequest) error {
 	if permit.validate == nil || permit.request != request {
 		return ErrRecoveryWorkerFenceLost
@@ -83,6 +119,8 @@ func (receipt GuidedPayloadReceipt) GoString() string { return receipt.String() 
 type GuidedPublicationReceipt struct {
 	Identity                recoverytarget.Identity
 	ItemCount, LogicalBytes uint64
+	FidelityLimited         *bool `json:"fidelity_limited,omitempty"`
+	WholeTree               bool  `json:"whole_tree,omitempty"`
 }
 
 type GuidedLaunchEffectKind string
@@ -94,6 +132,7 @@ const (
 	GuidedLaunchConnect         GuidedLaunchEffectKind = "connect"
 	GuidedLaunchStart           GuidedLaunchEffectKind = "start"
 	GuidedLaunchComposeUp       GuidedLaunchEffectKind = "compose_up"
+	guidedLaunchPGImport        GuidedLaunchEffectKind = "pg_import"
 )
 
 type GuidedLaunchEffect struct {
@@ -105,6 +144,8 @@ type GuidedLaunchEffect struct {
 }
 
 type GuidedLaunchEffectReceipt struct {
+	PGIdentities     []string `json:"pg_identities,omitempty"`
+	SplitNetwork     string   `json:"split_network,omitempty"`
 	Effect           GuidedLaunchEffect
 	ResourceID       string
 	BindIdentities   []recoverytarget.Identity
@@ -112,7 +153,9 @@ type GuidedLaunchEffectReceipt struct {
 	ProjectName      string
 	ServicesEvidence []recoverytarget.LaunchServiceEvidence
 	ServiceMetadata  *recoverytarget.LaunchServiceMetadata
-	Started          *bool `json:",omitempty"`
+	Started          *bool    `json:",omitempty"`
+	PGImported       []string `json:"pg_imported,omitempty"`
+	PGContainers     []string `json:"pg_containers,omitempty"`
 }
 
 type GuidedServiceReadiness struct {
@@ -128,10 +171,12 @@ type GuidedLaunchOutcome struct {
 // Each remote mutation requires a durable BeginEffect before dispatch and a
 // matching RecordReceipt after it. A missing receipt is never replayed.
 type GuidedLaunchCallbacks struct {
+	split         *splitLaunch
 	BeginEffect   func(context.Context, GuidedLaunchEffect) error
 	RecordReceipt func(context.Context, GuidedLaunchEffectReceipt) error
 	BeginChecking func(context.Context) (time.Time, error)
 	CompleteReady func(context.Context, GuidedLaunchOutcome) error
+	pgImports     []recoverytarget.PGImportCommand
 }
 
 // GuidedDeliveryPort is the only external-effect seam for guided delivery.
@@ -154,15 +199,22 @@ func guidedDeliveryIntentDigest(plan model.BackupAssetRecoveryPlan, job model.Ba
 		(launchDigest != "" && !validDigest(launchDigest)) {
 		return "", ErrRecoveryWorkerFenceLost
 	}
-	mode := ""
-	if len(management) > 1 {
+	mode, scope := "", ""
+	if len(management) > 2 {
 		return "", ErrRecoveryWorkerFenceLost
 	}
-	if len(management) == 1 {
+	if len(management) > 0 {
 		mode = management[0]
 	}
-	if mode != "" && mode != "engine" && mode != "compose" {
+	if len(management) == 2 {
+		scope = management[1]
+	}
+	if !validGuidedManagement(mode, scope) {
 		return "", ErrRecoveryWorkerFenceLost
+	}
+	if scope != "" {
+		return framedDigest("xirang.recovery.delivery-intent.postgres.v1", plan.ID, plan.BindingDigest, job.ID,
+			strconv.FormatUint(uint64(job.TargetNodeID), 10), job.TargetRootID, job.RootLocatorDigest, destination, launchDigest, mode, scope), nil
 	}
 	if mode == "compose" {
 		return framedDigest("xirang.recovery.delivery-intent.compose.v1", plan.ID, plan.BindingDigest, job.ID,
@@ -194,7 +246,17 @@ func loadGuidedDeliveryTx(ctx context.Context, tx *gorm.DB, plan model.BackupAss
 	if receiptErr != nil {
 		return delivery, false, receiptErr
 	}
-	intent, err := guidedDeliveryIntentDigest(plan, job, delivery.EncryptedDestination, delivery.LaunchManifestDigest, receipts.Management)
+	if (plan.DatabaseTargetNodeID != 0) != (receipts.Split != nil) || receipts.Split != nil && receipts.Split.NodeID != plan.DatabaseTargetNodeID {
+		return delivery, false, ErrRecoveryWorkerFenceLost
+	}
+	digest := delivery.LaunchManifestDigest
+	if receipts.Management == "postgres_cluster" {
+		if digest != "" {
+			return delivery, false, ErrRecoveryWorkerFenceLost
+		}
+		digest = receipts.ClusterDigest
+	}
+	intent, err := guidedDeliveryIntentDigest(plan, job, delivery.EncryptedDestination, digest, receipts.Management, receipts.DatabaseScope)
 	workspace, workspaceErr := recoveryWorkspaceLocatorTx(ctx, tx, plan, job.ID)
 	if err != nil || workspaceErr != nil || intent != delivery.IntentDigest || TargetMode(job.TargetMode) != TargetModeIsolated ||
 		job.EncryptedWorkspaceRelativeLocator != workspace || delivery.Revision == 0 {
@@ -218,6 +280,9 @@ func (failure GuidedDeliveryFailure) Error() string { return "guided delivery fa
 var ErrGuidedDeliveryUnknown = errors.New("guided delivery outcome unknown")
 
 type guidedReceipts struct {
+	Split              *splitDeliveryReceipt       `json:"split,omitempty"`
+	ClusterDigest      string                      `json:"cluster_digest,omitempty"`
+	PGRoleBlocked      bool                        `json:"pg_role_blocked,omitempty"`
 	Version            int                         `json:"version"`
 	IntentDigest       string                      `json:"intent_digest"`
 	Inspection         *GuidedDeliveryInspection   `json:"inspection,omitempty"`
@@ -233,6 +298,8 @@ type guidedReceipts struct {
 	Effects            []GuidedLaunchEffectReceipt `json:"effects,omitempty"`
 	Progress           *GuidedProgress             `json:"progress,omitempty"`
 	Management         string                      `json:"management,omitempty"`
+	DatabaseScope      string                      `json:"database_scope,omitempty"`
+	Database           *GuidedLaunchEffectReceipt  `json:"database,omitempty"`
 	LastCheck          *GuidedLastCheck            `json:"last_check,omitempty"`
 }
 
@@ -243,7 +310,7 @@ func readGuidedReceipts(delivery model.BackupAssetRecoveryDelivery) (guidedRecei
 	var receipts guidedReceipts
 	if json.Unmarshal([]byte(delivery.EncryptedExecutionReceipts), &receipts) != nil ||
 		receipts.Version != 1 || receipts.IntentDigest != delivery.IntentDigest ||
-		(receipts.Management != "" && receipts.Management != "engine" && receipts.Management != "compose") {
+		!validGuidedManagement(receipts.Management, receipts.DatabaseScope) || !validGuidedDatabaseState(receipts) {
 		return guidedReceipts{}, ErrRecoveryWorkerFenceLost
 	}
 	return receipts, nil
@@ -276,12 +343,19 @@ type GuidedReceiptService struct {
 }
 
 type GuidedReceiptFacts struct {
-	Published   bool
-	AppStarted  *bool
-	Management  string
-	LastCheck   *GuidedLastCheck
-	ProjectName string
-	Services    []GuidedReceiptService
+	DatabaseTargetNodeID                               uint
+	DatabaseAbsoluteDestination, DatabasePhase         string
+	DatabaseFilesPublished, DatabaseConnectionVerified bool
+	DatabaseContainerIDs                               []string
+	DatabaseReason                                     string
+	Published                                          bool
+	DatabaseStatus                                     string
+	FidelityLimited                                    bool
+	AppStarted                                         *bool
+	Management                                         string
+	LastCheck                                          *GuidedLastCheck
+	ProjectName                                        string
+	Services                                           []GuidedReceiptService
 }
 
 // GuidedReceiptSummary exposes only facts confirmed by durable receipts.
@@ -295,12 +369,39 @@ func GuidedReceiptSummary(delivery model.BackupAssetRecoveryDelivery) *GuidedRec
 		facts.Management = "engine"
 	}
 	facts.Published = receipts.Publication != nil && delivery.PublishedAt != nil && validDigest(delivery.PublicationEvidenceDigest)
+	facts.FidelityLimited = facts.Published && receipts.Publication.FidelityLimited != nil && *receipts.Publication.FidelityLimited
+	facts.DatabaseStatus = guidedDatabaseStatus(delivery, receipts, facts.Published)
+	if s := receipts.Split; s != nil {
+		facts.DatabaseTargetNodeID, facts.DatabaseAbsoluteDestination = s.NodeID, s.Directory
+		facts.DatabasePhase = receipts.databasePhase(delivery)
+		facts.DatabaseConnectionVerified = s.Verified
+		facts.DatabaseFilesPublished = s.Publication != nil
+		// Missing evidence limits fidelity only once that side is published.
+		// Migration separately requires full proof from both destinations.
+		facts.FidelityLimited = facts.Published && !splitFullFidelity(receipts.Publication) ||
+			facts.DatabaseFilesPublished && !splitFullFidelity(s.Publication)
+	}
+	if facts.DatabaseStatus == "imported" {
+		// Several logical databases can share one isolated instance. Expose
+		// each confirmed identity once, in receipt order.
+		for _, id := range receipts.Database.PGContainers {
+			if !slices.Contains(facts.DatabaseContainerIDs, id) {
+				facts.DatabaseContainerIDs = append(facts.DatabaseContainerIDs, id)
+			}
+		}
+	}
+	if receipts.PGRoleBlocked && delivery.Phase == "failed" {
+		facts.DatabaseReason = "pg_role_blocked"
+	}
 	// A historical phase alone cannot establish that a legacy service started.
 	// Preserve the worker's historical settlement rules while exposing only
 	// explicitly confirmed startup in the read model.
 	readEvidence := delivery
 	readEvidence.Phase = ""
 	facts.AppStarted, facts.Services, facts.ProjectName = guidedStartedFacts(readEvidence, receipts)
+	if receipts.Split != nil && (delivery.Phase == "failed" || delivery.Phase == "unknown") && len(receipts.Effects) == 0 && (receipts.PendingEffect == nil || receipts.PendingEffect.Kind != GuidedLaunchComposeUp) {
+		facts.AppStarted = new(false)
+	}
 	if delivery.Phase == "succeeded" && facts.AppStarted == nil {
 		// The completed execution still establishes the recorded identities,
 		// even though its old receipts do not establish each start result.
@@ -450,6 +551,14 @@ func GuidedReceiptDispatchUnknown(delivery model.BackupAssetRecoveryDelivery) (b
 	if err != nil {
 		return false, false
 	}
+	if receipts.Split != nil && receipts.Split.Pending != "" {
+		return true, true
+	}
+	if delivery.Phase == "failed" {
+		// Before explicit refusal settlement a failed PG flow could still
+		// have an outstanding import or start. No safe replay is possible.
+		return receipts.DatabaseScope != "" && receipts.PendingEffect != nil, true
+	}
 	return (receipts.PrepareDispatched && receipts.Payload == nil) ||
 		(receipts.PublishDispatched && receipts.Publication == nil) || receipts.PendingEffect != nil, true
 }
@@ -481,7 +590,8 @@ func guidedRequestFor(ctx context.Context, tx *gorm.DB, plan model.BackupAssetRe
 	}
 	request := GuidedDeliveryRequest{
 		JobID: job.ID, AttemptID: claim.AttemptID, NodeLeaseID: claim.NodeLeaseID, WorkerID: claim.WorkerID,
-		PlanID: plan.ID, PlanBindingDigest: plan.BindingDigest,
+		DatabaseNodeID: plan.DatabaseTargetNodeID,
+		PlanID:         plan.ID, PlanBindingDigest: plan.BindingDigest,
 		AttemptFence: claim.AttemptFence, NodeFence: claim.NodeFence, TransitionRevision: claim.TransitionRevision,
 		NodeID: job.TargetNodeID, RootID: job.TargetRootID, RootRevision: plan.RootRevision,
 		RequiredBytes: uint64(plan.EstimatedBytes),
@@ -489,6 +599,16 @@ func guidedRequestFor(ctx context.Context, tx *gorm.DB, plan model.BackupAssetRe
 		RootLocatorDigest: job.RootLocatorDigest, RootLocator: plan.EncryptedTargetRootLocator,
 		Destination: delivery.EncryptedDestination, Parent: parent, Name: path.Base(delivery.EncryptedDestination),
 		IntentDigest: delivery.IntentDigest, LaunchManifestDigest: delivery.LaunchManifestDigest, Management: management,
+	}
+	if management == "postgres_cluster" {
+		request.LaunchManifestDigest = receipts.ClusterDigest
+	}
+	if receipts.Split != nil {
+		s, err := readSplitTarget(ctx, tx, plan.ID, plan.DatabaseTargetNodeID)
+		if err != nil || receipts.Split.TargetDigest != s.digest() || s.ManifestDigest != request.LaunchManifestDigest || s.Y.Directory != receipts.Split.Directory {
+			return GuidedDeliveryRequest{}, ErrRecoveryWorkerFenceLost
+		}
+		request.RequiredBytes = s.X.Bytes
 	}
 	if direct {
 		request.Direct = true
@@ -536,6 +656,9 @@ func (coordinator *WorkerCoordinator) guidedEffectWithObservationTx(ctx context.
 		if _, err := coordinator.loadOrdinarySourceDeclarationSnapshotTx(ctx, tx, claim, &facts); err != nil {
 			return err
 		}
+		if facts.node.DatabaseNodeID != facts.plan.DatabaseTargetNodeID || BindSplitPlan(ctx, tx, facts.plan) != nil {
+			return ErrRecoveryWorkerFenceLost
+		}
 		if err := coordinator.revalidateObservedRecoveryAuthorityTx(ctx, tx, facts.plan, facts.preflight, observed); err != nil {
 			return err
 		}
@@ -576,13 +699,22 @@ func guidedDispatchClaimDigest(claim RecoveryWorkerClaim, request GuidedDelivery
 		recoveryAuthoritySourceFenceDigest(claim.SourceFence))
 }
 
+func (coordinator *WorkerCoordinator) validateDeliveryEntry(ctx context.Context, permit GuidedDeliveryPermit, request GuidedDeliveryRequest) (context.Context, error) {
+	// Only the concrete transport uses the worker's entry observation for
+	// staging. Other delivery ports keep their original validation contract.
+	if _, ok := coordinator.guidedDelivery.(*guidedTransport); ok {
+		ctx = guidedOpeningContext(ctx)
+	}
+	return ctx, permit.Validate(ctx, request)
+}
+
 func (coordinator *WorkerCoordinator) guidedPermit(claim RecoveryWorkerClaim, request GuidedDeliveryRequest, stage string) GuidedDeliveryPermit {
 	var readinessEvidence observedRecoveryAuthority
 	return GuidedDeliveryPermit{request: request, readinessEvidence: &readinessEvidence, validate: func(ctx context.Context) error {
 		if checking, _ := ctx.Value(guidedCheckingPermitKey{}).(bool); stage == "launch" && checking {
 			ctx = context.WithValue(ctx, guidedPermitEvidenceKey{}, &readinessEvidence)
 		}
-		return coordinator.guidedEffectTx(ctx, claim, &request, func(_ *gorm.DB, _ recoveryAuthorityTargetFacts, delivery model.BackupAssetRecoveryDelivery, _ GuidedDeliveryRequest) error {
+		return coordinator.guidedPermitTx(ctx, claim, &request, func(_ *gorm.DB, _ recoveryAuthorityTargetFacts, delivery model.BackupAssetRecoveryDelivery, _ GuidedDeliveryRequest) error {
 			if checking, _ := ctx.Value(guidedCheckingPermitKey{}).(bool); checking && (stage != "launch" || delivery.Phase != "checking") {
 				return ErrRecoveryWorkerFenceLost
 			}
@@ -609,6 +741,15 @@ func (coordinator *WorkerCoordinator) guidedPermit(claim RecoveryWorkerClaim, re
 					return nil
 				}
 			case "launch":
+				if receipts.Split != nil && receipts.Split.Pending != "" && (receipts.Split.Pending != "pg_verify" || receipts.Split.ClaimDigest != digest) {
+					return ErrRecoveryWorkerFenceLost
+				}
+				if request.Management == "postgres_cluster" {
+					if delivery.Phase == "published" && receipts.Database == nil && (receipts.PendingEffect == nil || receipts.EffectClaimDigest == digest) {
+						return nil
+					}
+					return ErrRecoveryWorkerFenceLost
+				}
 				if delivery.Phase == "starting" && receipts.PendingEffect == nil && len(receipts.Effects) == 0 {
 					return nil
 				}
@@ -671,6 +812,7 @@ func guidedManifest(materialized ordinarySourceMaterialization) ([]recoverytarge
 		return nil, ErrRecoveryWorkerFenceLost
 	}
 	items := map[string]recoverytarget.Item{"": {Path: "", Type: "directory"}}
+	var directories []*provider.RestoreFidelity
 	for _, declaration := range materialized.snapshot.declarations {
 		entry, found := materialized.entriesByPlanItem[declaration.planItemID]
 		if !found || declaration.operationKind != RecoveryOperationCreate ||
@@ -704,22 +846,79 @@ func guidedManifest(materialized ordinarySourceMaterialization) ([]recoverytarge
 		default:
 			return nil, ErrRecoveryWorkerFenceLost
 		}
+		if source := entry.composed; source != nil {
+			if err := setGuidedFidelity(&item, source.Mode, source.UID, source.GID, source.MtimeNS, source.HardlinkGroup); err != nil {
+				return nil, err
+			}
+			item.SealedConfig = source.SealedConfig
+		} else if meta := entry.entry.Fidelity; meta != nil && !materialized.snapshot.composed {
+			if meta.WholeDirectories != nil {
+				if directories != nil {
+					return nil, ErrRecoverySourceChanged
+				}
+				directories = meta.WholeDirectories
+			}
+			if meta.Path != name || setGuidedFidelity(&item, &meta.Mode, &meta.UID, &meta.GID, &meta.MtimeNS, meta.HardlinkGroup) != nil {
+				return nil, ErrRecoverySourceChanged
+			}
+			for parent := meta.Parent; parent != nil; parent = parent.Parent {
+				if parent.Path != path.Dir(meta.Path) || parent.Path == "." {
+					return nil, ErrRecoverySourceChanged
+				}
+				if previous, exists := items[parent.Path]; exists && previous.Type != "directory" {
+					return nil, ErrRecoveryWorkerFenceLost
+				}
+				dir := recoverytarget.Item{Path: parent.Path, Type: "directory"}
+				if err := setGuidedFidelity(&dir, &parent.Mode, &parent.UID, &parent.GID, &parent.MtimeNS, ""); err != nil {
+					return nil, err
+				}
+				items[parent.Path] = dir
+				meta = parent
+			}
+		}
 		if previous, exists := items[name]; exists && (previous.Type != "directory" || item.Type != "directory") {
 			return nil, ErrRecoveryWorkerFenceLost
 		}
 		items[name] = item
 		for parent := path.Dir(name); parent != "."; parent = path.Dir(parent) {
-			if previous, exists := items[parent]; exists && previous.Type != "directory" {
-				return nil, ErrRecoveryWorkerFenceLost
+			if previous, exists := items[parent]; exists {
+				if previous.Type != "directory" {
+					return nil, ErrRecoveryWorkerFenceLost
+				}
+				continue
 			}
 			items[parent] = recoverytarget.Item{Path: parent, Type: "directory"}
 		}
+	}
+	// Parent directories of files were already written by the transfer. Only
+	// the authenticated empty branches need creation in the private payload.
+	for _, meta := range directories {
+		if meta == nil || !validTargetRelativeLocator(meta.Path) {
+			return nil, ErrRecoverySourceChanged
+		}
+		if prior, exists := items[meta.Path]; exists {
+			if prior.Type != "directory" || prior.CreateDirectory {
+				return nil, ErrRecoverySourceChanged
+			}
+			continue
+		}
+		dir := recoverytarget.Item{Path: meta.Path, Type: "directory", CreateDirectory: true}
+		if err := setGuidedFidelity(&dir, &meta.Mode, &meta.UID, &meta.GID, &meta.MtimeNS, ""); err != nil {
+			return nil, err
+		}
+		items[meta.Path] = dir
 	}
 	manifest := make([]recoverytarget.Item, 0, len(items))
 	for _, item := range items {
 		manifest = append(manifest, item)
 	}
 	sort.Slice(manifest, func(i, j int) bool { return manifest[i].Path < manifest[j].Path })
+	if err := markGuidedGenerated(manifest, materialized); err != nil {
+		return nil, err
+	}
+	if !recoverytarget.ValidFidelity(manifest) {
+		return nil, ErrRecoverySourceChanged
+	}
 	request := materialized.snapshot.guidedRequest
 	maxID := recoverytarget.Identity{Device: ^uint64(0), Inode: ^uint64(0), MountID: ^uint64(0)}
 	identities := recoverytarget.IdentitySet{Root: maxID, Parent: maxID}
@@ -771,6 +970,9 @@ func validateGuidedCompletedItems(facts recoveryAuthorityTargetFacts, materializ
 }
 
 func guidedFailureCode(err error) (string, bool) {
+	if errors.Is(err, ErrGuidedPGRoleBlocked) {
+		return "pg_role_blocked", false
+	}
 	var failure GuidedDeliveryFailure
 	var pointer *GuidedDeliveryFailure
 	found := errors.As(err, &failure)
@@ -789,7 +991,7 @@ func guidedFailureCode(err error) (string, bool) {
 func (coordinator *WorkerCoordinator) failGuidedDelivery(ctx context.Context, claim RecoveryWorkerClaim, request GuidedDeliveryRequest, code string, unknown bool) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(recoveryWorkerContext(ctx)), recoveryUnresolvedProjectionTimeout)
 	defer cancel()
-	return coordinator.settleGuidedJob(ctx, claim.JobID, &claim, &request, code, unknown, false)
+	return coordinator.settleGuidedJob(ctx, claim.JobID, &claim, &request, code, unknown, false, nil)
 }
 
 // SettleGuidedExecutionFailure closes a still-owned armed guided attempt after
@@ -800,7 +1002,7 @@ func (coordinator *WorkerCoordinator) SettleGuidedExecutionFailure(ctx context.C
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(recoveryWorkerContext(ctx)), recoveryUnresolvedProjectionTimeout)
 	defer cancel()
-	err := coordinator.settleGuidedJob(ctx, claim.JobID, &claim, nil, "unavailable", false, false)
+	err := coordinator.settleGuidedJob(ctx, claim.JobID, &claim, nil, "unavailable", false, false, nil)
 	if errors.Is(err, errRecoveryWorkerClaimConflict) {
 		return nil
 	}
@@ -857,11 +1059,11 @@ func (coordinator *WorkerCoordinator) settleExpiredGuidedJobs(ctx context.Contex
 }
 
 func (coordinator *WorkerCoordinator) settleExpiredGuidedJob(ctx context.Context, jobID string) error {
-	return coordinator.settleGuidedJob(ctx, jobID, nil, nil, "", false, true)
+	return coordinator.settleGuidedJob(ctx, jobID, nil, nil, "", false, true, nil)
 }
 
 // settleGuidedJob records only restrictive durable outcomes; it never observes or mutates the remote target.
-func (coordinator *WorkerCoordinator) settleGuidedJob(ctx context.Context, jobID string, claim *RecoveryWorkerClaim, request *GuidedDeliveryRequest, failureCode string, unknown, maintenance bool) error {
+func (coordinator *WorkerCoordinator) settleGuidedJob(ctx context.Context, jobID string, claim *RecoveryWorkerClaim, request *GuidedDeliveryRequest, failureCode string, unknown, maintenance bool, effectFailure *guidedEffectFailure) error {
 	var outcome JobState
 	err := coordinator.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		locked := tx.WithContext(ctx).Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).Session(&gorm.Session{})
@@ -967,7 +1169,26 @@ func (coordinator *WorkerCoordinator) settleGuidedJob(ctx context.Context, jobID
 				unknown = true
 			}
 		}
+		if pending := receipts.PendingEffect; pending != nil && (pending.Kind == guidedLaunchPGImport || pending.Kind == GuidedLaunchComposeUp) {
+			if !unknown && effectFailure != nil && !effectFailure.recording && claim != nil && request != nil && sameGuidedEffect(*pending, effectFailure.effect) && receipts.EffectClaimDigest == guidedDispatchClaimDigest(*claim, *request) {
+				receipts.PendingEffect, receipts.EffectClaimDigest = nil, ""
+			} else {
+				unknown = true
+			}
+		}
+		// A commit reply can be lost after a successful import. Only resolve
+		// that exact write, never a subsequent unknown Compose dispatch.
+		if effectFailure != nil && effectFailure.recording && receipts.Database != nil && sameGuidedEffect(receipts.Database.Effect, effectFailure.effect) && receipts.PendingEffect == nil && len(receipts.Effects) == 0 {
+			unknown, failureCode = false, "unavailable"
+		}
+		if receipts.Split != nil && receipts.Split.Pending != "" {
+			unknown = true
+		}
 		phase, code := "failed", failureCode
+		if code == "pg_role_blocked" && !unknown {
+			code = "launch_failed"
+			receipts.PGRoleBlocked = true
+		}
 		if maintenance {
 			code = "readiness_timeout"
 			if expired {
@@ -1105,12 +1326,13 @@ func (coordinator *WorkerCoordinator) prepareGuidedPayload(ctx context.Context, 
 			return ErrRecoveryWorkerFenceLost
 		}
 		permit := coordinator.guidedPermit(claim, request, "prepare_resume")
-		if err := permit.Validate(ctx, request); err != nil {
+		openCtx, err := coordinator.validateDeliveryEntry(ctx, permit, request)
+		if err != nil {
 			return err
 		}
 		expected := *receipts.Payload
 		expected.MarkerSHA256 = receipts.MarkerSHA256
-		observed, err := coordinator.guidedDelivery.Prepare(ctx, permit, request, *receipts.Inspection, receipts.MarkerSHA256, &expected)
+		observed, err := coordinator.guidedDelivery.Prepare(openCtx, permit, request, *receipts.Inspection, receipts.MarkerSHA256, &expected)
 		if err != nil {
 			return err
 		}
@@ -1129,10 +1351,11 @@ func (coordinator *WorkerCoordinator) prepareGuidedPayload(ctx context.Context, 
 		return ErrRecoveryWorkerFenceLost
 	}
 	permit := coordinator.guidedPermit(claim, request, "inspect")
-	if err := permit.Validate(ctx, request); err != nil {
+	openCtx, err := coordinator.validateDeliveryEntry(ctx, permit, request)
+	if err != nil {
 		return err
 	}
-	inspection, err := coordinator.guidedDelivery.Inspect(ctx, permit, request)
+	inspection, err := coordinator.guidedDelivery.Inspect(openCtx, permit, request)
 	if err != nil || !guidedInspectionValid(inspection) {
 		if err == nil {
 			err = GuidedDeliveryFailure{Code: "unavailable"}
@@ -1168,10 +1391,11 @@ func (coordinator *WorkerCoordinator) prepareGuidedPayload(ctx context.Context, 
 		return err
 	}
 	permit = coordinator.guidedPermit(claim, request, "prepare")
-	if err := permit.Validate(ctx, request); err != nil {
+	openCtx, err = coordinator.validateDeliveryEntry(ctx, permit, request)
+	if err != nil {
 		return err
 	}
-	payload, callErr := coordinator.guidedDelivery.Prepare(ctx, permit, request, inspection, markerSHA256, nil)
+	payload, callErr := coordinator.guidedDelivery.Prepare(openCtx, permit, request, inspection, markerSHA256, nil)
 	if callErr != nil || !guidedIdentityValid(payload.Identity) {
 		code, unknown := guidedFailureCode(callErr)
 		if failed := coordinator.failGuidedDelivery(ctx, claim, request, code, unknown); failed != nil {
@@ -1229,7 +1453,7 @@ func guidedManifestTotals(manifest []recoverytarget.Item) (uint64, uint64, error
 }
 
 func validGuidedEffect(effect GuidedLaunchEffect) bool {
-	if !validDigest(effect.EffectID) || (effect.Kind != GuidedLaunchComposeUp && !validBoundedOpaque(effect.Service, 255)) || strings.ContainsRune(effect.Service, '\x00') {
+	if !validDigest(effect.EffectID) || (effect.Kind != GuidedLaunchComposeUp && effect.Kind != guidedLaunchPGImport && !validBoundedOpaque(effect.Service, 255)) || strings.ContainsRune(effect.Service, '\x00') {
 		return false
 	}
 	if effect.Kind == GuidedLaunchStart {
@@ -1240,7 +1464,7 @@ func validGuidedEffect(effect GuidedLaunchEffect) bool {
 		return false
 	}
 	switch effect.Kind {
-	case GuidedLaunchComposeUp:
+	case GuidedLaunchComposeUp, guidedLaunchPGImport:
 		return effect.Service == "" && effect.ImageID == "" && effect.NetworkID == "" && effect.ContainerID == ""
 	case GuidedLaunchResolveImage, GuidedLaunchCreateNetwork:
 		return effect.ImageID == "" && effect.NetworkID == "" && effect.ContainerID == ""
@@ -1261,10 +1485,19 @@ func validGuidedComposeReceipt(receipt GuidedLaunchEffectReceipt, jobID string) 
 		len(receipt.ServicesEvidence) == 0 || len(receipt.ServicesEvidence) > 128 {
 		return false
 	}
+	var bridge string
 	seen := make(map[string]bool, len(receipt.ServicesEvidence))
 	for _, service := range receipt.ServicesEvidence {
-		if !guidedLaunchServiceValid(service.Service) || seen[service.Service] || !guidedObjectID(service.ImageID, true) ||
-			!guidedObjectID(service.NetworkID, false) || !guidedObjectID(service.ContainerID, false) || !validGuidedProbePort(service.ProbePort) || !validGuidedServiceMetadata(service.Metadata) {
+		if receipt.SplitNetwork != "" && service.Metadata != nil && len(service.Metadata.Ports) > 0 {
+			if !validDigest(service.BridgeID) || bridge != "" && bridge != service.BridgeID {
+				return false
+			}
+			bridge = service.BridgeID
+		} else if service.BridgeID != "" {
+			return false
+		}
+		if !guidedLaunchServiceValid(service.Service) || seen[service.Service] || !guidedObjectID(service.ImageID, true) || !service.ValidRepositoryDigest() ||
+			!guidedServiceNetwork(receipt.SplitNetwork, service.NetworkID) || !guidedObjectID(service.ContainerID, false) || !validGuidedProbePort(service.ProbePort) || !validGuidedServiceMetadata(service.Metadata) {
 			return false
 		}
 		seen[service.Service] = true
@@ -1329,10 +1562,12 @@ func guidedEffectHasLineage(effect GuidedLaunchEffect, receipts []GuidedLaunchEf
 	}
 }
 
-func guidedLaunchCallbacks(coordinator *WorkerCoordinator, claim RecoveryWorkerClaim, request GuidedDeliveryRequest) GuidedLaunchCallbacks {
+func guidedLaunchCallbacks(coordinator *WorkerCoordinator, claim RecoveryWorkerClaim, request GuidedDeliveryRequest, imports []recoverytarget.PGImportCommand) GuidedLaunchCallbacks {
 	return GuidedLaunchCallbacks{
+		pgImports: imports,
 		BeginEffect: func(ctx context.Context, effect GuidedLaunchEffect) error {
-			if !validGuidedEffect(effect) || (request.Management == "compose") != (effect.Kind == GuidedLaunchComposeUp) {
+			if !validGuidedEffect(effect) || (request.Management == "postgres_cluster" && effect.Kind != guidedLaunchPGImport) ||
+				(request.Management == "compose" || request.Management == "postgres_cluster") != (effect.Kind == GuidedLaunchComposeUp || effect.Kind == guidedLaunchPGImport) {
 				return ErrRecoveryWorkerFenceLost
 			}
 			return coordinator.guidedEffectTx(ctx, claim, &request, func(tx *gorm.DB, _ recoveryAuthorityTargetFacts, delivery model.BackupAssetRecoveryDelivery, _ GuidedDeliveryRequest) error {
@@ -1340,7 +1575,16 @@ func guidedLaunchCallbacks(coordinator *WorkerCoordinator, claim RecoveryWorkerC
 				if err != nil {
 					return err
 				}
-				if delivery.Phase != "starting" || receipts.PendingEffect != nil || receipts.Publication == nil {
+				if delivery.Phase != guidedLaunchPhase(request.Management) || receipts.PendingEffect != nil || receipts.Publication == nil {
+					return ErrRecoveryWorkerFenceLost
+				}
+				if effect.Kind == guidedLaunchPGImport && (receipts.DatabaseScope == "" || receipts.Database != nil || len(imports) == 0 || !sameGuidedEffect(effect, guidedImportEffect(request.IntentDigest, imports))) {
+					return ErrRecoveryWorkerFenceLost
+				}
+				if receipts.Split != nil && (receipts.Split.Publication == nil || receipts.Split.Pending != "" || effect.Kind == GuidedLaunchComposeUp && !receipts.Split.Verified) {
+					return ErrRecoveryWorkerFenceLost
+				}
+				if effect.Kind == GuidedLaunchComposeUp && receipts.DatabaseScope != "" && (receipts.Database == nil || !matchesGuidedImports(imports, receipts.Database.PGImported)) {
 					return ErrRecoveryWorkerFenceLost
 				}
 				if (effect.Kind == GuidedLaunchComposeUp && len(receipts.Effects) != 0) || !guidedEffectHasLineage(effect, receipts.Effects) {
@@ -1351,7 +1595,7 @@ func guidedLaunchCallbacks(coordinator *WorkerCoordinator, claim RecoveryWorkerC
 			})
 		},
 		RecordReceipt: func(ctx context.Context, receipt GuidedLaunchEffectReceipt) error {
-			if !validGuidedEffect(receipt.Effect) {
+			if !validGuidedEffect(receipt.Effect) || (receipt.Effect.Kind != guidedLaunchPGImport && (receipt.PGImported != nil || receipt.PGContainers != nil)) {
 				return ErrRecoveryWorkerFenceLost
 			}
 			if receipt.Effect.Kind == GuidedLaunchComposeUp {
@@ -1380,6 +1624,10 @@ func guidedLaunchCallbacks(coordinator *WorkerCoordinator, claim RecoveryWorkerC
 				if !validDigest(receipt.ResourceID) {
 					return ErrRecoveryWorkerFenceLost
 				}
+			case guidedLaunchPGImport:
+				if receipt.ResourceID != "" || !matchesGuidedImports(imports, receipt.PGImported) || !validGuidedContainers(receipt.PGContainers, len(imports)) {
+					return ErrRecoveryWorkerFenceLost
+				}
 			case GuidedLaunchComposeUp:
 				// The complete service evidence was validated above.
 			case GuidedLaunchConnect, GuidedLaunchStart:
@@ -1392,7 +1640,7 @@ func guidedLaunchCallbacks(coordinator *WorkerCoordinator, claim RecoveryWorkerC
 				if err != nil {
 					return err
 				}
-				if delivery.Phase != "starting" || receipts.PendingEffect == nil || !sameGuidedEffect(*receipts.PendingEffect, receipt.Effect) ||
+				if delivery.Phase != guidedLaunchPhase(request.Management) || receipts.PendingEffect == nil || !sameGuidedEffect(*receipts.PendingEffect, receipt.Effect) ||
 					receipts.EffectClaimDigest != guidedDispatchClaimDigest(claim, request) {
 					return ErrRecoveryWorkerFenceLost
 				}
@@ -1407,7 +1655,20 @@ func guidedLaunchCallbacks(coordinator *WorkerCoordinator, claim RecoveryWorkerC
 						return ErrRecoveryWorkerFenceLost
 					}
 				}
-				receipts.Effects = append(receipts.Effects, receipt)
+				if receipt.Effect.Kind == guidedLaunchPGImport {
+					if receipts.Split != nil && !validGuidedContainers(receipt.PGIdentities, len(imports)) || receipts.Split == nil && receipt.PGIdentities != nil {
+						return ErrRecoveryWorkerFenceLost
+					}
+					receipts.Database = &receipt
+				} else {
+					if receipt.Effect.Kind == GuidedLaunchComposeUp && receipts.Split != nil && (receipt.SplitNetwork != receipts.Split.NetworkID || !receipts.Split.Verified) {
+						return ErrRecoveryWorkerFenceLost
+					}
+					if receipt.Effect.Kind == GuidedLaunchComposeUp && receipts.Database != nil && receipts.Split == nil && !guidedContainsDatabase(receipt, receipts.Database.PGContainers) {
+						return ErrRecoveryWorkerFenceLost
+					}
+					receipts.Effects = append(receipts.Effects, receipt)
+				}
 				receipts.PendingEffect, receipts.EffectClaimDigest = nil, ""
 				return saveGuidedDeliveryTx(ctx, tx, delivery, delivery.Phase, receipts, delivery.PublicationEvidenceDigest, delivery.PublishedAt, "", coordinator.now().UTC())
 			})
@@ -1522,6 +1783,19 @@ func (coordinator *WorkerCoordinator) finalizeGuidedDelivery(ctx context.Context
 	if err != nil {
 		return err
 	}
+	var split *splitLaunch
+	if receipts.Split != nil {
+		split, err = coordinator.publishSplitDatabase(ctx, claim, request, materialized, receipts)
+		if err != nil {
+			return err
+		}
+		manifest = split.allocation.Application
+		if !receipts.Split.Cleaned {
+			if err := coordinator.cleanupSplitWorkspace(ctx, claim, request); err != nil {
+				return err
+			}
+		}
+	}
 	if receipts.Payload == nil || receipts.Inspection == nil || !guidedInspectionValid(*receipts.Inspection) ||
 		!guidedIdentityValid(receipts.Payload.Identity) || !validDigest(receipts.MarkerSHA256) {
 		return ErrRecoveryWorkerFenceLost
@@ -1560,10 +1834,11 @@ func (coordinator *WorkerCoordinator) finalizeGuidedDelivery(ctx context.Context
 			return err
 		}
 		permit := coordinator.guidedPermit(claim, request, "publish")
-		if err := permit.Validate(ctx, request); err != nil {
+		openCtx, err := coordinator.validateDeliveryEntry(ctx, permit, request)
+		if err != nil {
 			return err
 		}
-		publication, callErr := coordinator.guidedDelivery.Publish(ctx, permit, request, *receipts.Inspection, *receipts.Payload, manifest)
+		publication, callErr := coordinator.guidedDelivery.Publish(openCtx, permit, request, *receipts.Inspection, *receipts.Payload, manifest)
 		if callErr != nil || publication.Identity != receipts.Payload.Identity || publication.ItemCount != count || publication.LogicalBytes != bytes {
 			code, unknown := guidedFailureCode(callErr)
 			if failed := coordinator.failGuidedDelivery(ctx, claim, request, code, unknown); failed != nil {
@@ -1573,6 +1848,12 @@ func (coordinator *WorkerCoordinator) finalizeGuidedDelivery(ctx context.Context
 				return ErrGuidedDeliveryUnknown
 			}
 			return callErr
+		}
+		for _, entry := range materialized.entriesByPlanItem {
+			if entry.entry.Fidelity != nil && entry.entry.Fidelity.WholeDirectories != nil {
+				publication.WholeTree = true
+				break
+			}
 		}
 		evidence, err := guidedPublicationEvidence(request, guidedDispatchClaimDigest(claim, request), *receipts.Inspection, *receipts.Payload, publication, manifest)
 		if err != nil {
@@ -1617,6 +1898,35 @@ func (coordinator *WorkerCoordinator) finalizeGuidedDelivery(ctx context.Context
 		return ErrRecoveryWorkerFenceLost
 	}
 	if request.LaunchManifestDigest != "" {
+		importManifest := manifest
+		if split != nil {
+			importManifest = split.allocation.Database
+		}
+		imports, err := guidedDatabaseImports(materialized, importManifest, receipts.DatabaseScope)
+		if err != nil {
+			code := "invalid_request"
+			if errors.Is(err, ErrGuidedPGRoleBlocked) {
+				code = "pg_role_blocked"
+			}
+			if failure := coordinator.failGuidedDelivery(ctx, claim, request, code, false); failure != nil {
+				return failure
+			}
+			return err
+		}
+		if request.Management == "postgres_cluster" {
+			if materialized.snapshot.composed || len(materialized.entriesByPlanItem) != 1 || len(imports) != 1 || imports[0].SHA256 != receipts.ClusterDigest {
+				return ErrRecoveryWorkerFenceLost
+			}
+			if receipts.PendingEffect != nil {
+				if err := coordinator.failGuidedDelivery(ctx, claim, request, "dispatch_unknown", true); err != nil {
+					return err
+				}
+				return ErrGuidedDeliveryUnknown
+			}
+			if receipts.Database != nil {
+				return coordinator.completeGuidedDelivery(ctx, claim, request, materialized, evidence, nil, nil)
+			}
+		}
 		guidedStage(ctx, "starting")
 		err = coordinator.guidedEffectTx(ctx, claim, &request, func(tx *gorm.DB, facts recoveryAuthorityTargetFacts, current model.BackupAssetRecoveryDelivery, _ GuidedDeliveryRequest) error {
 			if err := coordinator.validateGuidedItemsTx(ctx, tx, facts, materialized); err != nil {
@@ -1629,13 +1939,17 @@ func (coordinator *WorkerCoordinator) finalizeGuidedDelivery(ctx context.Context
 			if current.Phase != "published" || stored.Publication == nil || current.PublicationEvidenceDigest != evidence {
 				return ErrRecoveryWorkerFenceLost
 			}
-			return saveGuidedDeliveryTx(ctx, tx, current, "starting", stored, evidence, current.PublishedAt, "", coordinator.now().UTC())
+			if stored.Database != nil || stored.PendingEffect != nil {
+				return ErrRecoveryWorkerFenceLost
+			}
+			return saveGuidedDeliveryTx(ctx, tx, current, guidedLaunchPhase(request.Management), stored, evidence, current.PublishedAt, "", coordinator.now().UTC())
 		})
 		if err != nil {
 			return err
 		}
 		permit := coordinator.guidedPermit(claim, request, "launch")
-		callbacks := guidedLaunchCallbacks(coordinator, claim, request)
+		callbacks := guidedLaunchCallbacks(coordinator, claim, request, imports)
+		callbacks.split = split
 		var completionErr error
 		readyReceived := false
 		callbacks.CompleteReady = func(ctx context.Context, outcome GuidedLaunchOutcome) error {
@@ -1652,6 +1966,20 @@ func (coordinator *WorkerCoordinator) finalizeGuidedDelivery(ctx context.Context
 			return completionErr
 		}
 		_, callErr := coordinator.guidedDelivery.Launch(ctx, permit, request, *receipts.Inspection, *receipts.Publication, manifest, callbacks)
+		if request.Management == "postgres_cluster" && ctx.Err() == nil {
+			// A commit reply may have been lost. Reconcile the durable import
+			// before classifying the result. Never repeat a pending dispatch.
+			_, _, stored, readErr := coordinator.guidedReadState(ctx, claim)
+			if readErr != nil {
+				return readErr
+			}
+			if stored.Database != nil {
+				return coordinator.completeGuidedDelivery(ctx, claim, request, materialized, evidence, nil, nil)
+			}
+			if callErr == nil {
+				callErr = ErrGuidedDeliveryUnknown
+			}
+		}
 		if readyReceived {
 			// The remote check already answered. Let the executor settle any
 			// local transaction error using the durable publication and start receipts.
@@ -1662,7 +1990,11 @@ func (coordinator *WorkerCoordinator) finalizeGuidedDelivery(ctx context.Context
 				return ctx.Err()
 			}
 			code, unknown := guidedFailureCode(callErr)
-			if failed := coordinator.failGuidedDelivery(ctx, claim, request, code, unknown); failed != nil {
+			var effectFailure *guidedEffectFailure
+			errors.As(callErr, &effectFailure)
+			settleCtx, cancel := context.WithTimeout(context.WithoutCancel(recoveryWorkerContext(ctx)), recoveryUnresolvedProjectionTimeout)
+			defer cancel()
+			if failed := coordinator.settleGuidedJob(settleCtx, claim.JobID, &claim, &request, code, unknown, false, effectFailure); failed != nil {
 				return failed
 			}
 			if unknown {
@@ -1687,8 +2019,11 @@ func (coordinator *WorkerCoordinator) completeGuidedDelivery(ctx context.Context
 		if delivery.PublicationEvidenceDigest != evidence || delivery.PublishedAt == nil || receipts.Publication == nil {
 			return ErrRecoveryWorkerFenceLost
 		}
+		if receipts.Split != nil && (!receipts.Split.Verified || receipts.Split.Publication == nil || receipts.Split.Pending != "" || receipts.Database == nil || outcome == nil) {
+			return ErrRecoveryWorkerFenceLost
+		}
 		if outcome == nil {
-			if delivery.Phase != "published" || request.LaunchManifestDigest != "" {
+			if delivery.Phase != "published" || receipts.PendingEffect != nil || (request.Management == "postgres_cluster" && receipts.Database == nil) || (request.Management != "postgres_cluster" && request.LaunchManifestDigest != "") {
 				return ErrRecoveryWorkerFenceLost
 			}
 		} else if delivery.Phase != "checking" || !guidedReadinessValid(*outcome, request, receipts) {

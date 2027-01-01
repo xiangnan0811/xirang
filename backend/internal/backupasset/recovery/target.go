@@ -9996,6 +9996,9 @@ type guidedObservedUploadWriter struct {
 }
 
 func (writer guidedObservedUploadWriter) Write(p []byte) (int, error) {
+	if err := checkSplitUploadChunk(writer.ctx); err != nil {
+		return 0, err
+	}
 	n, err := writer.file.Write(p)
 	if err != nil {
 		guidedNetworkError(writer.ctx, err)

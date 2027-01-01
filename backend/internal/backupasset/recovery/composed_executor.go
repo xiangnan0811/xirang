@@ -26,9 +26,9 @@ func materializeComposedSourceDeclarations(ctx context.Context, source provider.
 	if err != nil {
 		return ordinarySourceMaterialization{}, err
 	}
-	byRef := make(map[backupasset.AssetRef]provider.RsyncComposedEntry, len(entries))
-	for _, entry := range entries {
-		byRef[entry.AssetRef] = entry
+	byRef := make(map[backupasset.AssetRef]*provider.RsyncComposedEntry, len(entries))
+	for i := range entries {
+		byRef[entries[i].AssetRef] = &entries[i]
 	}
 	materialized := ordinarySourceMaterialization{snapshot: snapshot, entriesByPlanItem: make(map[string]ordinarySourceMaterializedEntry, len(requested))}
 	for i, declaration := range snapshot.declarations {
@@ -58,7 +58,7 @@ func materializeComposedSourceDeclarations(ctx context.Context, source provider.
 			return ordinarySourceMaterialization{}, ErrRecoveryWorkerFenceLost
 		}
 		materialized.entriesByPlanItem[declaration.planItemID] = ordinarySourceMaterializedEntry{
-			declaration: declaration, entry: strict, structural: expectation,
+			declaration: declaration, entry: strict, structural: expectation, composed: entry,
 		}
 	}
 	return materialized, nil

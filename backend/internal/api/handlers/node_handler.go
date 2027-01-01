@@ -307,6 +307,8 @@ func handleNodeDeleteConflict(c *gin.Context, err error) bool {
 		data := gin.H{"node_id": dependency.NodeID, "kind": dependency.Kind}
 		reason := "仍有关联的恢复记录"
 		switch dependency.Kind {
+		case "task_source":
+			reason = "仍是任务的备份来源节点"
 		case "recovery_point":
 			reason = "仍有备份依赖此节点的任务记录"
 		case "repository_binding":
@@ -340,7 +342,7 @@ func handleNodeDeleteConflict(c *gin.Context, err error) bool {
 
 // BatchDelete godoc
 // @Summary      批量删除节点
-// @Description  批量删除多个节点及其策略关联、任务、告警；有启用的演练引用时拒绝整批删除。
+// @Description  批量删除多个节点及其策略关联、任务、告警；存在任务来源或其他备份、恢复依赖时拒绝整批删除。
 // @Tags         nodes
 // @Security     Bearer
 // @Accept       json
@@ -431,7 +433,7 @@ func (h *NodeHandler) BatchDelete(c *gin.Context) {
 
 // Delete godoc
 // @Summary      删除节点
-// @Description  删除指定节点及其策略关联、任务、告警；有启用的演练引用时拒绝删除。
+// @Description  删除指定节点及其策略关联、任务、告警；存在任务来源或其他备份、恢复依赖时拒绝删除。
 // @Tags         nodes
 // @Security     Bearer
 // @Produce      json

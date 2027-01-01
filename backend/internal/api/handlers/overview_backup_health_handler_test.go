@@ -92,7 +92,7 @@ func openBackupHealthPostgresTestDB(t *testing.T) *gorm.DB {
 
 func migrateBackupHealthTables(t *testing.T, db *gorm.DB) {
 	t.Helper()
-	if err := db.AutoMigrate(&model.User{}, &model.Node{}, &model.NodeOwner{}, &model.Policy{}, &model.Task{}, &model.TaskRun{}, &model.BackupCompletion{}); err != nil {
+	if err := db.AutoMigrate(&model.User{}, &model.Node{}, &model.NodeOwner{}, &model.Policy{}, &model.Task{}, &model.TaskRun{}, &model.BackupCompletion{}, &model.TaskBackupSourceNode{}, &model.TaskRunSourceNode{}); err != nil {
 		t.Fatalf("初始化测试数据表失败: %v", err)
 	}
 }

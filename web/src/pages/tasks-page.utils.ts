@@ -484,6 +484,7 @@ export type TasksViewProps = {
   assetIssues?: BackupAssetsTaskIssues;
   accessLinks?: (task: TaskRecord) => React.ReactNode;
   canBrowseBackupData: boolean;
+  canRecover?: boolean;
   canManageRsyncVersioning: boolean;
   onManageRsyncVersioning: (task: TaskRecord, opener?: EventTarget | null) => void;
   canManageRcloneVersioning: boolean;

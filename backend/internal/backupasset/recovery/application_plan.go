@@ -118,8 +118,9 @@ func (authority *recoveryApplicationPlanAuthority) LoadRecoveryApplicationPlan(
 			return ErrRecoveryPlanUnavailable
 		}
 		var activeWriters int64
+		nodes := planWriteNodes(plan)
 		active := tx.WithContext(ctx).Model(&model.BackupAssetRecoveryNodeLease{}).
-			Where("node_id = ? AND released_at IS NULL AND lease_expires_at > ?", plan.TargetNodeID, request.ObservedAt.UTC()).
+			Where("(node_id IN ? OR database_node_id IN ?) AND released_at IS NULL AND lease_expires_at > ?", nodes, nodes, request.ObservedAt.UTC()).
 			Limit(1).Count(&activeWriters)
 		if active.Error != nil {
 			return active.Error

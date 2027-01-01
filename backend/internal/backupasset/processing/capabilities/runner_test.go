@@ -934,6 +934,37 @@ exit 2
 	}
 }
 
+func TestManagedImageClamOutputRemainsClosed(t *testing.T) {
+	const warning = "WARNING: System limit for file size is lower than engine->maxscansize\n"
+	const finding = "/proc/self/fd/3: Test.Marker FOUND\n"
+	const exceeded = "/proc/self/fd/3: Heuristics.Limits.Exceeded.MaxScanSize FOUND\n"
+	profile, ok := capabilityspec.Lookup(capabilityspec.CapabilityMalwareScan, capabilityspec.ProfileSignatureScanV1, false)
+	if !ok {
+		t.Fatal("missing scan profile")
+	}
+	inv, err := BuildInvocation(profile, ToolParameters{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(result ToolResult, want string, allowed bool) {
+		t.Helper()
+		got, err := canonicalClamOutput(inv, result, "/proc/self/fd/3")
+		if (err == nil) != allowed || got != want {
+			t.Fatalf("result=%+v output=%q err=%v", result, got, err)
+		}
+	}
+	check(ToolResult{Stdout: warning}, "", false)
+	inv.Args = []string{"--managed-image"}
+	check(ToolResult{Stdout: warning}, "", true)
+	check(ToolResult{ExitCode: 1, Stdout: warning + finding}, "input.bin: Test.Marker FOUND\n", true)
+	check(ToolResult{ExitCode: 1, Stdout: warning + exceeded}, "input.bin: Heuristics.Limits.Exceeded.MaxScanSize FOUND\n", true)
+	for _, bad := range []ToolResult{{Stdout: warning + warning}, {Stdout: warning + "extra"}, {Stdout: strings.TrimSpace(warning)}, {Stdout: warning, Stderr: "warning"}, {Stdout: warning, StdoutTruncated: true}, {Stdout: warning, StderrTruncated: true}, {ExitCode: 1, Stdout: warning}, {ExitCode: 1, Stdout: finding + warning}, {ExitCode: 2, Stdout: warning}, {Stdout: warning + finding}} {
+		check(bad, "", false)
+	}
+	inv.Limits.MaxFileBytes--
+	check(ToolResult{Stdout: warning}, "", false)
+}
+
 func TestRunnerCanonicalizesOnlyExactClamFindingOutput(t *testing.T) {
 	tests := []struct {
 		name       string

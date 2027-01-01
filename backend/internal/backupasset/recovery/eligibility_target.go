@@ -806,8 +806,7 @@ func (source *recoveryEligibilityTargetGORMPlanSource) ResolveRecoveryEligibilit
 			if source.now != nil {
 				now = source.now().UTC()
 			}
-			current, captureErr := loadRecoveryAuthorityTargetExpectationTx(ctx, tx, claim,
-				recoveryAuthorityTargetIntent{phase: expectation.phase, itemID: expectation.currentItemID}, now)
+			current, captureErr := loadRecoveryAuthorityTargetExpectationTx(ctx, tx, claim, expectation.intent(), now)
 			if captureErr != nil || current != expectation {
 				return ErrRecoveryTargetChanged
 			}

@@ -65,6 +65,7 @@ type Service struct {
 }
 
 type Result struct {
+	Missing        string `json:"-"` // Closed diagnostic for source preflight only.
 	Status         Status
 	Reason         string // Fixed, non-secret guidance; never contains manifest data.
 	Method         string
@@ -244,7 +245,9 @@ func detectCompose(filename string, manifest []byte, inventory []Entry, spec *Co
 			for _, v := range n.Content {
 				mount, ok := parseMount(name, v, entries)
 				if !ok {
-					return unsupported("Use project-local regular bind mounts with complete safe inventory; restore files only for this manifest.")
+					r := unsupported("Use project-local regular bind mounts with complete safe inventory; restore files only for this manifest.")
+					r.Missing = "mount"
+					return r
 				}
 				result.DataMounts = append(result.DataMounts, mount)
 				if spec != nil {

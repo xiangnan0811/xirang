@@ -89,6 +89,11 @@ SSH 主机证书，使用实际连接的主机名或 IP。旧 DSA 记录继续�
 两项均为现有范围内的开发依赖补丁，按锁文件重新安装后用于 lint 和测试。
 保留本地 ESLint 补丁、`argparse` 依赖和 `ws` 可选 peer，回退旧锁会恢复上述风险。
 
+`jsdom` 27.4.0 的开发依赖 `ws` 在原有 `^8.18.3` 范围内从 8.23.2 更新至 8.23.4，
+仅采用 Dependabot #873 中的这一项补丁。`package.json` 和可选 peer 保持不变。
+在 `web/` 按新锁文件执行 `npm ci` 后，测试环境使用新版本。回退旧锁并重新安装会恢复
+8.23.2，失去本次修复。部署用户无需额外操作。
+
 更改锁文件、升级依赖或排查本地与 CI/Docker 差异时，使用与 [CI](../../.github/workflows/ci.yml)及 [Docker web-builder](../../deploy/allinone/Dockerfile)一致的 Node 主版本，当前两者均为 Node 20。不要把 Actions 自身的 JavaScript runtime 与项目 Node 版本混为一谈。
 
 审计必须包括 `devDependencies`：Vite、Vitest、ESLint 和构建工具也是攻击面。开发 shell 的 `NODE_ENV=production` 会让 npm 隐藏开发依赖，不能采用该结果作为通过证据。专项复现从干净安装开始：
@@ -1029,16 +1034,17 @@ python3 scripts/build-inputs.py preflight --baseline deploy/build-inputs \
 
 #### 双架构开发输入基线
 
-[采集运行 50651712030](https://github.com/xiangnan0811/xirang/actions/runs/50651712030/attempts/1)
-的配方提交为 `2cb593022866a2bf4e4851a48c5c23cbfe23035b`，已验证的 lock SHA-256 为
-`68e0c8701c7a037de059a43c24453e4f740581e4f868ecf92d9bc207198288b9`。
-相对[上一基线](https://github.com/xiangnan0811/xirang/actions/runs/50623193803/attempts/1)，
-四个基础镜像和八份安装清单保持不变。仅 arm64 的 `cgo-builder` 和 `supercronic-builder`
-将 `busybox`、`busybox-binsh` 和 `ssl_client` 从 `1.37.0-r32` 升至 `1.37.0-r35`。
+[采集运行 53086236371](https://github.com/xiangnan0811/xirang/actions/runs/53086236371/attempts/1)
+的配方提交为 `a0b0301475629f3fd64165d838008d6238173fb3`，已验证的 lock SHA-256 为
+`01de68a027932dea68af19f1909645d9ed4d09b1ceef0b0857a47ec9c8ca174f`。
+相对[上一基线](https://github.com/xiangnan0811/xirang/actions/runs/50651712030/attempts/1)，
+两个架构的 `core-runtime` 将 `sqlite` 从 `3.54.1-r1` 升至 `3.54.1-r2`，
+`worker-runtime` 和 `clamav-builder` 同步更新 `sqlite-libs`。Core 通过内置 Worker
+安装事务取得新版运行库。四个基础镜像和其余 APK 保持不变。五个角色的归档引用均已更新，
+其中 `cgo-builder` 和 `supercronic-builder` 的四份安装清单与上一基线一致。
 
-两个架构的 Alpine 3.24 构建角色现共用 `1.37.0-r35`，Alpine 3.23 的三个角色仍用
-`1.37.0-r34`，SQLite 或其运行库为 `3.54.1-r1`，Worker 的 `cups-libs` 为 `2.4.21-r0`。
-所有直接依赖版本一致，配方恢复为 schema 1，两个平台仍各自保留完整清单和摘要。
+两个架构的 Alpine 3.24 构建角色共用 BusyBox `1.37.0-r35`，Alpine 3.23 的三个角色仍用
+`1.37.0-r34`，Worker 的 `cups-libs` 为 `2.4.21-r0`。直接依赖版本一致，配方沿用 schema 1。
 十份安装后扫描均严格通过，锁不含 `development_only`。发行仍须核对四份成品镜像严格证明。
 
 #### 原生采集与证明

@@ -821,7 +821,7 @@ func openTaskHandlerTestDB(t *testing.T) *gorm.DB {
 	if err != nil {
 		t.Fatalf("打开测试数据库失败: %v", err)
 	}
-	if err := db.AutoMigrate(&model.User{}); err != nil {
+	if err := db.AutoMigrate(&model.User{}, &model.TaskBackupSourceNode{}, &model.TaskCacheSourceNode{}, &model.TaskRunSourceNode{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.Create(&model.User{ID: 1, Username: "fixture-admin", Role: "admin", PasswordHash: "fixture"}).Error; err != nil {

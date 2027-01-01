@@ -706,7 +706,7 @@ func TestConfigImportPostPersistRuntimeFailureRestoresOverwritesAndCompleteAsset
 
 func TestConfigImportUsesOneProspectiveContentSearchPersistenceBoundary(t *testing.T) {
 	db := openConfigHandlerTestDB(t)
-	if err := db.AutoMigrate(&model.Node{}, &model.Task{}, &model.SystemSetting{}, &model.CredentialAuditEvent{}); err != nil {
+	if err := db.AutoMigrate(&model.Node{}, &model.Task{}, &model.TaskBackupSourceNode{}, &model.SystemSetting{}, &model.CredentialAuditEvent{}); err != nil {
 		t.Fatalf("migrate prospective import fixtures: %v", err)
 	}
 	svc := settings.NewService(db)
@@ -1406,7 +1406,7 @@ func TestConfigExportImportPreservesSSHKeyScopeMetadata(t *testing.T) {
 	}
 
 	targetDB := openConfigHandlerTestDB(t)
-	if err := targetDB.AutoMigrate(&model.Node{}, &model.Policy{}, &model.Task{}, &model.SystemSetting{}, &model.SSHKey{}); err != nil {
+	if err := targetDB.AutoMigrate(&model.Node{}, &model.Policy{}, &model.Task{}, &model.TaskBackupSourceNode{}, &model.SystemSetting{}, &model.SSHKey{}); err != nil {
 		t.Fatalf("初始化目标数据库失败: %v", err)
 	}
 	importHandler := NewConfigHandler(targetDB, nil)
@@ -1431,7 +1431,7 @@ func TestConfigExportImportPreservesSSHKeyScopeMetadata(t *testing.T) {
 
 func TestConfigImportAcceptsWrappedExportEnvelope(t *testing.T) {
 	targetDB := openConfigHandlerTestDB(t)
-	if err := targetDB.AutoMigrate(&model.Node{}, &model.Policy{}, &model.Task{}, &model.SystemSetting{}, &model.SSHKey{}); err != nil {
+	if err := targetDB.AutoMigrate(&model.Node{}, &model.Policy{}, &model.Task{}, &model.TaskBackupSourceNode{}, &model.SystemSetting{}, &model.SSHKey{}); err != nil {
 		t.Fatalf("初始化目标数据库失败: %v", err)
 	}
 

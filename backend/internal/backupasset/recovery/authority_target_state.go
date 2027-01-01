@@ -80,6 +80,9 @@ func loadRecoveryAuthorityTargetExpectationTx(ctx context.Context, tx *gorm.DB, 
 	if loaded.RowsAffected != 1 || PlanState(plan.State) != PlanStateExecuted {
 		return result, ErrRecoveryWorkerFenceLost
 	}
+	if err := BindSplitPlan(ctx, tx, plan); err != nil {
+		return result, err
+	}
 	var job model.BackupAssetRecoveryJob
 	loaded = locked.Where("id = ? AND plan_id = ?", claim.JobID, plan.ID).Limit(1).Find(&job)
 	if loaded.Error != nil {
@@ -117,7 +120,7 @@ func loadRecoveryAuthorityTargetExpectationTx(ctx context.Context, tx *gorm.DB, 
 	if loaded.Error != nil {
 		return result, loaded.Error
 	}
-	if loaded.RowsAffected != 1 || !matchesCurrentRecoveryNodeFence(node, claim, job, now) {
+	if loaded.RowsAffected != 1 || node.DatabaseNodeID != plan.DatabaseTargetNodeID || !matchesCurrentRecoveryNodeFence(node, claim, job, now) {
 		return result, ErrRecoveryWorkerFenceLost
 	}
 	var attempt model.BackupAssetRecoveryAttempt
@@ -144,11 +147,20 @@ func loadRecoveryAuthorityTargetExpectationTx(ctx context.Context, tx *gorm.DB, 
 	if err := locked.Where("job_id = ?", job.ID).Order("sequence ASC").Find(&checkpoints).Error; err != nil {
 		return result, err
 	}
-	return recoveryAuthorityTargetExpectationFromFacts(claim, intent, now, recoveryAuthorityTargetFacts{
+	result, err = recoveryAuthorityTargetExpectationFromFacts(claim, intent, now, recoveryAuthorityTargetFacts{
 		plan: plan, job: job, preflight: preflight, grant: grant, source: source, node: node,
 		extended: extendedGuidedRecoveryBindingTx(ctx, tx, claim, plan, job, preflight, grant, now),
 		attempt:  attempt, rows: rows, items: items, checkpoints: checkpoints,
 	})
+	if err != nil || plan.DatabaseTargetNodeID == 0 || !attempt.MutationArmed {
+		return result, err
+	}
+	s, err := readSplitTarget(ctx, tx, plan.ID, plan.DatabaseTargetNodeID)
+	if err != nil {
+		return result, err
+	}
+	result.splitRemaining, err = remainingSplitCapacity(s, rows, items, intent)
+	return result, err
 }
 
 // recoveryAuthorityTargetExpectationFromFacts derives target authority only
