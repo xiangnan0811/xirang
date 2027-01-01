@@ -69,11 +69,58 @@ export interface PostgresBackupSource {
   output: string;
 }
 
-export type BackupSource = FilesBackupSource | SqliteBackupSource | PostgresBackupSource;
+export type BackupSourceV1 = FilesBackupSource | SqliteBackupSource | PostgresBackupSource;
 
-export interface BackupSourcesConfig {
-  version: 1;
-  sources: BackupSource[];
+export type BackupSourceV2 =
+  | (FilesBackupSource & { nodeId: number; pauseWriters?: boolean; pauseTargets?: string[] })
+  | (SqliteBackupSource & { nodeId: number })
+  | (PostgresBackupSource & { nodeId: number });
+
+export type BackupSource = BackupSourceV1 | BackupSourceV2;
+
+export type BackupSourcesConfig =
+  | { version: 1; sources: BackupSourceV1[] }
+  | { version: 2; sources: BackupSourceV2[] };
+
+export type ComposeImageBytesScope = "project_images" | "unknown";
+
+export type ComposeImageStatus = "copy_planned" | "download_required" | "unknown";
+
+export type ComposeConfigStatus = "seal_planned" | "unavailable" | "unknown";
+
+export type ComposeMissingItem =
+  | "config"
+  | "secret"
+  | "mount"
+  | "image"
+  | "architecture"
+  | "dependency"
+  | "encryption"
+  | "project"
+  | "unknown";
+
+/** One exclusive app service candidate returned by preflight. Never render or expose `token`. */
+export interface ComposePauseCandidate {
+  service: string;
+  token: string;
+}
+
+/** Read-only Compose discovery facts returned by preflight; absent optional fields mean unconfirmed. */
+export interface ComposeDiscoverySummary {
+  projects: number;
+  services: number;
+  namedVolumes: number;
+  images: number;
+  ready: boolean;
+  imageBytes?: number;
+  imageBytesScope?: ComposeImageBytesScope;
+  imageStatus?: ComposeImageStatus;
+  configFiles?: number;
+  secretFiles?: number;
+  encryptionAvailable?: boolean;
+  configStatus?: ComposeConfigStatus;
+  missing?: ComposeMissingItem[];
+  pauseCandidates?: ComposePauseCandidate[];
 }
 
 export type ComposedPreflightCode =
@@ -82,11 +129,12 @@ export type ComposedPreflightCode =
   | "credential_unavailable"
   | "unsupported"
   | "tool_unavailable"
+  | "application_incomplete"
   | "unknown";
 
 export type ComposedPreflightSourceResult =
-  | { id: string; status: "ready" }
-  | { id: string; status: "blocked"; code: ComposedPreflightCode };
+  | { id: string; status: "ready"; compose?: ComposeDiscoverySummary }
+  | { id: string; status: "blocked"; code: ComposedPreflightCode; compose?: ComposeDiscoverySummary };
 
 export interface ComposedPreflightResult {
   ready: boolean;
@@ -2075,6 +2123,8 @@ export interface ComposedRecoveryPointSource {
   kind: ComposedRecoveryPointSourceKind;
   /** Clean relative output path inside the recovery point. */
   output: string;
+  /** Optional UTC RFC3339 capture start time emitted for v2 composed recovery points. */
+  startedAt?: string;
   capturedAt: string;
   verified: true;
   outputRef: AssetRef;
@@ -2772,6 +2822,7 @@ export type ConfigImportWarningCode =
   | "invalid_reference"
   | "reference_conflict"
   | "composed_credential_unavailable"
+  | "composed_node_mapping_unavailable"
   | "composed_rebind_required"
   | "composed_existing_binding";
 

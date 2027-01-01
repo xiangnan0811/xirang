@@ -126,6 +126,9 @@ func TestResolveGuidedWholePointEntryIDsWithRealCatalog(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if err := db.AutoMigrate(&model.TaskBackupSourceNode{}, &model.TaskRunSourceNode{}); err != nil {
+		t.Fatal(err)
+	}
 	ownership, err := catalog.NewOwnership(db)
 	if err != nil {
 		t.Fatal(err)

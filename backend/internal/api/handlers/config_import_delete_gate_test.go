@@ -24,6 +24,7 @@ func migrateNodeDeletionDependencies(t *testing.T, db *gorm.DB) {
 	t.Helper()
 	if err := db.AutoMigrate(
 		&model.PolicyNode{}, &model.TaskRun{}, &model.RestoreDrillEvidence{},
+		&model.TaskBackupSourceNode{}, &model.TaskRunSourceNode{},
 		&model.BackupRepository{}, &model.RepositoryAccessBinding{}, &model.TaskRepositoryLink{}, &model.RecoveryPoint{},
 		&model.RecoveryPointLease{}, &model.RecoveryPointLifecycleAttempt{},
 		&model.BackupAssetRecoveryPlan{}, &model.BackupAssetRecoveryPreflight{},

@@ -1416,6 +1416,30 @@ func TestWorkerRunnerMalwareScanReportsFindingAndFailsClosedOnScannerErrors(t *t
 		return runner, client
 	}
 
+	t.Run("managed image budget preserves digest verification and limit rejection", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, policy string
+			limit        bool
+		}{
+			{"ordinary", "policy-v1", false},
+			{"final-config", FinalScanPolicy("policy-v1"), false},
+			{"managed-image", ManagedImageScanPolicy("policy-v1"), true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				tool := &productionToolRunnerFake{result: workerCapabilities.ToolResult{ExitCode: 1, Stdout: "input.bin: Heuristics.Limits.Exceeded.MaxScanSize FOUND\n"}}
+				runner, client := newRunnerAndClient(t, tool)
+				client.scanPolicy = tc.policy
+				if err := runner.runOnce(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+				if tool.runCalls != 1 || !bytes.Equal(tool.input, source) || slices.Contains(tool.invocation.Args, "--managed-image") != tc.limit ||
+					client.terminal.ErrorCode != ProcessingErrorInputTooLarge || len(client.uploadedBytes) != 0 {
+					t.Fatalf("unexpected scan %v %+v", tool.invocation.Args, client.terminal)
+				}
+			})
+		}
+	})
+
 	t.Run("positive finding uploads sanitized finding metadata and commits manifest", func(t *testing.T) {
 		toolRunner := &productionToolRunnerFake{result: workerCapabilities.ToolResult{
 			ExitCode: 1,
@@ -2297,6 +2321,7 @@ func (client *workerRunnerClientFake) Drain(context.Context, WorkerDrainRequest)
 func (client *workerRunnerClientFake) CloseIdleConnections() {}
 
 type workerMalwareClientFake struct {
+	scanPolicy string
 	*workerRunnerClientFake
 	advertisement    CapabilityAdvertisement
 	source           []byte
@@ -2313,6 +2338,9 @@ func (client *workerMalwareClientFake) Pull(context.Context, WorkerPullRequest) 
 	descriptor.PipelineFingerprint = client.advertisement.PipelineFingerprint
 	descriptor.OutputProfile = client.advertisement.OutputProfile
 	descriptor.SecurityPolicyRevision = "policy-v1"
+	if client.scanPolicy != "" {
+		descriptor.SecurityPolicyRevision = client.scanPolicy
+	}
 	descriptor.EntryFingerprint = client.entryFingerprint
 	descriptor.Parameters.RequiresMaterialization = true
 	return WorkerJobEnvelope{

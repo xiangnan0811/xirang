@@ -27,6 +27,12 @@ import (
 // Exercise the direct parent probe and its exit-42 directory check followed
 // by a real SFTP Lstat. The remote job was only reserved before the crash.
 func TestGuidedDirectCleanupMissingReservedWorkspace(t *testing.T) {
+	t.Run("first missing observation", func(t *testing.T) { testGuidedMissingWorkspace(t, false) })
+	t.Run("due missing recheck", func(t *testing.T) { testGuidedMissingWorkspace(t, true) })
+}
+
+func testGuidedMissingWorkspace(t *testing.T, recheck bool) {
+	t.Helper()
 	f := newRecoveryResultLifecycleFixture(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
@@ -128,6 +134,12 @@ func TestGuidedDirectCleanupMissingReservedWorkspace(t *testing.T) {
 		"workspace_marker_validation_attempt_id": "", "workspace_marker_validation_attempt_fence": 0, "workspace_marker_validation_node_fence": 0,
 		"workspace_phase": string(WorkspacePhaseCleanupDue), "workspace_cleanup_phase": string(CleanupPhaseDrained), "workspace_cleanup_attempt": 2772, "workspace_cleanup_fence": 2772, "updated_at": f.now,
 	})
+	if recheck {
+		f.updateJob(t, map[string]any{
+			"workspace_cleanup_reason": "workspace_missing", "workspace_cleanup_retry_at": f.now,
+			"updated_at": f.now.Add(-8 * time.Hour),
+		})
+	}
 	now := func() time.Time { return f.now }
 	f.service.target, err = NewProductionTarget(ProductionTargetDependencies{DB: f.db, Revisions: &recoveryNodeRevisionSourceFake{}, Dialer: sshutil.NewNodeDialer(f.db), WorkspaceKeys: f.service.workspaceKeys, Now: now})
 	if err != nil {
@@ -142,6 +154,33 @@ func TestGuidedDirectCleanupMissingReservedWorkspace(t *testing.T) {
 	assertSanitizedCleanupValidationFailure(t, err)
 	api := APIService{db: f.db, now: now}
 	job, err := api.ProjectJob(ctx, plan.RequesterID, f.job.ID)
+	if recheck {
+		if err != nil || job.WorkspaceCleanup == nil || job.WorkspaceCleanup.Status != "stopped" || job.WorkspaceCleanup.Reason != "workspace_missing" || job.WorkspaceCleanup.RetryAt != nil || job.State != JobStateNeedsAttention || job.FailureCategory != RecoveryPublicFailureGuidedDeliveryFailed || job.Progress.CompletedItems != 0 {
+			t.Fatalf("unverified cleanup: %v %v", job.WorkspaceCleanup, err)
+		}
+		if sessions.Load() < 3 || subsystems.Load() != 1 {
+			t.Fatal("stop requires a fresh remote observation")
+		}
+		var stopped model.BackupAssetRecoveryJob
+		if err := f.db.Where("id = ?", f.job.ID).Take(&stopped).Error; err != nil {
+			t.Fatal(err)
+		}
+		if !emptyRecoveryMarkerValidation(stopped) || stopped.WorkspaceMarkerBindingDigest != marker || stopped.WorkspaceCleanupAttempt != 2773 || stopped.WorkspaceCleanupReason != "workspace_missing" || stopped.WorkspaceCleanupRetryAt != nil || stopped.WorkspaceCleanupPhase != string(CleanupPhaseDrained) || stopped.WorkspacePhase != string(WorkspacePhaseCleanupDue) || stopped.WorkspaceCleanupOwner != "" || stopped.WorkspaceCleanupNodeLeaseID != nil || !stopped.UpdatedAt.Equal(f.now) {
+			t.Fatal("missing stop evidence or retained lease")
+		}
+		restarted := *f.service
+		f.now = f.now.Add(30 * 24 * time.Hour)
+		if due, err := restarted.ListScheduledCleanupCandidates(ctx, 1); err != nil || len(due) != 0 {
+			t.Fatalf("stopped job scheduled: %v %v", due, err)
+		}
+		if _, err := restarted.ClaimWorkspaceCleanup(ctx, request); !errors.Is(err, ErrRecoveryResultCleanupConflict) {
+			t.Fatalf("stopped job claimed: %v", err)
+		}
+		if entries, err := os.ReadDir(privateRoot); err != nil || len(entries) != 0 {
+			t.Fatalf("private root changed after stop: %v", err)
+		}
+		return
+	}
 	if err != nil || job.WorkspaceCleanup == nil || job.WorkspaceCleanup.Reason != "workspace_missing" || job.WorkspaceCleanup.Status != "retry" || job.WorkspaceCleanup.RetryAt == nil || !job.WorkspaceCleanup.RetryAt.Equal(f.now.Add(8*time.Hour)) || job.State != JobStateNeedsAttention || job.FailureCategory != RecoveryPublicFailureGuidedDeliveryFailed || job.Progress.CompletedItems != 0 {
 		t.Fatalf("job: %v cleanup=%+v state=%s sessions=%d sftp=%d", err, job.WorkspaceCleanup, job.State, sessions.Load(), subsystems.Load())
 	}

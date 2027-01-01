@@ -71,9 +71,19 @@ export function ComposedSourcePicker({ filter, canRecover }: ComposedSourcePicke
               <dd className="min-w-0">{kindLabel(selectedSource)}</dd>
               <dt className="text-muted-foreground">{t("backupAssets.composedSources.fields.output")}</dt>
               <dd className="min-w-0 break-all font-mono">{selectedSource.output}</dd>
-              <dt className="text-muted-foreground">{t("backupAssets.composedSources.fields.capturedAt")}</dt>
-              <dd className="min-w-0">
-                <time dateTime={selectedSource.capturedAt}>{formatBackupTime(selectedSource.capturedAt)}</time>
+              <dt className="text-muted-foreground">
+                {t(selectedSource.startedAt ? "composedSources.captureWindow" : "backupAssets.composedSources.fields.capturedAt")}
+              </dt>
+              <dd className="min-w-0 [overflow-wrap:anywhere]">
+                {selectedSource.startedAt ? (
+                  <>
+                    <time dateTime={selectedSource.startedAt}>{formatBackupTime(selectedSource.startedAt)}</time>
+                    {" → "}
+                    <time dateTime={selectedSource.capturedAt}>{formatBackupTime(selectedSource.capturedAt)}</time>
+                  </>
+                ) : (
+                  <time dateTime={selectedSource.capturedAt}>{formatBackupTime(selectedSource.capturedAt)}</time>
+                )}
               </dd>
               <dt className="text-muted-foreground">{t("backupAssets.composedSources.fields.verification")}</dt>
               <dd className="min-w-0">

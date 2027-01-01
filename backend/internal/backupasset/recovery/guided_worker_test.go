@@ -195,8 +195,18 @@ func newGuidedWorkerFixture(t *testing.T, launch bool) (*authorizationReceiptSer
 }
 
 func newGuidedWorkerFixtureState(t *testing.T, launch, claimJob bool) (*authorizationReceiptServiceFixture, *WorkerCoordinator, RecoveryWorkerClaim, *recoveryRepositoryContractSource, *guidedWorkerPort) {
+	return guidedWorkerFixtureForMode(t, launch, claimJob, "")
+}
+
+func guidedWorkerFixtureForMode(t *testing.T, launch, claimJob bool, databaseMode string) (*authorizationReceiptServiceFixture, *WorkerCoordinator, RecoveryWorkerClaim, *recoveryRepositoryContractSource, *guidedWorkerPort) {
 	t.Helper()
 	fixture, request := guidedStartFixture(t)
+	return guidedWorkerFromAuthorizedFixture(t, fixture, request, launch, claimJob, databaseMode)
+}
+
+func guidedWorkerFromAuthorizedFixture(t *testing.T, fixture *authorizationReceiptServiceFixture, request GuidedStartRequest, launch, claimJob bool, databaseMode string) (*authorizationReceiptServiceFixture, *WorkerCoordinator, RecoveryWorkerClaim, *recoveryRepositoryContractSource, *guidedWorkerPort) {
+	t.Helper()
+	clusterOnly := databaseMode == "postgres_cluster"
 	var plan model.BackupAssetRecoveryPlan
 	var preflight model.BackupAssetRecoveryPreflight
 	if err := fixture.db.Where("id = ?", request.PlanID).Take(&plan).Error; err != nil {
@@ -215,6 +225,9 @@ func newGuidedWorkerFixtureState(t *testing.T, launch, claimJob bool) (*authoriz
 			t.Fatal("fixture requires create operations")
 		}
 		op.TargetRelativeLocator = guidedPayloadPrefix + op.TargetRelativeLocator
+		if databaseMode != "" {
+			op.TargetRelativeLocator = guidedPayloadPrefix + ".xirang-postgres.sql"
+		}
 		op.TargetPathDigest, err = TargetPathDigest(plan.TargetRootID, plan.RootLocatorDigest, op.TargetRelativeLocator)
 		if err != nil {
 			t.Fatal(err)
@@ -257,6 +270,19 @@ func newGuidedWorkerFixtureState(t *testing.T, launch, claimJob bool) (*authoriz
 	if !launch {
 		request.LaunchManifestDigest = ""
 	}
+	if databaseMode == "compose" {
+		request.Management, request.DatabaseScope = "compose", "cluster"
+		fixture.service.liveRevalidator = guidedPGAuthority{hash: operations[0].ExpectedPostIdentityDigest, size: operations[0].ExpectedPostBytes}
+	}
+	if clusterOnly {
+		request.Management, request.DatabaseScope = "postgres_cluster", "cluster"
+		request.LaunchManifestDigest = operations[0].ExpectedPostIdentityDigest
+		wrong := request
+		wrong.LaunchManifestDigest = strings.Repeat("e", 64)
+		if _, err := fixture.service.GuidedStartIntentDigest(context.Background(), wrong); err == nil {
+			t.Fatal("accepted digest outside frozen preflight")
+		}
+	}
 	digest, err := fixture.service.GuidedStartIntentDigest(context.Background(), request)
 	if err != nil {
 		t.Fatal(err)
@@ -269,9 +295,26 @@ func newGuidedWorkerFixtureState(t *testing.T, launch, claimJob bool) (*authoriz
 	if err != nil {
 		t.Fatal(err)
 	}
+	if clusterOnly {
+		if _, err := fixture.service.StartGuidedRecovery(context.Background(), request); !errors.Is(err, ErrAuthorizationDenied) {
+			t.Fatalf("missing offline proof: %v", err)
+		}
+		fixture.service.liveRevalidator = guidedOfflineAuthority{}
+	}
 	result, err := fixture.service.StartGuidedRecovery(context.Background(), request)
 	if err != nil {
 		t.Fatalf("start guided fixture: %v", err)
+	}
+	if clusterOnly {
+		lookup := request
+		lookup.LaunchManifestDigest = ""
+		if replay, found, err := fixture.service.LookupGuidedStartReplay(context.Background(), lookup, false); err != nil || !found || !replay.Replay || replay.JobID != result.JobID {
+			t.Fatalf("cluster replay: %v", err)
+		}
+		lookup.Management, lookup.DatabaseScope = "", ""
+		if _, _, err := fixture.service.LookupGuidedStartReplay(context.Background(), lookup, false); !errors.Is(err, ErrAuthorizationIdempotencyConflict) {
+			t.Fatalf("files-only replay changed scope: %v", err)
+		}
 	}
 	coordinator := newRecoveryWorkerCoordinator(t, fixture)
 	coordinator.target = &guidedWorkerTarget{&recoveryExecutionTargetFake{db: fixture.db, now: func() time.Time { return fixture.now }}}

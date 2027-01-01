@@ -655,6 +655,11 @@ func (service *PreflightService) EvaluateAndPersist(
 			txCandidateCategories != candidateCategories {
 			return ErrRecoveryPreflightConflict
 		}
+		// The early network observation cannot authorize credentials or root
+		// settings changed while the ordinary target was being inspected.
+		if err := BindSplitPlan(ctx, tx, lockedPlan); err != nil {
+			return err
+		}
 		if err := service.evaluator.externalEvidence.RevalidatePreflightEvidenceTx(
 			ctx, tx, evaluation.external.request, evaluation.external.evidence,
 		); err != nil {
@@ -745,6 +750,9 @@ func (service *PreflightService) EvaluateAndPersist(
 		}
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return PreflightPersistenceResult{}, diagnosePreflightFailure(ctx, "commit", "", err, err)
+		}
+		if errors.Is(err, ErrSplitTargetUnavailable) {
+			return PreflightPersistenceResult{}, ErrSplitTargetUnavailable
 		}
 		if errors.Is(err, ErrRecoveryPreflightConflict) {
 			return PreflightPersistenceResult{}, err
@@ -1269,12 +1277,16 @@ func observedPreflightReasons(
 	if externalFacts.OverlapsSourceRoot {
 		reasons = append(reasons, TargetPreflightSourceOverlap)
 	}
+	requiredBytes, requiredInodes := input.ProbeRequest.RequiredBytes, input.ProbeRequest.RequiredInodes
+	if proof := externalFacts.proof; proof != nil && proof.production {
+		requiredBytes, requiredInodes = proof.authority.binding.targetRoot.applicationRequirements(requiredBytes, requiredInodes)
+	}
 	if targetFacts.FreeBytes < externalFacts.ReservedBytes ||
-		input.ProbeRequest.RequiredBytes > targetFacts.FreeBytes-externalFacts.ReservedBytes {
+		requiredBytes > targetFacts.FreeBytes-externalFacts.ReservedBytes {
 		reasons = append(reasons, TargetPreflightInsufficientBytes)
 	}
 	if targetFacts.FreeInodes < externalFacts.ReservedInodes ||
-		input.ProbeRequest.RequiredInodes > targetFacts.FreeInodes-externalFacts.ReservedInodes {
+		requiredInodes > targetFacts.FreeInodes-externalFacts.ReservedInodes {
 		reasons = append(reasons, TargetPreflightInsufficientInodes)
 	}
 	if input.Node.ActiveWriter {

@@ -157,6 +157,115 @@ describe("GuidedRecoveryProgress", () => {
     expect(screen.queryByText(i18n.t("backupAssets.recovery.job.workspace.cleaned"))).not.toBeInTheDocument();
     expect(screen.queryByText(i18n.t("backupAssets.recovery.job.workspace.identity_changed"))).not.toBeInTheDocument();
   });
+
+  it("stops cleanup polling on R09 stopped+workspace_missing without claiming cleanup", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true, toFake: ["setTimeout", "clearTimeout", "Date"] });
+    const reads = serveProgress(
+      [rawJob("needs_attention", {}, {
+        failure_category: "guided_delivery_failed",
+        workspace_cleanup: { status: "stopped", reason: "workspace_missing" },
+      })],
+      [rawDelivery("failed", { failure_code: "unavailable", files_published: false })],
+    );
+    const view = render(<GuidedRecoveryProgress planId={planId} jobId={jobId} pollIntervalMs={5} />);
+    try {
+      const stopped = await screen.findByText(i18n.t(`${P}.workspaceStopped`));
+      const failure = screen.getByText(i18n.t(`${P}.failure.unavailable`));
+      expect(failure.compareDocumentPosition(stopped) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(screen.getByText(i18n.t("backupAssets.recovery.job.workspace.title"))).toBeInTheDocument();
+      expect(screen.queryByText(i18n.t("backupAssets.recovery.job.workspace.workspace_missing"))).not.toBeInTheDocument();
+      expect(screen.queryByText(i18n.t("backupAssets.recovery.job.workspace.cleaned"))).not.toBeInTheDocument();
+      expect(screen.queryByText(/Automatic recheck no earlier than|系统最早于.*自动复查/)).not.toBeInTheDocument();
+      await act(async () => { await vi.advanceTimersByTimeAsync(600_000); });
+      expect(reads.filter((read) => read === "job")).toHaveLength(1);
+    } finally {
+      view.unmount();
+      vi.useRealTimers();
+    }
+  });
+
+  it("stops cleanup polling when a retry transitions to R09 stopped+workspace_missing", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true, toFake: ["setTimeout", "clearTimeout", "Date"] });
+    const retry = { status: "retry", reason: "workspace_missing", retry_at: new Date(Date.now() + 90_000).toISOString() };
+    const reads = serveProgress(
+      [
+        rawJob("needs_attention", {}, { failure_category: "guided_delivery_failed", workspace_cleanup: retry }),
+        rawJob("needs_attention", {}, {
+          failure_category: "guided_delivery_failed",
+          workspace_cleanup: { status: "stopped", reason: "workspace_missing" },
+        }),
+      ],
+      [rawDelivery("failed", { failure_code: "unavailable", files_published: false })],
+    );
+    const view = render(<GuidedRecoveryProgress planId={planId} jobId={jobId} pollIntervalMs={5} />);
+    try {
+      expect(await screen.findByText(/Automatic recheck|自动复查/)).toBeInTheDocument();
+      await act(async () => { await vi.advanceTimersByTimeAsync(90_000); });
+      expect(await screen.findByText(i18n.t(`${P}.workspaceStopped`))).toBeInTheDocument();
+      expect(screen.queryByText(i18n.t("backupAssets.recovery.job.workspace.cleaned"))).not.toBeInTheDocument();
+      await act(async () => { await vi.advanceTimersByTimeAsync(600_000); });
+      expect(reads.filter((read) => read === "job")).toHaveLength(2);
+    } finally {
+      view.unmount();
+      vi.useRealTimers();
+    }
+  });
+
+  it("shows the fidelity limitation without suggesting a business login after database failure", async () => {
+    serveProgress(
+      [rawJob("needs_attention", done, { failure_category: "guided_delivery_failed" })],
+      [rawDelivery("failed", {
+        failure_code: "launch_failed",
+        database_status: "failed",
+        business_status: "unverified",
+        fidelity_limited: true,
+        app_started: false,
+      })],
+    );
+    render(<GuidedRecoveryProgress planId={planId} jobId={jobId} pollIntervalMs={5} />);
+
+    const evidence = within(await screen.findByTestId("guided-evidence"));
+    expect(evidence.getByText(i18n.t(`${P}.evidence.files`)).nextElementSibling)
+      .toHaveTextContent(i18n.t(`${P}.evidence.status.delivered`));
+    expect(evidence.getByText(i18n.t(`${P}.evidence.database`)).nextElementSibling)
+      .toHaveTextContent(i18n.t(`${P}.evidence.status.failed`));
+    expect(evidence.getByText(i18n.t(`${P}.evidence.start`)).nextElementSibling)
+      .toHaveTextContent(i18n.t(`${P}.evidence.status.not_started`));
+    expect(evidence.getByText(i18n.t(`${P}.evidence.readiness`)).nextElementSibling)
+      .toHaveTextContent(i18n.t(`${P}.evidence.status.not_started`));
+    expect(evidence.getByText(i18n.t(`${P}.evidence.business`)).nextElementSibling)
+      .toHaveTextContent(i18n.t(`${P}.evidence.status.unverified`));
+    expect(screen.getByText(i18n.t(`${P}.fidelityLimited`))).toBeInTheDocument();
+    expect(screen.queryByText(i18n.t(`${P}.verifyBusiness`))).toBeNull();
+  });
+
+  it("shows legacy receipts without database_status as not reported and offers read-only recheck on unknown outcomes without POSTing", async () => {
+    const user = userEvent.setup();
+    const reads = serveProgress(
+      [rawJob("succeeded", done)],
+      [rawDelivery("unknown", { failure_code: "dispatch_unknown" })],
+    );
+    const mutations: string[] = [];
+    server.use(
+      http.post(`${API}/recovery-jobs/:id/*`, ({ request }) => {
+        mutations.push(new URL(request.url).pathname);
+        return HttpResponse.json({ code: 500, message: "unexpected" }, { status: 500 });
+      }),
+    );
+    render(<GuidedRecoveryProgress planId={planId} jobId={jobId} pollIntervalMs={60_000} />);
+
+    const evidence = within(await screen.findByTestId("guided-evidence"));
+    expect(evidence.getByText(i18n.t(`${P}.evidence.database`)).nextElementSibling)
+      .toHaveTextContent(i18n.t(`${P}.evidence.status.not_reported`));
+    expect(evidence.getByText(i18n.t(`${P}.evidence.business`)).nextElementSibling)
+      .toHaveTextContent(i18n.t(`${P}.evidence.status.unverified`));
+
+    const before = reads.filter((read) => read === "delivery").length;
+    await user.click(screen.getByRole("button", { name: i18n.t(`${P}.readOnlyRecheck.action`) }));
+    await waitFor(() => expect(reads.filter((read) => read === "delivery").length).toBeGreaterThan(before));
+    expect(mutations).toEqual([]);
+  });
+
   it("keeps a failed delivery's real cause and published files visible", async () => {
     serveProgress(
       [rawJob("succeeded", done, {
@@ -173,6 +282,147 @@ describe("GuidedRecoveryProgress", () => {
     // An older server sends no progress: nothing observational is invented.
     expect(screen.queryByRole("progressbar")).not.toBeInTheDocument();
     expect(screen.queryByText(copy("current.uploading", { position: "ANY" }))).not.toBeInTheDocument();
+  });
+
+  it("shows no-start delivered files with PG import failure, role dependency reason, and no startup blame", async () => {
+    serveProgress(
+      [rawJob("needs_attention", done, { failure_category: "guided_delivery_failed" })],
+      [rawDelivery("failed", {
+        files_published: true,
+        start_requested: false,
+        failure_code: "launch_failed",
+        database_status: "failed",
+        database_reason: "pg_role_blocked",
+        business_status: "unverified",
+      })],
+    );
+    render(<GuidedRecoveryProgress planId={planId} jobId={jobId} pollIntervalMs={5} />);
+
+    // Single primary alert using the role dependency explanation, never generic app launch failure.
+    expect(await screen.findAllByText(i18n.t("backupAssets.guided.error.pg_role_blocked"))).toHaveLength(1);
+    expect(screen.queryByText(i18n.t(`${P}.failure.launch_failed`))).not.toBeInTheDocument();
+    expect(screen.getByText(i18n.t(`${P}.filesKept`))).toBeInTheDocument();
+    expect(stepStatuses()).toEqual(["done", "done", "done", "done", "failed"]);
+
+    const evidence = within(screen.getByTestId("guided-evidence"));
+    expect(evidence.getByText(i18n.t(`${P}.evidence.files`)).nextElementSibling)
+      .toHaveTextContent(i18n.t(`${P}.evidence.status.delivered`));
+    expect(evidence.getByText(i18n.t(`${P}.evidence.database`)).nextElementSibling)
+      .toHaveTextContent(i18n.t(`${P}.evidence.status.failed`));
+    expect(evidence.getByText(i18n.t(`${P}.evidence.start`)).nextElementSibling)
+      .toHaveTextContent(i18n.t(`${P}.evidence.status.not_requested`));
+  });
+
+  it("keeps database imported and exposes container-ID commands when app startup fails after import", async () => {
+    const pgId = "a".repeat(64);
+    serveProgress(
+      [rawJob("needs_attention", done, { failure_category: "guided_delivery_failed" })],
+      [rawDelivery("failed", {
+        files_published: true,
+        start_requested: true,
+        app_started: false,
+        failure_code: "launch_failed",
+        database_status: "imported",
+        database_container_ids: [pgId],
+        business_status: "unverified",
+        management: "compose",
+        project_name: `xirang-${jobId}`,
+        services: [],
+      })],
+    );
+    render(<GuidedRecoveryProgress planId={planId} jobId={jobId} pollIntervalMs={5} />);
+
+    expect(await screen.findByText(i18n.t(`${P}.failure.database_imported_launch_failed`))).toBeInTheDocument();
+    expect(stepStatuses()).toEqual(["done", "done", "done", "done", "done", "failed", "pending"]);
+
+    const evidence = within(screen.getByTestId("guided-evidence"));
+    expect(evidence.getByText(i18n.t(`${P}.evidence.files`)).nextElementSibling)
+      .toHaveTextContent(i18n.t(`${P}.evidence.status.delivered`));
+    expect(evidence.getByText(i18n.t(`${P}.evidence.database`)).nextElementSibling)
+      .toHaveTextContent(i18n.t(`${P}.evidence.status.imported`));
+    expect(evidence.getByText(i18n.t(`${P}.evidence.start`)).nextElementSibling)
+      .toHaveTextContent(i18n.t(`${P}.evidence.status.not_started`));
+
+    const manage = await managePanel();
+    expect(manage).toHaveTextContent(i18n.t(`${P}.manage.commandsDatabaseContainers`));
+    expect(manage).toHaveTextContent(`docker ps -a --filter id=${pgId}`);
+    expect(manage).toHaveTextContent(`docker logs --tail 200 ${pgId}`);
+    expect(manage).not.toHaveTextContent("docker compose");
+  });
+
+  it("does not infer a Compose management file from an imported database without container evidence", async () => {
+    serveProgress([rawJob("needs_attention", done, { failure_category: "guided_delivery_failed" })], [rawDelivery("failed", {
+      app_started: false, failure_code: "launch_failed", database_status: "imported",
+      management: "compose", project_name: `xirang-${jobId}`, services: [],
+    })]);
+    render(<GuidedRecoveryProgress planId={planId} jobId={jobId} />);
+    expect(await screen.findByText(i18n.t(`${P}.failure.database_imported_launch_failed`))).toBeVisible();
+    expect(screen.queryByText(i18n.t(`${P}.manage.title`))).toBeNull();
+  });
+  it("shows database unknown with read-only recheck when dispatch outcome is unknown without app start", async () => {
+    serveProgress(
+      [rawJob("needs_attention", done, { failure_category: "partial_write" })],
+      [rawDelivery("unknown", {
+        files_published: true,
+        start_requested: false,
+        failure_code: "dispatch_unknown",
+        database_status: "unknown",
+        business_status: "unverified",
+      })],
+    );
+    render(<GuidedRecoveryProgress planId={planId} jobId={jobId} pollIntervalMs={60_000} />);
+
+    expect(await screen.findByText(i18n.t(`${P}.failure.dispatch_unknown_database`))).toBeInTheDocument();
+    expect(stepStatuses()).toEqual(["done", "done", "done", "done", "unknown"]);
+    expect(screen.getByRole("button", { name: i18n.t(`${P}.readOnlyRecheck.action`) })).toBeInTheDocument();
+
+    const evidence = within(screen.getByTestId("guided-evidence"));
+    expect(evidence.getByText(i18n.t(`${P}.evidence.files`)).nextElementSibling)
+      .toHaveTextContent(i18n.t(`${P}.evidence.status.delivered`));
+    expect(evidence.getByText(i18n.t(`${P}.evidence.database`)).nextElementSibling)
+      .toHaveTextContent(i18n.t(`${P}.evidence.status.unknown`));
+  });
+
+  it("projects historical whole-package PostgreSQL management commands by container ID without management metadata", async () => {
+    const pgId = "c".repeat(64);
+    serveProgress(
+      [rawJob("succeeded", done)],
+      [rawDelivery("succeeded", {
+        files_published: true,
+        start_requested: false,
+        database_status: "imported",
+        database_container_ids: [pgId],
+        business_status: "unverified",
+      })],
+    );
+    render(<GuidedRecoveryProgress planId={planId} jobId={jobId} pollIntervalMs={60_000} />);
+
+    await showsStatus("published");
+    expect(stepStatuses()).toEqual(["done", "done", "done", "done", "done"]);
+    const manage = await managePanel();
+    expect(manage).toHaveTextContent(i18n.t(`${P}.manage.databaseContainers`));
+    expect(manage).toHaveTextContent(`docker stop ${pgId}`);
+    expect(manage).toHaveTextContent(`docker start ${pgId}`);
+    expect(manage).not.toHaveTextContent("docker compose");
+  });
+
+  it("shows canceled database as failed instead of pending when canceled before dispatch", async () => {
+    serveProgress(
+      [rawJob("canceled")],
+      [rawDelivery("awaiting_files", {
+        files_published: false,
+        start_requested: true,
+        database_status: "pending",
+        business_status: "unverified",
+      })],
+    );
+    render(<GuidedRecoveryProgress planId={planId} jobId={jobId} pollIntervalMs={60_000} />);
+
+    await showsStatus("canceled");
+    const evidence = within(screen.getByTestId("guided-evidence"));
+    expect(evidence.getByText(i18n.t(`${P}.evidence.database`)).nextElementSibling)
+      .toHaveTextContent(i18n.t(`${P}.evidence.status.failed`));
+    expect(screen.queryByRole("button", { name: i18n.t(`${P}.readOnlyRecheck.action`) })).not.toBeInTheDocument();
   });
 
   it.each([
@@ -1091,5 +1341,607 @@ describe("GuidedRecoveryProgress", () => {
     expect(screen.getByText(copy("quietAlive", { time: "ANY" }))).toBeInTheDocument();
     expect(screen.queryByText(copy("quiet", { time: "ANY" }))).not.toBeInTheDocument();
     expect(screen.queryByText(networkCopy)).not.toBeInTheDocument();
+  });
+
+  describe("split-target results", () => {
+    const appId = "b".repeat(64);
+    const pgId = "a".repeat(64);
+    const expectedDatabaseTarget = { targetNodeId: 12, absoluteDestination: "/srv/app-db" };
+
+    function serveSplitNodes() {
+      server.use(
+        http.get(`${API}/nodes`, () => ok([
+          { id: 9, name: "app-01", host: "10.0.0.9" },
+          { id: 12, name: "db-01", host: "10.0.0.12" },
+          { id: 15, name: "db-02", host: "10.0.0.15" },
+        ])),
+      );
+    }
+
+    function rawSplitDelivery(phase: string, overrides: Record<string, unknown> = {}) {
+      return rawDelivery(phase, {
+        destination: "app",
+        absolute_destination: "/srv/app",
+        database_target_node_id: 12,
+        database_absolute_destination: "/srv/app-db",
+        database_files_published: true,
+        database_phase: "succeeded",
+        database_connection_verified: true,
+        database_status: "imported",
+        database_container_ids: [pgId],
+        business_status: "unverified",
+        ...overrides,
+      });
+    }
+
+    it("renders two-column cards without linear steps and separates X and Y management commands on success", async () => {
+      serveProgress(
+        [{ ...rawJob("succeeded", done), target_root_id: "g-5f1c2a" }],
+        [rawSplitDelivery("succeeded", {
+          app_started: true,
+          management: "compose",
+          project_name: `xirang-${jobId}`,
+          services: [
+            { name: "web", container_id: appId, image: "nginx:1", ports: [], restart: "unless-stopped", mounts: [] },
+          ],
+        })],
+      );
+      serveSplitNodes();
+
+      render(
+        <GuidedRecoveryProgress
+          planId={planId}
+          jobId={jobId}
+          expectedDatabaseTarget={expectedDatabaseTarget}
+          pollIntervalMs={60_000}
+        />,
+      );
+
+      await showsStatus("running");
+      expect(screen.queryByRole("list", { name: i18n.t(`${P}.stepsLabel`) })).not.toBeInTheDocument();
+      expect(screen.queryByTestId("guided-evidence")).not.toBeInTheDocument();
+
+      const appCard = within(screen.getByTestId("guided-split-card-app"));
+      expect(await appCard.findByRole("heading", { name: i18n.t(`${P}.split.appCardTitle`, { node: "app-01" }) })).toBeInTheDocument();
+      expect(appCard.getByText(/\/srv\/app/)).toBeInTheDocument();
+      expect(appCard.getByText(i18n.t(`${P}.split.status.verified`))).toBeInTheDocument();
+      expect(appCard.getByText(i18n.t(`${P}.evidence.status.ready`))).toBeInTheDocument();
+
+      const dbCard = within(screen.getByTestId("guided-split-card-database"));
+      expect(await dbCard.findByRole("heading", { name: i18n.t(`${P}.split.databaseCardTitle`, { node: "db-01" }) })).toBeInTheDocument();
+      expect(dbCard.getByText(/\/srv\/app-db/)).toBeInTheDocument();
+      expect(dbCard.getByText(i18n.t(`${P}.evidence.status.imported`))).toBeInTheDocument();
+
+      const business = screen.getByTestId("guided-split-business");
+      expect(business).toHaveTextContent(i18n.t(`${P}.evidence.status.unverified`));
+      expect(screen.getByText(i18n.t(`${P}.verifyBusiness`))).toBeInTheDocument();
+
+      const grid = screen.getByTestId("guided-split-results").firstElementChild!;
+      expect(grid.className).toContain("md:grid-cols-2");
+
+      const manageApp = within(screen.getByTestId("guided-manage-app"));
+      expect(manageApp.getByText(new RegExp(`^docker compose .*\\.xirang-compose-${jobId}\\.json.* stop$`))).toBeInTheDocument();
+      expect(screen.getByTestId("guided-manage-app")).not.toHaveTextContent(pgId);
+
+      const manageDb = within(screen.getByTestId("guided-manage-database"));
+      expect(manageDb.getByText(`docker stop ${pgId}`)).toBeInTheDocument();
+      expect(screen.getByTestId("guided-manage-database")).not.toHaveTextContent("docker compose");
+      expect(screen.getByTestId("guided-manage-database")).not.toHaveTextContent(appId);
+    });
+
+    it("renders historical split receipts without an expected target", async () => {
+      serveProgress(
+        [{ ...rawJob("succeeded", done), target_root_id: "g-5f1c2a" }],
+        [rawSplitDelivery("succeeded", { app_started: true })],
+      );
+      serveSplitNodes();
+
+      render(<GuidedRecoveryProgress planId={planId} jobId={jobId} pollIntervalMs={60_000} />);
+
+      await showsStatus("running");
+      expect(screen.getByTestId("guided-split-card-app")).toBeInTheDocument();
+      expect(screen.getByTestId("guided-split-card-database")).toBeInTheDocument();
+      expect(screen.queryByTestId("guided-split-drift")).not.toBeInTheDocument();
+    });
+
+    it("blocks success and offers only read-only recheck when Y is unknown", async () => {
+      const user = userEvent.setup();
+      const mutations: string[] = [];
+      const reads = serveProgress(
+        [{ ...rawJob("needs_attention", done, { failure_category: "partial_write" }), target_root_id: "g-5f1c2a" }],
+        [rawSplitDelivery("unknown", {
+          failure_code: "dispatch_unknown",
+          database_phase: "unknown",
+          database_status: "unknown",
+          database_connection_verified: false,
+          database_container_ids: undefined,
+          app_started: null,
+        })],
+      );
+      serveSplitNodes();
+      server.use(
+        http.post(`${API}/recovery-jobs/:id/*`, ({ request }) => {
+          mutations.push(new URL(request.url).pathname);
+          return HttpResponse.json({ code: 500, message: "unexpected" }, { status: 500 });
+        }),
+      );
+
+      render(
+        <GuidedRecoveryProgress
+          planId={planId}
+          jobId={jobId}
+          expectedDatabaseTarget={expectedDatabaseTarget}
+          pollIntervalMs={60_000}
+        />,
+      );
+
+      await showsStatus("unknown");
+      await waitFor(() => expect(screen.getByTestId("guided-split-headline"))
+        .toHaveTextContent(i18n.t(`${P}.split.headline.databaseUnknown`, { node: "db-01" })));
+      expect(screen.getByTestId("guided-split-headline")).not.toHaveTextContent(i18n.t(`${P}.split.appNotStarted`));
+      expect(screen.queryByText(i18n.t(`${P}.verifyBusiness`))).not.toBeInTheDocument();
+
+      const before = reads.filter((read) => read === "delivery").length;
+      await user.click(screen.getByRole("button", { name: i18n.t(`${P}.readOnlyRecheck.action`) }));
+      await waitFor(() => expect(reads.filter((read) => read === "delivery").length).toBeGreaterThan(before));
+      expect(mutations).toEqual([]);
+    });
+
+    it("appends app-not-started only when app_started is explicitly false and preserves Y imported when X fails", async () => {
+      serveProgress(
+        [{ ...rawJob("needs_attention", {}, { failure_category: "guided_delivery_failed" }), target_root_id: "g-5f1c2a" }],
+        [rawSplitDelivery("failed", {
+          failure_code: "unavailable",
+          files_published: false,
+          database_connection_verified: false,
+          app_started: false,
+        })],
+      );
+      serveSplitNodes();
+
+      render(
+        <GuidedRecoveryProgress
+          planId={planId}
+          jobId={jobId}
+          expectedDatabaseTarget={expectedDatabaseTarget}
+          pollIntervalMs={60_000}
+        />,
+      );
+
+      await showsStatus("failed");
+      const headline = screen.getByTestId("guided-split-headline");
+      expect(headline).toHaveTextContent(i18n.t(`${P}.split.headline.connectionUnverified`));
+      expect(headline).toHaveTextContent(i18n.t(`${P}.split.appNotStarted`));
+
+      const appCard = within(screen.getByTestId("guided-split-card-app"));
+      expect(appCard.getByText(i18n.t(`${P}.evidence.status.failed`))).toBeInTheDocument();
+      expect(appCard.getByText(i18n.t(`${P}.split.status.unverified`))).toBeInTheDocument();
+
+      const dbCard = within(screen.getByTestId("guided-split-card-database"));
+      expect(dbCard.getByText(i18n.t(`${P}.evidence.status.imported`))).toBeInTheDocument();
+
+      // Y management commands stay available even though X files were not delivered.
+      expect(screen.queryByTestId("guided-manage-app")).not.toBeInTheDocument();
+      expect(screen.getByTestId("guided-manage-database")).toHaveTextContent(`docker stop ${pgId}`);
+      expect(screen.queryByText(i18n.t(`${P}.verifyBusiness`))).not.toBeInTheDocument();
+    });
+
+    it("surfaces database import failure distinctly from X", async () => {
+      serveProgress(
+        [{ ...rawJob("needs_attention", done, { failure_category: "guided_delivery_failed" }), target_root_id: "g-5f1c2a" }],
+        [rawSplitDelivery("failed", {
+          failure_code: "launch_failed",
+          database_phase: "failed",
+          database_status: "failed",
+          database_connection_verified: false,
+          database_container_ids: undefined,
+          app_started: false,
+        })],
+      );
+      serveSplitNodes();
+
+      render(
+        <GuidedRecoveryProgress
+          planId={planId}
+          jobId={jobId}
+          expectedDatabaseTarget={expectedDatabaseTarget}
+          pollIntervalMs={60_000}
+        />,
+      );
+
+      await showsStatus("failed");
+      await waitFor(() => expect(screen.getByTestId("guided-split-headline"))
+        .toHaveTextContent(i18n.t(`${P}.split.headline.databaseFailed`, { node: "db-01" })));
+      expect(screen.queryByText(i18n.t(`${P}.verifyBusiness`))).not.toBeInTheDocument();
+    });
+
+    it("detects missing and mismatched database targets against expectedDatabaseTarget", async () => {
+      serveProgress(
+        [{ ...rawJob("succeeded", done), target_root_id: "g-5f1c2a" }],
+        [rawDelivery("succeeded", { destination: "app", absolute_destination: "/srv/app", database_status: "imported" })],
+      );
+      serveSplitNodes();
+
+      const view = render(
+        <GuidedRecoveryProgress
+          planId={planId}
+          jobId={jobId}
+          expectedDatabaseTarget={expectedDatabaseTarget}
+          pollIntervalMs={60_000}
+        />,
+      );
+
+      await showsStatus("unknown");
+      await waitFor(() => {
+        expect(screen.getByTestId("guided-split-drift")).toHaveTextContent(i18n.t(`${P}.split.drift.missing`));
+        expect(screen.getByTestId("guided-split-drift")).toHaveTextContent("db-01 · /srv/app-db");
+      });
+      expect(screen.queryByText(i18n.t(`${P}.verifyBusiness`))).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: i18n.t(`${P}.readOnlyRecheck.action`) })).toBeInTheDocument();
+      view.unmount();
+
+      serveProgress(
+        [{ ...rawJob("succeeded", done), target_root_id: "g-5f1c2a" }],
+        [rawSplitDelivery("succeeded", {
+          database_target_node_id: 15,
+          database_absolute_destination: "/srv/other-db",
+          app_started: true,
+        })],
+      );
+      serveSplitNodes();
+
+      render(
+        <GuidedRecoveryProgress
+          planId={planId}
+          jobId={jobId}
+          expectedDatabaseTarget={expectedDatabaseTarget}
+          pollIntervalMs={60_000}
+        />,
+      );
+
+      await showsStatus("unknown");
+      await waitFor(() => {
+        const drift = screen.getByTestId("guided-split-drift");
+        expect(drift).toHaveTextContent(i18n.t(`${P}.split.drift.mismatch`));
+        expect(drift).toHaveTextContent("db-01 · /srv/app-db");
+        expect(drift).toHaveTextContent("db-02 · /srv/other-db");
+      });
+      expect(screen.queryByText(i18n.t(`${P}.verifyBusiness`))).not.toBeInTheDocument();
+    });
+
+    it("rejects partial split-target receipts missing required fields", async () => {
+      serveProgress(
+        [{ ...rawJob("succeeded", done), target_root_id: "g-5f1c2a" }],
+        [rawDelivery("succeeded", {
+          destination: "app",
+          absolute_destination: "/srv/app",
+          database_target_node_id: 12,
+          database_absolute_destination: "/srv/app-db",
+          database_files_published: true,
+          database_phase: "succeeded",
+          // database_connection_verified intentionally omitted
+        })],
+      );
+      serveSplitNodes();
+
+      render(
+        <GuidedRecoveryProgress
+          planId={planId}
+          jobId={jobId}
+          expectedDatabaseTarget={expectedDatabaseTarget}
+          pollIntervalMs={60_000}
+        />,
+      );
+
+      expect(await screen.findByText(i18n.t(`${P}.error.invalid_response`))).toBeInTheDocument();
+      expect(screen.queryByText(i18n.t(`${P}.verifyBusiness`))).not.toBeInTheDocument();
+    });
+
+    it("hides X Compose commands on real S20 failure receipt (X published, Y imported, connection unverified, no X project/services) and keeps Y", async () => {
+      serveProgress(
+        [{ ...rawJob("needs_attention", done, { failure_category: "guided_delivery_failed" }), target_root_id: "g-5f1c2a" }],
+        [rawSplitDelivery("failed", {
+          failure_code: "launch_failed",
+          files_published: true,
+          database_connection_verified: false,
+          app_started: false,
+          management: "compose",
+          services: [],
+        })],
+      );
+      serveSplitNodes();
+
+      render(
+        <GuidedRecoveryProgress
+          planId={planId}
+          jobId={jobId}
+          expectedDatabaseTarget={expectedDatabaseTarget}
+          pollIntervalMs={60_000}
+        />,
+      );
+
+      await showsStatus("failed");
+      const headline = screen.getByTestId("guided-split-headline");
+      expect(headline).toHaveTextContent(i18n.t(`${P}.split.headline.connectionUnverified`));
+      expect(headline).toHaveTextContent(i18n.t(`${P}.split.appNotStarted`));
+      expect(within(screen.getByTestId("guided-split-card-app")).getAllByText(i18n.t(`${P}.evidence.status.not_started`))).toHaveLength(2);
+      expect(screen.queryByTestId("guided-manage-app")).not.toBeInTheDocument();
+      expect(screen.getByTestId("guided-manage-database")).toHaveTextContent(`docker stop ${pgId}`);
+      expect(screen.getByTestId("guided-manage-database")).not.toHaveTextContent("docker compose");
+    });
+
+    it("keeps the database after lost connection probe effects without claiming the app was dispatched", async () => {
+      serveProgress(
+        [{ ...rawJob("needs_attention", done, { failure_category: "partial_write" }), target_root_id: "g-5f1c2a" }],
+        [rawSplitDelivery("unknown", {
+          failure_code: "dispatch_unknown", files_published: true, database_connection_verified: false,
+          management: "compose", app_started: false, services: [],
+        })],
+      );
+      serveSplitNodes();
+      render(<GuidedRecoveryProgress planId={planId} jobId={jobId} expectedDatabaseTarget={expectedDatabaseTarget} />);
+      await showsStatus("unknown");
+      expect(screen.getByTestId("guided-split-headline")).toHaveTextContent(i18n.t(`${P}.split.appNotStarted`));
+      expect(screen.queryByTestId("guided-manage-app")).toBeNull();
+      expect(screen.getByTestId("guided-manage-database")).toHaveTextContent(`docker stop ${pgId}`);
+    });
+
+    it("keeps probe-unknown and dispatched-unknown (#9) unconfirmed without X management commands and keeps Y", async () => {
+      serveProgress(
+        [{ ...rawJob("needs_attention", done, { failure_category: "guided_delivery_failed" }), target_root_id: "g-5f1c2a" }],
+        [rawSplitDelivery("failed", {
+          failure_code: "launch_failed",
+          files_published: true,
+          database_connection_verified: false,
+          management: "compose",
+          services: [],
+        })],
+      );
+      serveSplitNodes();
+
+      const first = render(
+        <GuidedRecoveryProgress
+          planId={planId}
+          jobId={jobId}
+          expectedDatabaseTarget={expectedDatabaseTarget}
+          pollIntervalMs={60_000}
+        />,
+      );
+
+      await showsStatus("failed");
+      expect(screen.getByTestId("guided-split-headline")).toHaveTextContent(i18n.t(`${P}.split.headline.connectionUnverified`));
+      expect(screen.getByTestId("guided-split-headline")).not.toHaveTextContent(i18n.t(`${P}.split.appNotStarted`));
+      expect(screen.getByText(i18n.t(`${P}.appState.unconfirmed`))).toBeInTheDocument();
+      expect(screen.queryByTestId("guided-manage-app")).not.toBeInTheDocument();
+      expect(screen.getByTestId("guided-manage-database")).toHaveTextContent(`docker stop ${pgId}`);
+      first.unmount();
+
+      serveProgress(
+        [{ ...rawJob("needs_attention", done, { failure_category: "guided_delivery_failed" }), target_root_id: "g-5f1c2a" }],
+        [rawSplitDelivery("unknown", {
+          failure_code: "dispatch_unknown",
+          files_published: true,
+          database_connection_verified: true,
+          management: "compose",
+          project_name: `xirang-${jobId}`,
+          services: [
+            { name: "web", container_id: appId, image: "nginx:1", ports: [], restart: "unless-stopped", mounts: [] },
+          ],
+        })],
+      );
+      serveSplitNodes();
+
+      render(
+        <GuidedRecoveryProgress
+          planId={planId}
+          jobId={jobId}
+          expectedDatabaseTarget={expectedDatabaseTarget}
+          pollIntervalMs={60_000}
+        />,
+      );
+
+      await showsStatus("unknown");
+      expect(screen.getByTestId("guided-split-headline")).toHaveTextContent(i18n.t(`${P}.split.headline.appUnknown`, { node: "app-01" }));
+      expect(screen.getByTestId("guided-split-headline")).not.toHaveTextContent(i18n.t(`${P}.split.appNotStarted`));
+      expect(screen.queryByTestId("guided-manage-app")).not.toBeInTheDocument();
+      expect(screen.getByTestId("guided-manage-database")).toHaveTextContent(`docker stop ${pgId}`);
+    });
+
+    it("renders early preparation failure receipt (#8 positive4) without X or Y management commands", async () => {
+      serveProgress(
+        [{ ...rawJob("needs_attention", {}, { failure_category: "guided_delivery_failed" }), target_root_id: "g-5f1c2a" }],
+        [rawSplitDelivery("failed", {
+          failure_code: "launch_failed",
+          files_published: false,
+          database_files_published: false,
+          database_phase: "failed",
+          database_status: "failed",
+          database_connection_verified: false,
+          database_container_ids: undefined,
+          app_started: false,
+          fidelity_limited: false,
+        })],
+      );
+      serveSplitNodes();
+
+      render(
+        <GuidedRecoveryProgress
+          planId={planId}
+          jobId={jobId}
+          expectedDatabaseTarget={expectedDatabaseTarget}
+          pollIntervalMs={60_000}
+        />,
+      );
+
+      await showsStatus("failed");
+      const headline = screen.getByTestId("guided-split-headline");
+      expect(headline).toHaveTextContent(i18n.t(`${P}.split.headline.databaseFailed`, { node: "db-01" }));
+      expect(headline).toHaveTextContent(i18n.t(`${P}.split.appNotStarted`));
+      expect(screen.queryByTestId("guided-manage-app")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("guided-manage-database")).not.toBeInTheDocument();
+      expect(screen.queryByText(i18n.t(`${P}.fidelityLimited`))).not.toBeInTheDocument();
+      expect(screen.queryByText(i18n.t(`${P}.error.invalid_response`))).not.toBeInTheDocument();
+      expect(screen.queryByText(i18n.t(`${P}.verifyBusiness`))).not.toBeInTheDocument();
+    });
+
+    it("shows the 8th physical file without a 14-item denominator, separates logical items, and keeps polling on fidelity_limited=false (S16)", async () => {
+      const splitJob = (completed: number, written: number, confirmed: number) => ({
+        ...rawJob(
+          "running",
+          {
+            total_items: 14,
+            completed_items: completed,
+            succeeded_items: completed,
+            bytes_written: written,
+            transfer_total_bytes: 175,
+            transfer_confirmed_bytes: confirmed,
+          },
+          { estimated_items: 14, estimated_bytes: 176, target_root_id: "g-5f1c2a" },
+        ),
+      });
+      const splitUploadDelivery = (itemIndex: number, itemBytes: number, transferredBytes: number, confirmedBytes: number) =>
+        rawSplitDelivery("awaiting_files", {
+          files_published: false,
+          database_files_published: false,
+          database_phase: "awaiting_files",
+          database_status: "pending",
+          database_connection_verified: false,
+          database_container_ids: undefined,
+          fidelity_limited: false,
+          progress: live({
+            stage: "uploading",
+            item_index: itemIndex,
+            item_bytes: itemBytes,
+            transferred_bytes: transferredBytes,
+            transfer_confirmed_bytes: confirmedBytes,
+          }),
+        });
+      const reads = serveProgress(
+        [splitJob(12, 115, 114), splitJob(13, 145, 144)],
+        [splitUploadDelivery(7, 30, 10, 114), splitUploadDelivery(8, 31, 11, 144)],
+      );
+      serveSplitNodes();
+
+      render(
+        <GuidedRecoveryProgress
+          planId={planId}
+          jobId={jobId}
+          expectedDatabaseTarget={expectedDatabaseTarget}
+          pollIntervalMs={5}
+        />,
+      );
+
+      await showsStatus("receiving");
+      await waitFor(() => expect(
+        screen.getByText(`${i18n.t(`${P}.currentFile.uploading`, { position: "8" })} · ${formatBytes(11)} / ${formatBytes(31)}`),
+      ).toBeInTheDocument());
+      expect(reads.filter((read) => read === "delivery").length).toBeGreaterThanOrEqual(2);
+      expect(screen.queryByText(/8\/14/)).not.toBeInTheDocument();
+      expect(screen.queryByText(i18n.t(`${P}.error.invalid_response`))).not.toBeInTheDocument();
+      expect(screen.queryByText(i18n.t(`${P}.fidelityLimited`))).not.toBeInTheDocument();
+
+      const bytesText = `${formatBytes(155)} / ${formatBytes(175)}`;
+      const logicalText = i18n.t(`${P}.transfer.logicalItems`, { completed: "13", items: "14" });
+      expect(screen.getByText(bytesText)).toBeInTheDocument();
+      expect(screen.getByText(logicalText)).toBeInTheDocument();
+      expect(filesBar()).toHaveAttribute("aria-valuenow", "155");
+      expect(filesBar()).toHaveAttribute("aria-valuemax", "175");
+      expect(filesBar()).toHaveAttribute("aria-valuetext", `${bytesText} · ${logicalText}`);
+    });
+
+    it("overrides split readiness timeout headline with ready recheck, keeps fidelity warning and access link, and blocks link on unknown drift (S11)", async () => {
+      const checkedAt = "2026-12-07T01:10:00Z";
+      const kumaServices = [{
+        name: "uptime-kuma",
+        container_id: appId,
+        image: "louislam/uptime-kuma:1",
+        ports: [{ host_port: 3001, container_port: 3001, host_ip: "0.0.0.0" }],
+        restart: "unless-stopped",
+        mounts: [],
+      }];
+      serveProgress(
+        [{ ...rawJob("needs_attention", done, {
+          failure_category: "guided_delivery_failed",
+          guided_readiness: { status: "ready", checked_at: checkedAt },
+        }), target_root_id: "g-5f1c2a" }],
+        [rawSplitDelivery("failed", {
+          failure_code: "readiness_timeout",
+          stopped_stage: "checking",
+          finished_at: "2026-12-07T01:02:00Z",
+          fidelity_limited: true,
+          app_started: true,
+          management: "compose",
+          project_name: `xirang-${jobId}`,
+          services: kumaServices,
+          recheck_available: true,
+          last_check: { status: "ready", checked_at: checkedAt },
+          guided_readiness: { status: "ready", checked_at: checkedAt },
+        })],
+      );
+      serveSplitNodes();
+
+      const first = render(
+        <GuidedRecoveryProgress
+          planId={planId}
+          jobId={jobId}
+          expectedDatabaseTarget={expectedDatabaseTarget}
+          pollIntervalMs={60_000}
+        />,
+      );
+
+      await showsStatus("running");
+      expect(screen.queryByTestId("guided-split-headline")).not.toBeInTheDocument();
+      expect(screen.getByText(i18n.t(`${P}.fidelityLimited`))).toBeInTheDocument();
+      expect(await screen.findByRole("link", { name: /http:\/\/10\.0\.0\.9:3001\// })).toBeInTheDocument();
+      expect(await details()).toHaveTextContent(i18n.t(`${P}.failure.readiness_timeout`));
+      first.unmount();
+
+      serveProgress(
+        [{ ...rawJob("needs_attention", done, {
+          failure_category: "guided_delivery_failed",
+          guided_readiness: { status: "unknown", checked_at: checkedAt },
+        }), target_root_id: "g-5f1c2a" }],
+        [rawSplitDelivery("failed", {
+          failure_code: "readiness_timeout",
+          stopped_stage: "checking",
+          finished_at: "2026-12-07T01:02:00Z",
+          app_started: true,
+          management: "compose",
+          project_name: `xirang-${jobId}`,
+          services: kumaServices,
+          recheck_available: true,
+          last_check: { status: "unknown", checked_at: checkedAt },
+          guided_readiness: { status: "unknown", checked_at: checkedAt },
+        })],
+      );
+      serveSplitNodes();
+
+      render(
+        <GuidedRecoveryProgress
+          planId={planId}
+          jobId={jobId}
+          expectedDatabaseTarget={expectedDatabaseTarget}
+          pollIntervalMs={60_000}
+        />,
+      );
+
+      await showsStatus("startedUnconfirmed");
+      expect(screen.queryByRole("link", { name: /http:/ })).not.toBeInTheDocument();
+      expect(screen.getByText(i18n.t(`${P}.manage.access.pending`, { port: 3001 }))).toBeInTheDocument();
+    });
+
+    it("keeps single-machine evidence and linear steps unchanged when no split target exists", async () => {
+      serveProgress(
+        [rawJob("succeeded", done)],
+        [rawDelivery("succeeded", { app_started: true, database_status: "not_requested" })],
+      );
+
+      render(<GuidedRecoveryProgress planId={planId} jobId={jobId} pollIntervalMs={60_000} />);
+
+      await showsStatus("running");
+      expect(screen.getByTestId("guided-evidence")).toBeInTheDocument();
+      expect(screen.getByRole("list", { name: i18n.t(`${P}.stepsLabel`) })).toBeInTheDocument();
+      expect(screen.queryByTestId("guided-split-results")).not.toBeInTheDocument();
+    });
   });
 });

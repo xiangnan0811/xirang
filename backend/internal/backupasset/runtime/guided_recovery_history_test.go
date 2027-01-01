@@ -21,14 +21,14 @@ func TestGuidedHistoryCountAndOwnership(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = sqlDB.Close() })
 	for _, statement := range []string{
-		`CREATE TABLE backup_asset_recovery_plans (id TEXT, requester_id INTEGER, endpoint TEXT, target_node_id INTEGER, recovery_point_id TEXT)`,
+		`CREATE TABLE backup_asset_recovery_plans (id TEXT, requester_id INTEGER, endpoint TEXT, target_node_id INTEGER, recovery_point_id TEXT,database_target_node_id INTEGER)`,
 		`CREATE TABLE backup_asset_recovery_jobs (id TEXT, plan_id TEXT, state TEXT, created_at DATETIME)`,
 		`CREATE TABLE backup_asset_recovery_deliveries (job_id TEXT, requester_id INTEGER)`,
 		`CREATE TABLE recovery_points (id TEXT, producing_task_id INTEGER, producing_task_name_snapshot TEXT)`,
 		`CREATE TABLE nodes (id INTEGER, name TEXT)`,
-		`INSERT INTO backup_asset_recovery_plans VALUES ('p1', 7, '/api/v1/recovery-plans/guided', 1, 'point')`,
-		`INSERT INTO backup_asset_recovery_plans VALUES ('p2', 7, '/api/v1/recovery-plans', 1, 'point')`,
-		`INSERT INTO backup_asset_recovery_plans VALUES ('p3', 8, '/api/v1/recovery-plans/guided', 1, 'point')`,
+		`INSERT INTO backup_asset_recovery_plans VALUES ('p1', 7, '/api/v1/recovery-plans/guided', 1, 'point',0)`,
+		`INSERT INTO backup_asset_recovery_plans VALUES ('p2', 7, '/api/v1/recovery-plans', 1, 'point',0)`,
+		`INSERT INTO backup_asset_recovery_plans VALUES ('p3', 8, '/api/v1/recovery-plans/guided', 1, 'point',0)`,
 		`INSERT INTO backup_asset_recovery_jobs VALUES ('j1', 'p1', 'running', CURRENT_TIMESTAMP)`,
 		`INSERT INTO backup_asset_recovery_jobs VALUES ('j2', 'p2', 'running', CURRENT_TIMESTAMP)`,
 		`INSERT INTO backup_asset_recovery_jobs VALUES ('j3', 'p3', 'running', CURRENT_TIMESTAMP)`,

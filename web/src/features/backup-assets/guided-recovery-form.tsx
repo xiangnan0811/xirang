@@ -8,9 +8,16 @@ import { InlineAlert } from "@/components/ui/inline-alert";
 import { Input } from "@/components/ui/input";
 import { useAuth } from "@/context/auth-context.hooks";
 import { getAuthSessionGeneration, type SessionExpiryReturn } from "@/lib/api/core";
+import type { RecoveryDatabaseTarget } from "@/lib/api/backup-recovery-api";
+import { ApplicationPortList } from "./application-port-list";
+import { DatabaseTargetFields, DatabaseTargetSummary } from "./database-target-fields";
+import { databaseTargetValid } from "./database-target-validation";
+import { GuidedDatabaseScopeSelection, LegacyClusterSelection } from "./guided-database-scope";
+import { GuidedImageFacts } from "./guided-image-facts";
 import { PlanReceipt, type GuidedResume } from "./plan-receipt";
 import { pendingPlan, useCancellationRefusal, usePendingPlan } from "./recovery-plan-requests";
-import { guidedAbsoluteDestinationProblem, guidedAbsoluteLeaf } from "@/lib/api/guided-recovery-api";
+import { guidedAbsoluteDestinationProblem, guidedAbsoluteLeaf, isGuidedAbsoluteDestination } from "@/lib/api/guided-destination";
+import type { GuidedDatabaseScope } from "@/lib/api/guided-recovery-api";
 import { formatTimeOnly } from "@/lib/date-utils";
 import { formatBytes } from "@/lib/utils";
 
@@ -32,13 +39,15 @@ import {
   type GuidedReview,
   type GuidedStartState,
 } from "./use-guided-recovery-start";
-import { useRecoveryTargetOptions } from "./use-recovery-target-options";
+import { useRecoveryTargetOptions, type RecoveryTargetNode } from "./use-recovery-target-options";
 
 export type { GuidedRecoveryRoute } from "./guided-recovery-model";
 
 export interface GuidedRecoveryFormProps {
   resume?: GuidedResume;
   sourceOnlyNodeId?: number;
+  /** True when the selected recovery point is a managed composed backup eligible for split PostgreSQL placement. */
+  composedSource?: boolean;
   repositoryId: string;
   recoveryPointId: string;
   generationId: string;
@@ -127,6 +136,7 @@ function GuidedSession(props: GuidedRecoveryFormProps) {
 function GuidedFields({
   resume: originalResume, originalLeaf, onResume,
   sourceOnlyNodeId,
+  composedSource,
   repositoryId,
   recoveryPointId,
   generationId,
@@ -154,7 +164,9 @@ function GuidedFields({
   const [destination, setDestination] = useState(() => originalLeaf ?? (resume ? "" : defaultGuidedDestination(new Date())));
   // Kept in memory only: never written to the route or browser storage.
   const [absoluteDestination, setAbsoluteDestination] = useState("");
+  const [databaseTarget, setDatabaseTarget] = useState<RecoveryDatabaseTarget | undefined>(() => resume?.plan.databaseTarget);
   const [finishChoice, setFinishChoice] = useState<{ planId: string; finish: GuidedFinish } | null>(null);
+  const [databaseScopeChoice, setDatabaseScopeChoice] = useState<{ planId: string; scope: GuidedDatabaseScope | null } | null>(null);
   const { nodes: targets, roots, retryNodes, retryRoots } = useRecoveryTargetOptions(nodeId);
   const nodes = sourceOnlyNodeId !== undefined && targets.status === "ready"
     ? { ...targets, items: targets.items.filter((node) => node.id === sourceOnlyNodeId) }
@@ -180,13 +192,28 @@ function GuidedFields({
   }
 
   const launchOptions = launch.load.status === "ready" ? launch.load.options : null;
+  const emptyRecoveryTree = launch.load.status === "empty_recovery_tree" ||
+    (state.status === "error" && state.error === "empty_recovery_tree");
+  const isResumedSplit = resume?.plan.databaseTarget !== undefined;
+  const resumedAppPath = isResumedSplit && isGuidedAbsoluteDestination(resume.plan.absoluteDestination)
+    ? resume.plan.absoluteDestination
+    : "";
+  const resumedAppLeaf = resumedAppPath !== "" ? guidedAbsoluteLeaf(resumedAppPath) : "";
+  const availableNodes = targets.status === "ready" ? targets.items : [];
+  const canSplit = !resume && sourceOnlyNodeId === undefined && entryIds === undefined && composedSource === true &&
+    launchOptions?.status === "supported" && launchOptions.method === "docker_compose" && selectedNode !== null;
+  const activeDatabaseTarget = isResumedSplit ? resume.plan.databaseTarget : canSplit ? databaseTarget : undefined;
+  const splitActive = activeDatabaseTarget !== undefined;
   const destinationIssue = guidedDestinationIssue(destination);
-  // A node whose registered destinations loaded and are empty is restored to by full path instead.
-  const byPath = !resume && selectedNode !== null && roots.status === "ready" && roots.items.length === 0;
+  // A node whose registered destinations loaded and are empty is restored to by full path instead;
+  // enabling split PostgreSQL placement also requires a full path on X even if X has registered roots.
+  const byPath = !resume && selectedNode !== null && (splitActive || (roots.status === "ready" && roots.items.length === 0));
   const absoluteIssue = guidedAbsoluteDestinationProblem(absoluteDestination);
+  const databaseTargetOk = databaseTargetValid(activeDatabaseTarget, selectedNode?.id ?? null, availableNodes);
   const stepUpBlock = backupSensitiveBlock(backupSensitiveRuntime(token, totpEnabled, authTransitioning));
 
-  const retirement = state.status === "idle" ? state.retirement : undefined;
+  const retirement = state.status === "idle" || state.status === "error" ? state.retirement : undefined;
+  const splitRejected = state.status === "error" && state.error === "split_target_unavailable";
   const running = retirement === "checking" || state.status === "running" || (state.status === "unknown" && state.checking);
   // Leaving while the scan is awaited only stops this dialog's waiting; nothing has been planned or verified.
   const scanning = state.status === "running" && state.step === "scanning";
@@ -194,11 +221,14 @@ function GuidedFields({
   const currentRequest = pendingPlan(Number(userId), "guided", recoveryPointId);
   const refusal = useCancellationRefusal(currentRequest);
   const missingRequest = retirement !== undefined && retirement !== "retired" && !currentRequest;
-  const locked = running || reviewing || missingRequest || retirement === "not_sent" || retirement === "unknown" || state.status === "accepted" ||
+  const locked = running || reviewing || missingRequest ||
+    (splitRejected && retirement !== undefined) ||
+    retirement === "not_sent" || retirement === "unknown" || state.status === "accepted" ||
     state.status === "unknown" || state.status === "planning_unknown";
   const coolingDown = state.status === "error" && state.retryInSeconds !== undefined;
   // The reviewed summary stays visible, read-only, while its confirmation is verified and sent.
   const review = state.status === "review" ? state.review : state.status === "running" ? state.review ?? null : null;
+  const reviewSplit = review?.databaseTarget !== undefined;
   const finishOptions = review === null ? [] : guidedFinishOptions(review);
   let finish: GuidedFinish | null = null;
   if (state.status === "running" && state.finish !== undefined) finish = state.finish;
@@ -207,9 +237,24 @@ function GuidedFields({
       ? finishChoice.finish
       : guidedDefaultFinish(review);
   }
+  let databaseScope: GuidedDatabaseScope | null = null;
+  if (reviewSplit) databaseScope = "database";
+  else if (state.status === "running" && state.databaseScope !== undefined) databaseScope = state.databaseScope;
+  else if (review !== null && (finish === "compose" || review.clusterOnly) && databaseScopeChoice !== null && databaseScopeChoice.planId === review.planId) {
+    databaseScope = databaseScopeChoice.scope;
+  }
   const expired = state.status === "review" && state.expired;
-  // A confirmed port conflict allows no start; it is resolved on the target and checked again.
+  // A confirmed port conflict or architecture mismatch allows no start (Engine or Compose); files only remains explicit.
   const portConflict = review?.preview.status === "ready" && review.preview.preview.portsAvailable === false;
+  const platformIncompatible = review?.preview.status === "ready" && review.preview.preview.platformCompatible === false;
+  const splitApplicationPorts = reviewSplit && review?.preview.status === "ready"
+    ? review.preview.preview.applicationPorts
+    : undefined;
+  const splitPortsMissing = reviewSplit && review?.preview.status === "ready" &&
+    review.preview.preview.composeAvailable && !portConflict && !platformIncompatible &&
+    splitApplicationPorts === undefined;
+  const splitHasPorts = splitApplicationPorts !== undefined && splitApplicationPorts.length > 0;
+  const portListId = `${fieldId}-application-ports`;
   // Always mounted so Start can hand it to the verification prompt as its return focus: the confirm button is
   // disabled while running, so without it a closed prompt drops focus outside this form.
   const statusRef = useRef<HTMLDivElement>(null);
@@ -217,23 +262,64 @@ function GuidedFields({
   const launchRef = useRef<HTMLFieldSetElement>(null);
   const reviewRef = useRef<HTMLElement>(null);
   const retireRef = useRef<HTMLButtonElement>(null);
+  const pendingFocusRef = useRef<"toggle" | "node" | null>(null);
+  const [focusTick, setFocusTick] = useState(0);
+  const applyPendingFocus = () => {
+    const target = pendingFocusRef.current;
+    pendingFocusRef.current = null;
+    if (target === "toggle") {
+      targetRef.current?.querySelector<HTMLElement>("[data-database-target-toggle]")?.focus();
+    } else if (target === "node") {
+      (targetRef.current?.querySelector<HTMLElement>("[data-database-target-node]") ??
+        targetRef.current?.querySelector("select"))?.focus();
+    } else {
+      targetRef.current?.querySelector("select")?.focus();
+    }
+  };
   useEffect(() => {
+    if (focusTick === 0 || pendingFocusRef.current === null) return;
+    applyPendingFocus();
+  }, [focusTick]);
+  useEffect(() => {
+    if (splitRejected || state.status === "planning_unknown") {
+      statusRef.current?.focus();
+      return;
+    }
     if (retirement === "offered" || retirement === "not_sent" || retirement === "unknown") {
       retireRef.current?.focus({ preventScroll: true });
       retireRef.current?.parentElement?.scrollIntoView?.({ block: "nearest" });
     }
-    if (retirement === "retired") targetRef.current?.querySelector("select")?.focus();
-  }, [retirement, refusal]);
+    if (retirement === "retired") applyPendingFocus();
+  }, [retirement, refusal, splitRejected, state.status]);
   const releaseTarget = () => {
     setResume(undefined);
     setFinishChoice(null);
+    setDatabaseScopeChoice(null);
     if (direct) setRootId("");
   };
-  const targetReady = byPath ? absoluteIssue === null : (direct || selectedRoot !== null) && destinationIssue === null;
+  const focusAfterSplitAction = (target: "toggle" | "node", clearSplit: boolean) => {
+    const retireFirst = retirement === "offered" || retirement === "not_sent" || retirement === "unknown";
+    if (retireFirst) {
+      pendingFocusRef.current = target;
+      void retireForEdit(() => {
+        if (!clearSplit && isResumedSplit && resumedAppPath !== "") setAbsoluteDestination(resumedAppPath);
+        releaseTarget();
+        if (clearSplit) setDatabaseTarget(undefined);
+      });
+      return;
+    }
+    if (clearSplit) setDatabaseTarget(undefined);
+    dismiss();
+    pendingFocusRef.current = target;
+    setFocusTick((value) => value + 1);
+  };
+  const targetReady = isResumedSplit
+    ? resumedAppPath !== ""
+    : byPath ? absoluteIssue === null : (direct || selectedRoot !== null) && destinationIssue === null;
   const canCheck = isAdmin && sourceValid && stepUpBlock === null && !locked && !coolingDown &&
-    selectedNode !== null && targetReady && launch.load.status !== "loading";
-  const canConfirm = reviewing && !expired && finish !== null && stepUpBlock === null &&
-    review?.preview.status !== "loading";
+    !emptyRecoveryTree && selectedNode !== null && targetReady && databaseTargetOk && launch.load.status !== "loading";
+  const canConfirm = reviewing && !expired && !emptyRecoveryTree && finish !== null && stepUpBlock === null &&
+    review?.preview.status !== "loading" && (!reviewSplit || (finish === "compose" && databaseScope === "database"));
 
   // Screen readers land on the summary the moment it replaces the running step.
   useEffect(() => {
@@ -242,22 +328,32 @@ function GuidedFields({
 
   // The same request always maps to the same plan key, so checking again after a long scan resumes it.
   const checkCurrent = () => {
-    if (selectedNode === null) return;
-    const target = byPath
-      ? { kind: "path" as const, absoluteDestination }
-      : direct || selectedRoot !== null ? { kind: "root" as const, rootId, destination } : null;
+    if (selectedNode === null || emptyRecoveryTree) return;
+    const target = isResumedSplit
+      ? (resumedAppPath !== "" ? { kind: "path" as const, absoluteDestination: resumedAppPath } : null)
+      : byPath
+        ? { kind: "path" as const, absoluteDestination }
+        : direct || selectedRoot !== null ? { kind: "root" as const, rootId, destination } : null;
     if (target === null) return;
     void check({
       source,
       targetNodeId: selectedNode.id,
       target,
-      launch: launchOptions === null ? "unknown" : launchOptions.status === "supported" ? "supported" : "unsupported",
+      ...(activeDatabaseTarget !== undefined ? { databaseTarget: activeDatabaseTarget } : {}),
+      launch: launchOptions === null ? "unknown" : launchOptions.status !== "supported" ? "unsupported"
+        : launchOptions.method === "postgres_cluster" ? "postgres_cluster" : "supported",
     }, resume);
   };
   const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (reviewing) {
-      if (canConfirm && finish !== null) void confirm(finish, statusRef.current ?? undefined);
+      if (canConfirm && finish !== null) {
+        void confirm(
+          finish,
+          statusRef.current ?? undefined,
+          reviewSplit ? "database" : databaseScope ?? undefined,
+        );
+      }
     } else if (canCheck) {
       checkCurrent();
     }
@@ -292,11 +388,14 @@ function GuidedFields({
         </div>
         {!sourceValid ? <InlineAlert tone="critical">{t("backupAssets.guided.form.invalidSource")}</InlineAlert> : null}
         <StepUpPrerequisiteNotice />
-        {resume ? <InlineAlert tone="info">{t(direct ? "backupAssets.recovery.receipt.direct" : "backupAssets.recovery.receipt.target")}</InlineAlert> : null}
+        {resume && !splitRejected ? <InlineAlert tone="info">{t(
+          isResumedSplit ? "backupAssets.recovery.receipt.split"
+            : direct ? "backupAssets.recovery.receipt.direct" : "backupAssets.recovery.receipt.target",
+        )}</InlineAlert> : null}
         {sourceOnlyNodeId !== undefined ? <p className="text-sm text-warning">{t("backupAssets.pointFacts.sameNode")}</p> : null}
 
         {missingRequest ? <InlineAlert tone="warning">{t("backupAssets.recovery.receipt.gone")}</InlineAlert>
-          : retirement && retirement !== "retired" ? (
+          : retirement && retirement !== "retired" && !splitRejected ? (
             <div className="grid gap-2">
               {refusal ? <InlineAlert tone="warning">{refusal.seconds
                 ? t("backupAssets.recovery.receipt.retireLimited", { seconds: refusal.seconds })
@@ -429,9 +528,20 @@ function GuidedFields({
                     <span className="break-all font-mono text-foreground">{`${selectedNode.name} · ${absoluteDestination}`}</span>
                   </p>
                 ) : null}
-                <p>{t("backupAssets.guided.form.pathHint", { node: selectedNode.name })}</p>
+                <p>{t(splitActive ? "backupAssets.guided.split.appPathHint" : "backupAssets.guided.form.pathHint", { node: selectedNode.name })}</p>
                 <p>{t("backupAssets.guided.form.pathRules")}</p>
               </div>
+            </div>
+          ) : isResumedSplit ? (
+            <div className="grid min-w-0 gap-1">
+              <p className="text-xs font-medium">{t("backupAssets.guided.split.summaryApp")}</p>
+              {resumedAppPath !== "" ? (
+                <p className="break-all rounded-md border border-border bg-muted/30 px-2.5 py-2 font-mono text-sm text-foreground">
+                  {`${selectedNode?.name ?? t("backupAssets.guided.split.summaryNodeFallback", { id: resume!.plan.targetNodeId })} · ${resumedAppPath}`}
+                </p>
+              ) : (
+                <InlineAlert tone="warning">{t("backupAssets.guided.split.splitTargetDrift")}</InlineAlert>
+              )}
             </div>
           ) : direct || (roots.status === "ready" && roots.items.length > 0) ? (
             <div className="grid min-w-0 gap-1">
@@ -468,6 +578,26 @@ function GuidedFields({
               </div>
             </div>
           ) : null}
+
+          {isResumedSplit && resume?.plan.databaseTarget !== undefined ? (
+            <DatabaseTargetSummary
+              target={resume.plan.databaseTarget}
+              nodes={availableNodes}
+              checked={false}
+            />
+          ) : canSplit ? (
+            <DatabaseTargetFields
+              name={`${fieldId}-split`}
+              value={databaseTarget}
+              onChange={(next) => {
+                setDatabaseTarget(next);
+                dismiss();
+              }}
+              applicationNodeId={selectedNode?.id ?? null}
+              nodes={availableNodes}
+              disabled={locked}
+            />
+          ) : null}
         </fieldset>
 
         {sourceValid ? (
@@ -478,28 +608,39 @@ function GuidedFields({
                 <Loader2 aria-hidden className="size-3.5 shrink-0 animate-spin motion-reduce:animate-none" />
                 {t("backupAssets.guided.launch.checking")}
               </p>
+            ) : launch.load.status === "empty_recovery_tree" ? (
+              <InlineAlert tone="critical">{t("backupAssets.guided.error.empty_recovery_tree")}</InlineAlert>
             ) : launch.load.status === "error" ? (
               <OptionsNotice message={t("guidedPreflight.launch.error")} onRetry={launch.retry} focusTarget={launchRef} />
             ) : launchOptions?.status === "supported" ? (
-              <p className="text-sm text-muted-foreground">{t("guidedPreflight.launch.supported")}</p>
+              <p className="text-sm text-muted-foreground">
+                {t(splitActive
+                  ? "backupAssets.guided.split.orderHint"
+                  : launchOptions.method === "postgres_cluster"
+                    ? "backupAssets.batch.legacyCluster.title"
+                    : "guidedPreflight.launch.supported")}
+              </p>
             ) : launchOptions !== null ? (
               <p className="text-sm text-muted-foreground">
                 {t(launchOptions.status === "unsupported" && launchOptions.method === "docker_compose"
                   ? "backupAssets.guided.launch.unsupportedCompose"
                   : "backupAssets.guided.launch.filesOnly")}
+                {launchOptions.status === "unrecognized" && !entryIds?.length ? (
+                  <span className="mt-1 block break-words">{t("backupAssets.batch.inventory.sqlSelection")}</span>
+                ) : null}
               </p>
             ) : null}
           </fieldset>
         ) : null}
 
-        {review !== null && finish !== null && selectedNode !== null ? (
+        {review !== null && selectedNode !== null ? (
           <section
             ref={reviewRef}
             tabIndex={-1}
             aria-labelledby={`${fieldId}-review-title`}
             className="grid min-w-0 scroll-mt-16 gap-4 rounded-lg border border-border bg-muted/30 p-4 outline-none focus-visible:ring-[3px] focus-visible:ring-ring/35"
           >
-            <p className="text-xs text-muted-foreground">{t("guidedPreflight.review.intro")}</p>
+            {!reviewSplit ? <p className="text-xs text-muted-foreground">{t("guidedPreflight.review.intro")}</p> : null}
             <GuidedReviewSummary
               review={review}
               scope={(
@@ -510,10 +651,64 @@ function GuidedFields({
               )}
               target={byPath
                 ? `${selectedNode.name} · ${absoluteDestination}`
-                : `${selectedNode.name} · ${selectedRoot?.label ?? ""} / ${destination}`}
+                : isResumedSplit
+                  ? `${selectedNode.name} · ${review.applicationAbsoluteDestination ?? resumedAppPath}`
+                  : `${selectedNode.name} · ${selectedRoot?.label ?? ""} / ${destination}`}
+              databaseScope={reviewSplit ? undefined : finish === "compose" || review.clusterOnly ? databaseScope : undefined}
+              databaseTarget={review.databaseTarget}
+              nodes={availableNodes}
             />
-            <GuidedPreviewFacts preview={review.preview} onRetry={() => void retryPreview()} />
+            {reviewSplit && review.preview.status === "unknown" ? null : (
+              <GuidedPreviewFacts preview={review.preview} onRetry={() => void retryPreview()} />
+            )}
             {expired ? <InlineAlert tone="warning">{t("guidedPreflight.review.expired")}</InlineAlert> : null}
+            {reviewSplit ? (
+              <div className="grid min-w-0 gap-2">
+                {portConflict ? <InlineAlert tone="warning">{t("guidedPreflight.finish.portsConflict")}</InlineAlert> : null}
+                {platformIncompatible ? <InlineAlert tone="warning">{t("guidedPreflight.preview.platformBlocked")}</InlineAlert> : null}
+                {splitPortsMissing ? (
+                  <InlineAlert tone="warning">
+                    <span className="block">{t("backupAssets.guided.split.ports.missing")}</span>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      className="mt-2"
+                      disabled={!reviewing || expired}
+                      onClick={() => void retryPreview()}
+                    >
+                      {t("common.retry")}
+                    </Button>
+                  </InlineAlert>
+                ) : null}
+                {finish === null && review.preview.status !== "loading" && !splitPortsMissing ? (
+                  <InlineAlert tone="warning">
+                    {t(review.preview.status === "ready" && !review.preview.preview.composeAvailable
+                      ? "backupAssets.guided.split.composeRequired"
+                      : "backupAssets.guided.split.previewBlocked")}
+                    {review.preview.status === "unknown" ? (
+                      <Button type="button" size="sm" variant="outline" className="mt-2 block"
+                        disabled={!reviewing || expired} onClick={() => void retryPreview()}>
+                        {t("common.retry")}
+                      </Button>
+                    ) : null}
+                  </InlineAlert>
+                ) : null}
+                <InlineAlert tone="info" live={false}>
+                  <span className="block">{t("backupAssets.guided.split.fixedModeHint")}</span>
+                  <span className="mt-1 block">{t("backupAssets.guided.split.ports.databaseNone")}</span>
+                  {splitApplicationPorts !== undefined && splitApplicationPorts.length === 0 ? (
+                    <span className="mt-1 block">{t("backupAssets.guided.split.ports.none")}</span>
+                  ) : null}
+                </InlineAlert>
+              </div>
+            ) : review.clusterOnly ? (
+              <LegacyClusterSelection
+                disabled={!reviewing || expired}
+                value={databaseScope === "cluster"}
+                onChange={(selected) => setDatabaseScopeChoice({ planId: review.planId, scope: selected ? "cluster" : null })}
+              />
+            ) : (
             <fieldset className="grid min-w-0 gap-2" disabled={!reviewing || expired}>
               <legend className="mb-1 text-sm font-semibold">{t("guidedPreflight.finish.legend")}</legend>
               {finishOptions.map((option) => (
@@ -526,7 +721,10 @@ function GuidedFields({
                     name={`${fieldId}-finish`}
                     value={option}
                     checked={finish === option}
-                    onChange={() => setFinishChoice({ planId: review.planId, finish: option })}
+                    onChange={() => {
+                      setFinishChoice({ planId: review.planId, finish: option });
+                      if (option !== "compose") setDatabaseScopeChoice(null);
+                    }}
                     aria-label={t(`guidedPreflight.finish.${option}`)}
                     aria-describedby={`${fieldId}-finish-${option}`}
                     className="mt-0.5 shrink-0"
@@ -540,6 +738,7 @@ function GuidedFields({
                 </label>
               ))}
               {portConflict ? <InlineAlert tone="warning">{t("guidedPreflight.finish.portsConflict")}</InlineAlert> : null}
+              {platformIncompatible ? <InlineAlert tone="warning">{t("guidedPreflight.preview.platformBlocked")}</InlineAlert> : null}
               {finish === "engine" && review.preview.status !== "ready" ? (
                 <InlineAlert tone="warning">{t("guidedPreflight.finish.engineUnchecked")}</InlineAlert>
               ) : null}
@@ -550,6 +749,14 @@ function GuidedFields({
                 </InlineAlert>
               ) : null}
             </fieldset>
+            )}
+            {!reviewSplit && finish === "compose" ? (
+              <GuidedDatabaseScopeSelection
+                disabled={!reviewing || expired}
+                value={databaseScope}
+                onChange={(scope) => setDatabaseScopeChoice({ planId: review.planId, scope })}
+              />
+            ) : null}
           </section>
         ) : null}
 
@@ -558,12 +765,34 @@ function GuidedFields({
           tabIndex={-1}
           className="min-w-0 rounded-lg outline-none empty:hidden focus-visible:ring-[3px] focus-visible:ring-ring/35"
         >
+          {pending && state.status === "planning_unknown" && state.reason === "split_target_drift" ? (
+            <InlineAlert tone="warning" live={false}>{t("backupAssets.guided.split.splitTargetDrift")}</InlineAlert>
+          ) : null}
           {pending ? <PlanReceipt item={pending} onRetired={onCancel} onResume={(next) => onResume(next,
-            byPath ? guidedAbsoluteLeaf(absoluteDestination) : destination)} /> : <GuidedStartStatus state={state} onCheck={checkOutcome} />}
+            byPath ? guidedAbsoluteLeaf(absoluteDestination) : isResumedSplit ? resumedAppLeaf : destination)} />
+            : launch.load.status === "empty_recovery_tree" && state.status === "error" && state.error === "empty_recovery_tree"
+              ? null
+              : (
+                <GuidedStartStatus
+                  state={state}
+                  onCheck={checkOutcome}
+                  refusalSeconds={refusal?.seconds}
+                  refusalPresent={Boolean(refusal)}
+                  running={running}
+                  onChangeDatabaseNode={() => focusAfterSplitAction("node", false)}
+                  onCancelSplit={() => focusAfterSplitAction("toggle", true)}
+                />
+              )}
         </div>
       </div>
 
       <div className="grid shrink-0 gap-2 border-t border-border bg-card px-6 py-3">
+        {reviewSplit && selectedNode !== null && splitHasPorts ? (
+          <ApplicationPortList
+            id={portListId}
+            groups={[{ label: selectedNode.name, ports: splitApplicationPorts }]}
+          />
+        ) : null}
         <div className="flex flex-wrap justify-end gap-2">
           {onCancel ? (
             <Button type="button" variant="outline" onClick={onCancel} disabled={running && !scanning}>
@@ -579,12 +808,20 @@ function GuidedFields({
               {t("guidedPreflight.review.edit")}
             </Button>
           ) : null}
-          {reviewing && (expired || portConflict) ? (
-            <Button type="button" variant="outline" onClick={checkCurrent}>{t("guidedPreflight.review.recheck")}</Button>
+          {reviewing && (expired || portConflict || (reviewSplit && platformIncompatible)) ? (
+            <Button type="button" variant="outline" disabled={emptyRecoveryTree} onClick={checkCurrent}>{t("guidedPreflight.review.recheck")}</Button>
           ) : null}
-          {review !== null && finish !== null ? (
-            <Button type="submit" loading={state.status === "running"} disabled={!canConfirm}>
-              {t(finish === "files" ? "backupAssets.guided.form.submitFiles" : "backupAssets.guided.form.submitStart")}
+          {review !== null ? (
+            <Button
+              type="submit"
+              className={reviewSplit && splitHasPorts ? "w-full sm:w-auto" : undefined}
+              loading={state.status === "running"}
+              disabled={!canConfirm}
+              aria-describedby={splitHasPorts ? portListId : undefined}
+            >
+              {t(review.clusterOnly && databaseScope === "cluster" ? "backupAssets.batch.legacyCluster.import"
+                : reviewSplit && splitHasPorts ? "backupAssets.guided.split.ports.singleSubmit"
+                  : finish === "files" ? "backupAssets.guided.form.submitFiles" : "backupAssets.guided.form.submitStart")}
             </Button>
           ) : (
             <Button type="submit" loading={running && state.status === "running"} disabled={!canCheck}>
@@ -595,7 +832,9 @@ function GuidedFields({
         {state.status === "idle" ? (
           <p className="text-xs text-muted-foreground sm:text-right">{t("guidedPreflight.form.checkHint")}</p>
         ) : reviewing && !expired ? (
-          <p className="text-xs text-muted-foreground sm:text-right">{t("backupAssets.guided.form.submitHint")}</p>
+          <p className="text-xs text-muted-foreground sm:text-right">
+            {t(reviewSplit ? "backupAssets.guided.split.stepUpHint" : "backupAssets.guided.form.submitHint")}
+          </p>
         ) : null}
       </div>
     </form>
@@ -632,35 +871,64 @@ function SelectedEntryNames({ entryIds, names }: Pick<GuidedRecoveryFormProps, "
 }
 
 /** Only facts the check established; anything without a basis says so instead of guessing. */
-function GuidedReviewSummary({ review, scope, target }: { review: GuidedReview; scope: ReactNode; target: string }) {
+function GuidedReviewSummary({
+  review,
+  scope,
+  target,
+  databaseScope,
+  databaseTarget,
+  nodes,
+}: {
+  review: GuidedReview;
+  scope: ReactNode;
+  target: string;
+  databaseScope?: GuidedDatabaseScope | null;
+  databaseTarget?: RecoveryDatabaseTarget;
+  nodes?: readonly RecoveryTargetNode[];
+}) {
   const { t } = useTranslation();
   const unknown = <span className="text-muted-foreground">{t("guidedPreflight.review.unknown")}</span>;
   const available = review.preview.status === "ready" ? review.preview.preview.availableBytes : null;
   const needed = formatBytes(review.estimatedBytes);
+  const isSplit = databaseTarget !== undefined;
   return (
-    <dl className="grid min-w-0 gap-2">
-      <SummaryRow label={t("guidedPreflight.review.source")}>{scope}</SummaryRow>
-      <SummaryRow label={t("guidedPreflight.review.entries")}>
-        {t("guidedPreflight.review.entriesValue", { count: review.estimatedItems, size: needed })}
-      </SummaryRow>
-      <SummaryRow label={t("guidedPreflight.review.target")}>
-        <span className="break-all font-mono">{target}</span>
-        <span className="block text-xs text-muted-foreground">{t("guidedPreflight.review.newFolderOnly")}</span>
-      </SummaryRow>
-      <SummaryRow label={t("guidedPreflight.review.space")}>
-        {available === null ? unknown : available < review.estimatedBytes ? (
-          <span className="text-[hsl(var(--warning-text))]">
-            {t("guidedPreflight.review.spaceShort", { available: formatBytes(available), needed })}
-          </span>
-        ) : t("guidedPreflight.review.spaceValue", { available: formatBytes(available), needed })}
-      </SummaryRow>
-      <SummaryRow label={t("guidedPreflight.review.duration")}>{unknown}</SummaryRow>
-      <SummaryRow label={t("guidedPreflight.review.validUntil")}>
-        {review.validUntil === null
-          ? unknown
-          : t("guidedPreflight.review.validUntilValue", { time: formatTimeOnly(new Date(review.validUntil).toISOString()) })}
-      </SummaryRow>
-    </dl>
+    <div className="grid min-w-0 gap-2">
+      <dl className="grid min-w-0 gap-2">
+        <SummaryRow label={t("guidedPreflight.review.source")}>{scope}</SummaryRow>
+        <SummaryRow label={t("guidedPreflight.review.entries")}>
+          {t("guidedPreflight.review.entriesValue", { count: review.estimatedItems, size: needed })}
+        </SummaryRow>
+        <SummaryRow label={t(isSplit ? "backupAssets.guided.split.summaryApp" : "guidedPreflight.review.target")}>
+          <span className="break-all font-mono">{target}</span>
+          <span className="block text-xs text-muted-foreground">{t("guidedPreflight.review.newFolderOnly")}</span>
+        </SummaryRow>
+      </dl>
+      {isSplit ? (
+        <DatabaseTargetSummary target={databaseTarget} nodes={nodes ?? []} checked />
+      ) : null}
+      <dl className="grid min-w-0 gap-2">
+        <SummaryRow label={t("guidedPreflight.review.space")}>
+          {isSplit ? (
+            <span className="text-muted-foreground">{t("backupAssets.guided.split.spaceSkipped")}</span>
+          ) : available === null ? unknown : available < review.estimatedBytes ? (
+            <span className="text-[hsl(var(--warning-text))]">
+              {t("guidedPreflight.review.spaceShort", { available: formatBytes(available), needed })}
+            </span>
+          ) : t("guidedPreflight.review.spaceValue", { available: formatBytes(available), needed })}
+        </SummaryRow>
+        <SummaryRow label={t("guidedPreflight.review.duration")}>{unknown}</SummaryRow>
+        <SummaryRow label={t("guidedPreflight.review.validUntil")}>
+          {review.validUntil === null
+            ? unknown
+            : t("guidedPreflight.review.validUntilValue", { time: formatTimeOnly(new Date(review.validUntil).toISOString()) })}
+        </SummaryRow>
+        {databaseScope !== undefined ? (
+          <SummaryRow label={t("backupAssets.batch.databaseScope.summaryLabel")}>
+            {t(`backupAssets.batch.databaseScope.${databaseScope ?? "none"}`)}
+          </SummaryRow>
+        ) : null}
+      </dl>
+    </div>
   );
 }
 
@@ -697,28 +965,28 @@ function GuidedPreviewFacts({ preview, onRetry }: { preview: GuidedPreviewLoad; 
       );
       break;
     case "ready": {
-      const { composeAvailable, portsAvailable, imagesCached, services } = preview.preview;
+      const { composeAvailable, portsAvailable, services } = preview.preview;
       body = (
-        <dl className="grid min-w-0 gap-2">
-          <SummaryRow label={t("guidedPreflight.preview.compose")}>
-            {t(composeAvailable ? "guidedPreflight.preview.composeYes" : "guidedPreflight.preview.composeNo")}
-          </SummaryRow>
-          <SummaryRow label={t("guidedPreflight.preview.ports")}>
-            {portsAvailable === null ? unknown : portsAvailable ? t("guidedPreflight.preview.portsOk") : (
-              <span className="text-[hsl(var(--warning-text))]">{t("guidedPreflight.preview.portsConflict")}</span>
-            )}
-          </SummaryRow>
-          <SummaryRow label={t("guidedPreflight.preview.images")}>
-            {imagesCached === null
-              ? unknown
-              : t(imagesCached ? "guidedPreflight.preview.imagesCached" : "guidedPreflight.preview.imagesMissing")}
-          </SummaryRow>
-          <SummaryRow label={t("guidedPreflight.preview.services")}>
-            {services === null ? unknown : services.length === 0 ? t("guidedPreflight.preview.servicesNone") : (
-              <span className="break-all font-mono">{services.join(", ")}</span>
-            )}
-          </SummaryRow>
-        </dl>
+        <div className="grid min-w-0 gap-2">
+          <dl className="grid min-w-0 gap-2">
+            <SummaryRow label={t("guidedPreflight.preview.compose")}>
+              {t(composeAvailable ? "guidedPreflight.preview.composeYes" : "guidedPreflight.preview.composeNo")}
+            </SummaryRow>
+            <SummaryRow label={t("guidedPreflight.preview.ports")}>
+              {portsAvailable === null ? unknown : portsAvailable ? t("guidedPreflight.preview.portsOk") : (
+                <span className="text-[hsl(var(--warning-text))]">{t("guidedPreflight.preview.portsConflict")}</span>
+              )}
+            </SummaryRow>
+          </dl>
+          <GuidedImageFacts preview={preview.preview} />
+          <dl className="grid min-w-0 gap-2">
+            <SummaryRow label={t("guidedPreflight.preview.services")}>
+              {services === null ? unknown : services.length === 0 ? t("guidedPreflight.preview.servicesNone") : (
+                <span className="break-all font-mono">{services.join(", ")}</span>
+              )}
+            </SummaryRow>
+          </dl>
+        </div>
       );
       break;
     }
@@ -731,9 +999,22 @@ function GuidedPreviewFacts({ preview, onRetry }: { preview: GuidedPreviewLoad; 
   );
 }
 
-function GuidedStartStatus({ state, onCheck }: {
+function GuidedStartStatus({
+  state,
+  onCheck,
+  refusalSeconds,
+  refusalPresent,
+  running,
+  onChangeDatabaseNode,
+  onCancelSplit,
+}: {
   state: GuidedStartState;
   onCheck: () => void;
+  refusalSeconds?: number;
+  refusalPresent: boolean;
+  running: boolean;
+  onChangeDatabaseNode: () => void;
+  onCancelSplit: () => void;
 }) {
   const { t } = useTranslation();
   switch (state.status) {
@@ -753,7 +1034,14 @@ function GuidedStartStatus({ state, onCheck }: {
         </div>
       );
     case "planning_unknown":
-      return <InlineAlert tone="warning" title={t("backupAssets.recovery.planningUnknown.title")}>{t("backupAssets.recovery.planningUnknown.body")}</InlineAlert>;
+      return (
+        <InlineAlert tone="warning" title={t("backupAssets.recovery.planningUnknown.title")}>
+          {state.reason === "split_target_drift" ? (
+            <p className="mb-2">{t("backupAssets.guided.split.splitTargetDrift")}</p>
+          ) : null}
+          <p>{t("backupAssets.recovery.planningUnknown.body")}</p>
+        </InlineAlert>
+      );
     case "blocked":
       return (
         <InlineAlert tone="critical" title={t("backupAssets.guided.blocked.title")}>
@@ -765,6 +1053,35 @@ function GuidedStartStatus({ state, onCheck }: {
         </InlineAlert>
       );
     case "error":
+      if (state.error === "split_target_unavailable") {
+        const disabled = running || Boolean(refusalSeconds);
+        return (
+          <InlineAlert tone="critical" title={t("backupAssets.guided.split.rejectedTitle")} live={false}>
+            <p>{t("backupAssets.guided.split.rejectedBody")}</p>
+            {refusalPresent ? (
+              <p className="mt-2 text-xs">
+                {refusalSeconds
+                  ? t("backupAssets.recovery.receipt.retireLimited", { seconds: refusalSeconds })
+                  : t("backupAssets.recovery.receipt.retireRetry")}
+              </p>
+            ) : state.retirement === "unknown" || state.retirement === "not_sent" ? (
+              <p className="mt-2 text-xs">
+                {t(state.retirement === "unknown"
+                  ? "backupAssets.recovery.receipt.retireUnknown"
+                  : "backupAssets.recovery.receipt.retireNotSent")}
+              </p>
+            ) : null}
+            <div className="mt-3 flex flex-wrap gap-2">
+              <Button type="button" size="sm" variant="outline" disabled={disabled} onClick={onChangeDatabaseNode}>
+                {t("backupAssets.guided.split.changeDatabaseNode")}
+              </Button>
+              <Button type="button" size="sm" variant="outline" disabled={disabled} onClick={onCancelSplit}>
+                {t("backupAssets.guided.split.cancelSplit")}
+              </Button>
+            </div>
+          </InlineAlert>
+        );
+      }
       if (state.error === "preflight_unavailable") {
         return <InlineAlert tone="critical">{t("backupAssets.recovery.preflight.unavailable")}</InlineAlert>;
       }

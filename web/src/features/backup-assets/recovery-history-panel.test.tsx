@@ -244,4 +244,119 @@ describe("RecoveryHistoryPanel", () => {
     );
     writeText.mockRestore();
   });
+
+  it("lists both application and database roles for split restores, keeps legacy rows, and handles ID-only database targets", async () => {
+    serveHistory(() => page([
+      rawItem(1, { database_target_node_id: 12, database_node_name: "edge-west", absolute_destination: "/srv/app/restore-1" }),
+      rawItem(2, { database_target_node_id: 15 }),
+      rawItem(3),
+    ]));
+
+    render(<RecoveryHistoryPanel token="token" refreshMs={0} />);
+
+    const rows = within(await screen.findByRole("list", { name: /Restores|恢复列表/ })).getAllByRole("listitem");
+    expect(rows).toHaveLength(3);
+    expect(within(rows[0]).getByText(/^(App node|应用节点)$/)).toBeInTheDocument();
+    expect(within(rows[0]).getByText("nas-east")).toBeInTheDocument();
+    expect(within(rows[0]).getByText(/^(Database node|数据库节点)$/)).toBeInTheDocument();
+    expect(within(rows[0]).getByText("edge-west")).toBeInTheDocument();
+    expect(within(rows[0]).getByText(/^(App directory|应用目录)$/)).toBeInTheDocument();
+
+    expect(within(rows[1]).getByText(/^(Database node|数据库节点)$/)).toBeInTheDocument();
+    expect(within(rows[1]).getByText(/^(Node #15|节点 #15)$/)).toBeInTheDocument();
+
+    expect(within(rows[2]).getByText(/^(Target|目标)$/)).toBeInTheDocument();
+    expect(within(rows[2]).getByText(/^(Destination|目标目录)$/)).toBeInTheDocument();
+    expect(within(rows[2]).queryByText(/^(Database node|数据库节点)$/)).not.toBeInTheDocument();
+  });
+
+  it("includes archived nodes, disambiguates duplicate names, filters by Y and deduplicates paged results", async () => {
+    const user = userEvent.setup();
+    const nodeUrls: string[] = [];
+    const jobQueries: URLSearchParams[] = [];
+    server.use(
+      http.get(`${API}/nodes`, ({ request }) => {
+        nodeUrls.push(request.url);
+        return ok([
+          { id: 9, name: "shared-host", host: "10.0.0.9", archived: false },
+          { id: 12, name: "shared-host", host: "10.0.0.12", archived: true },
+        ]);
+      }),
+      http.get(`${API}/recovery-jobs`, ({ request }) => {
+        const params = new URL(request.url).searchParams;
+        jobQueries.push(params);
+        if (!params.has("cursor")) {
+          return page([
+            rawItem(1, { node_name: "shared-host", database_target_node_id: 12, database_node_name: "shared-host" }),
+          ], { next_cursor: "page.two" });
+        }
+        return page([
+          rawItem(1, { node_name: "shared-host", database_target_node_id: 12, database_node_name: "shared-host" }),
+          rawItem(2, { target_node_id: 9, node_name: "shared-host", database_target_node_id: 12, database_node_name: "shared-host" }),
+        ]);
+      }),
+    );
+
+    render(<RecoveryHistoryPanel token="token" refreshMs={0} />);
+    const row = within(await screen.findByRole("list", { name: /Restores|恢复列表/ })).getByRole("listitem");
+    expect(nodeUrls[0]).toContain("include_archived=true");
+    expect(within(row).getByText("shared-host (#9)")).toBeInTheDocument();
+    expect(within(row).getByText(/shared-host \(#12\)(（已归档）| \(archived\))/)).toBeInTheDocument();
+
+    const nodeSelect = screen.getByLabelText(/Target node|目标节点/);
+    await waitFor(() => expect(nodeSelect).toBeEnabled());
+    expect(within(nodeSelect).getByRole("option", { name: "shared-host (#9)" })).toBeInTheDocument();
+    expect(within(nodeSelect).getByRole("option", { name: /shared-host \(#12\)(（已归档）| \(archived\))/ })).toBeInTheDocument();
+
+    await user.selectOptions(nodeSelect, "12");
+    await waitFor(() => expect(jobQueries.at(-1)?.get("target_node_id")).toBe("12"));
+    expect(jobQueries.at(-1)?.has("database_target_node_id")).toBe(false);
+
+    await user.click(screen.getByRole("button", { name: /Load more|加载更多/ }));
+    await waitFor(() => expect(screen.getAllByRole("listitem")).toHaveLength(2));
+    const paged = new URLSearchParams(jobQueries.at(-1));
+    expect(paged.get("cursor")).toBe("page.two");
+    expect(paged.get("target_node_id")).toBe("12");
+  });
+
+  it("disambiguates identical X and Y node names even when the node list fails to load", async () => {
+    server.use(
+      http.get(`${API}/nodes`, () => HttpResponse.json({ code: 503, message: "unavailable" }, { status: 503 })),
+      http.get(`${API}/recovery-jobs`, () => page([
+        rawItem(1, { target_node_id: 9, node_name: "twin", database_target_node_id: 12, database_node_name: "twin" }),
+      ])),
+    );
+
+    render(<RecoveryHistoryPanel token="token" refreshMs={0} />);
+    const row = within(await screen.findByRole("list", { name: /Restores|恢复列表/ })).getByRole("listitem");
+    expect(within(row).getByText("twin (#9)")).toBeInTheDocument();
+    expect(within(row).getByText("twin (#12)")).toBeInTheDocument();
+    expect(screen.getByText(/Node list unavailable|无法读取节点列表/)).toBeInTheDocument();
+  });
+
+  it("withdraws success on unknown drift recheck and never turns a canceled row into ready", async () => {
+    serveHistory(() => page([
+      rawItem(1, {
+        state: "succeeded", phase: "succeeded", start_requested: true,
+        guided_readiness: { status: "unknown", checked_at: "2026-12-12T15:50:50Z" },
+      }),
+      rawItem(2, {
+        state: "needs_attention", phase: "failed", start_requested: true, failure_code: "readiness_timeout",
+        guided_readiness: { status: "unknown", checked_at: "2026-12-12T15:51:50Z" },
+      }),
+      rawItem(3, {
+        state: "canceled", phase: "awaiting_files", files_published: true, start_requested: true,
+        guided_readiness: { status: "ready", checked_at: "2026-12-12T15:52:50Z" },
+      }),
+    ]));
+
+    render(<RecoveryHistoryPanel token="token" refreshMs={0} />);
+    const rows = within(await screen.findByRole("list", { name: /Restores|恢复列表/ })).getAllByRole("listitem");
+    expect(within(rows[0]).getByText(/^(Files delivered · app status unconfirmed|文件已交付 · 应用状态未确认)$/)).toBeInTheDocument();
+    expect(rows[0]).toHaveTextContent(new RegExp(`(Rechecked|复查于) ${formatTime("2026-12-12T15:50:50Z")}`));
+    expect(within(rows[1]).getByText(/^(Files delivered · app status unconfirmed|文件已交付 · 应用状态未确认)$/)).toBeInTheDocument();
+    expect(within(rows[1]).queryByText(/timed out|超时/)).not.toBeInTheDocument();
+    expect(within(rows[2]).getByText(/^(Canceled|已取消)$/)).toBeInTheDocument();
+    expect(within(rows[2]).queryByText(/App ready|应用就绪/)).not.toBeInTheDocument();
+  });
 });

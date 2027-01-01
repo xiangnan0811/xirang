@@ -87,7 +87,10 @@ func (f *guidedHandlerFake) DetectGuidedRecoveryLaunch(_ context.Context, actor 
 	f.actor, f.session, f.selection = actor, session, entries
 	return f.detection, f.err
 }
-func (f *guidedHandlerFake) PlanLaunchDigest(_ context.Context, actor content.DeliveryActor, session content.DeliverySession, _ string) (string, error) {
+func (f *guidedHandlerFake) PlanLaunchDigest(_ context.Context, actor content.DeliveryActor, session content.DeliverySession, _ string, clusterOnly bool) (string, error) {
+	if clusterOnly != (f.detection.Method == "postgres_cluster") {
+		return "", backupasset.ErrConflict
+	}
 	f.launchCalls++
 	f.actor, f.session = actor, session
 	if f.launchErr != nil {
@@ -315,6 +318,71 @@ func TestGuidedScanPendingOnlyAppliesToPlanCreation(t *testing.T) {
 	}
 }
 
+func TestGuidedSplitConflictAcrossHTTPBoundaries(t *testing.T) {
+	for _, respond := range []func(*gin.Context, error){respondGuidedRecoveryError, respondBackupRecoveryAuthorizationError, respondBackupRecoveryLifecycleError} {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodPost, "/", nil)
+		respond(c, errors.Join(recovery.ErrSplitTargetUnavailable, errors.New("private registry path")))
+		if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"code":"split_target_unavailable"`) || strings.Contains(w.Body.String(), "private registry") {
+			t.Fatalf("conflict: %d %s", w.Code, w.Body.String())
+		}
+	}
+}
+
+func TestGuidedSplitHTTPRequiresExplicitWholePoint(t *testing.T) {
+	planID := strings.Repeat("a", 32)
+	entry := strings.Repeat("e", 64)
+	service := &guidedHandlerFake{resolved: []string{entry}}
+	operations := &backupRecoveryLifecycleServiceFake{planCreate: recovery.CreatePlanResult{PlanID: planID, State: recovery.PlanStateDraft}, plan: recovery.RecoveryPlanView{SchemaVersion: 1, ID: planID, State: recovery.PlanStateDraft, Revision: "1", DatabaseTargetNodeID: 4, DatabaseAbsoluteDestination: "/data/new"}}
+	router := guidedHandlerRouter(service, operations, "admin")
+	post := func(s string) *httptest.ResponseRecorder {
+		return guidedHandlerRequest(router, http.MethodPost, recovery.GuidedPlanEndpoint, guidedHandlerSource(`,"target_node_id":3,"absolute_destination":"/srv/new","database_target":`+s), false)
+	}
+	valid := `{"target_node_id":4,"absolute_destination":"/data/new"}`
+	for _, bad := range []string{"null", "{}", strings.Replace(valid, "4", "3", 1), strings.Replace(valid, "/data/new", "/data/../old", 1), valid + `,"entry_ids":["` + entry + `"]`, strings.Replace(valid, "}", `,"network":"public"}`, 1)} {
+		if res := post(bad); res.Code != http.StatusBadRequest {
+			t.Fatalf("invalid target %s status=%d", bad, res.Code)
+		}
+	}
+	if len(operations.planCreates) != 0 {
+		t.Fatal("invalid split silently became single destination")
+	}
+	res := post(valid)
+	if res.Code != http.StatusCreated || len(operations.planCreates) != 1 || !strings.Contains(res.Body.String(), `"database_target_node_id":4`) {
+		t.Fatalf("create: %s", res.Body.String())
+	}
+	intent := operations.planCreates[0]
+	if intent.DatabaseTarget == nil || intent.DatabaseTarget.NodeID != 4 || intent.DatabaseTarget.Directory != "/data/new" || intent.TargetNodeID != 3 || len(intent.EntryIDs) != 1 || intent.EntryIDs[0] != entry {
+		t.Fatal("split plan not tied to resolved point")
+	}
+	if _, err := intent.DatabaseTarget.Resolve(context.Background()); !errors.Is(err, recovery.ErrSplitTargetUnavailable) {
+		t.Fatalf("unrecognized application allowed: %v", err)
+	}
+	denied := &guidedCreateErrorFake{backupRecoveryLifecycleServiceFake: operations, err: errors.Join(recovery.ErrSplitTargetUnavailable, errors.New("private overlay token"))}
+	router = guidedHandlerRouter(service, denied, "admin")
+	if res := post(valid); res.Code != http.StatusConflict || !strings.Contains(res.Body.String(), `"code":"split_target_unavailable"`) || strings.Contains(res.Body.String(), "private overlay") {
+		t.Fatalf("unsafe rejection %d %s", res.Code, res.Body.String())
+	}
+}
+
+func TestGuidedSplitDeliveryProjectsIndependentResults(t *testing.T) {
+	jobID := strings.Repeat("c", 32)
+	view := backupruntime.GuidedRecoveryDeliveryView{SchemaVersion: 1, JobID: jobID, Destination: "app", Phase: "failed", FailureCode: "launch_failed", StartRequested: true, FilesPublished: true, DatabaseTargetNodeID: 4, DatabaseAbsoluteDestination: "/data/new", DatabasePhase: "succeeded", DatabaseFilesPublished: new(true), DatabaseConnectionVerified: new(false), DatabaseStatus: "imported", BusinessStatus: "unverified"}
+	service := &guidedHandlerFake{delivery: view}
+	router := guidedHandlerRouter(service, &backupRecoveryLifecycleServiceFake{}, "admin")
+	res := guidedHandlerRequest(router, http.MethodGet, "/api/v1/recovery-jobs/"+jobID+"/delivery", "", false)
+	for _, want := range []string{`"database_phase":"succeeded"`, `"database_files_published":true`, `"database_connection_verified":false`, `"database_status":"imported"`, `"phase":"failed"`} {
+		if res.Code != http.StatusOK || !strings.Contains(res.Body.String(), want) {
+			t.Fatalf("delivery: %s", res.Body.String())
+		}
+	}
+	start := `{"schema_version":1,"expected_plan_revision":"12","preflight_id":"` + strings.Repeat("b", 32) + `","destination":"app","start_after_restore":true,"management":"compose","database_scope":"database","database_target":{"target_node_id":9,"absolute_destination":"/other/db"}}`
+	if res := guidedHandlerRequest(router, http.MethodPost, "/api/v1/recovery-plans/"+strings.Repeat("a", 32)+"/guided-start", start, true); res.Code != http.StatusBadRequest {
+		t.Fatal("start allowed a second destination selection")
+	}
+}
+
 func TestGuidedCreateAcceptsOnlyOneDestination(t *testing.T) {
 	planID, entry := strings.Repeat("a", 32), strings.Repeat("e", 64)
 	service := &guidedHandlerFake{resolved: []string{entry}}
@@ -391,6 +459,66 @@ func TestGuidedIntentAndStartBindTrustedSelectionAndExactRequest(t *testing.T) {
 	response = guidedHandlerRequest(router, http.MethodPost, base+"/guided-intent", filesOnly, false)
 	if response.Code != http.StatusOK || service.launchCalls != before || service.lastRequest.LaunchManifestDigest != "" {
 		t.Fatal("files-only intent used launch authority")
+	}
+}
+
+func TestGuidedLegacyClusterRequiresExplicitImport(t *testing.T) {
+	plan := strings.Repeat("a", 32)
+	digest := strings.Repeat("b", 64)
+	service := &guidedHandlerFake{resolved: []string{strings.Repeat("d", 64)}, launchDigest: digest, detection: backupruntime.GuidedRecoveryLaunchDetection{Status: recoverylaunch.Supported, Method: "postgres_cluster", ManifestDigest: digest}, startResult: recovery.GuidedStartResult{PlanID: plan, JobID: strings.Repeat("c", 32)}}
+	router := guidedHandlerRouter(service, &backupRecoveryLifecycleServiceFake{}, "admin")
+	result := guidedHandlerRequest(router, http.MethodPost, "/api/v1/recovery-plans/guided/launch-options", guidedHandlerSource(""), false)
+	if result.Code != http.StatusOK || !strings.Contains(result.Body.String(), `"method":"postgres_cluster"`) || strings.Contains(result.Body.String(), digest) {
+		t.Fatalf("options: %s", result.Body.String())
+	}
+	base := "/api/v1/recovery-plans/" + plan
+	body := `{"schema_version":1,"expected_plan_revision":"12","preflight_id":"` + strings.Repeat("b", 32) + `","destination":"restore","start_after_restore":false,"database_scope":"cluster"}`
+	for _, endpoint := range []string{"/guided-intent", "/guided-start"} {
+		res := guidedHandlerRequest(router, http.MethodPost, base+endpoint, body, true)
+		if res.Code >= 300 || service.lastRequest.Management != "postgres_cluster" || service.lastRequest.LaunchManifestDigest != digest || service.lastRequest.DatabaseScope != "cluster" {
+			t.Fatalf("%s: %d", endpoint, res.Code)
+		}
+	}
+	for _, invalid := range []string{strings.Replace(body, "false", "true", 1), strings.Replace(body, "cluster", "database", 1), strings.Replace(body, `"cluster"`, `"cluster","management":"compose"`, 1)} {
+		if res := guidedHandlerRequest(router, http.MethodPost, base+"/guided-start", invalid, true); res.Code != http.StatusBadRequest {
+			t.Fatalf("invalid request: %d", res.Code)
+		}
+	}
+	filesOnly := strings.Replace(body, `,"database_scope":"cluster"`, "", 1)
+	if res := guidedHandlerRequest(router, http.MethodPost, base+"/guided-intent", filesOnly, false); res.Code != http.StatusOK || service.lastRequest.DatabaseScope != "" || service.lastRequest.LaunchManifestDigest != "" {
+		t.Fatal("implicit database import")
+	}
+}
+
+func TestGuidedRoleBlockIsSanitized(t *testing.T) {
+	recorder := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(recorder)
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/", nil)
+	respondGuidedRecoveryError(ctx, errors.Join(recovery.ErrGuidedPGRoleBlocked, errors.New("private role detail")))
+	if recorder.Code != http.StatusConflict || !strings.Contains(recorder.Body.String(), `"code":"pg_role_blocked"`) || strings.Contains(recorder.Body.String(), "private role detail") {
+		t.Fatalf("unexpected conflict: %d %s", recorder.Code, recorder.Body.String())
+	}
+}
+
+func TestGuidedDatabaseScopeRequiresExplicitComposeStart(t *testing.T) {
+	planID, preflightID := strings.Repeat("a", 32), strings.Repeat("b", 32)
+	service := &guidedHandlerFake{launchDigest: strings.Repeat("d", 64), startResult: recovery.GuidedStartResult{PlanID: planID, JobID: strings.Repeat("c", 32)}}
+	router := guidedHandlerRouter(service, &backupRecoveryLifecycleServiceFake{}, "admin")
+	base := "/api/v1/recovery-plans/" + planID
+	body := `{"schema_version":1,"expected_plan_revision":"12","preflight_id":"` + preflightID + `","destination":"restore","start_after_restore":true,"management":"compose","database_scope":"database"}`
+	for _, bad := range []string{strings.Replace(body, "true", "false", 1), strings.Replace(body, "compose", "engine", 1), strings.Replace(body, `"database"`, `null`, 1), strings.Replace(body, `"database"`, `"all"`, 1)} {
+		if res := guidedHandlerRequest(router, http.MethodPost, base+"/guided-intent", bad, false); res.Code != http.StatusBadRequest {
+			t.Fatalf("invalid scope status %d", res.Code)
+		}
+	}
+	if service.launchCalls != 0 {
+		t.Fatal("invalid request inspected source")
+	}
+	for _, endpoint := range []string{"/guided-intent", "/guided-start"} {
+		res := guidedHandlerRequest(router, http.MethodPost, base+endpoint, body, true)
+		if res.Code >= 300 || service.lastRequest.DatabaseScope != "database" {
+			t.Fatalf("%s: status %d", endpoint, res.Code)
+		}
 	}
 }
 
@@ -514,6 +642,24 @@ func TestControlledJobLookup(t *testing.T) {
 	response = guidedHandlerRequest(operator, http.MethodGet, path, "", false)
 	if response.Code != http.StatusForbidden || service.controlledCalls != calls {
 		t.Fatalf("operator reached lookup status=%d", response.Code)
+	}
+}
+
+func TestGuidedManagementRequiresConfirmedDatabaseIDs(t *testing.T) {
+	jobID, id := strings.Repeat("a", 32), strings.Repeat("c", 64)
+	service := &guidedHandlerFake{delivery: backupruntime.GuidedRecoveryDeliveryView{SchemaVersion: 1, JobID: jobID, Phase: "failed", FailureCode: "conflict", Destination: "app", FilesPublished: true, DatabaseStatus: "imported", DatabaseContainerIDs: []string{id}}}
+	router := guidedHandlerRouter(service, &backupRecoveryLifecycleServiceFake{}, "admin")
+	read := func() *httptest.ResponseRecorder {
+		return guidedHandlerRequest(router, http.MethodGet, "/api/v1/recovery-jobs/"+jobID+"/delivery", "", false)
+	}
+	if res := read(); res.Code != http.StatusOK || !strings.Contains(res.Body.String(), `"database_container_ids":["`+id+`"]`) {
+		t.Fatalf("missing confirmed instance: %s", res.Body.String())
+	}
+	for _, tc := range []struct{ status, id string }{{"unknown", id}, {"imported", "untrusted-container"}} {
+		service.delivery.DatabaseStatus, service.delivery.DatabaseContainerIDs = tc.status, []string{tc.id}
+		if res := read(); res.Code != http.StatusInternalServerError || strings.Contains(res.Body.String(), tc.id) {
+			t.Fatal("exposed invalid management identity")
+		}
 	}
 }
 

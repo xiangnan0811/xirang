@@ -808,6 +808,13 @@ func (observation *RecoverySourceNamespaceObservation) MaterializeComposedEntrie
 	return observation.observation.MaterializeComposedEntries(ctx, entries)
 }
 
+func (observation *RecoverySourceNamespaceObservation) WithPinnedRecoveryObservation(ctx context.Context) context.Context {
+	if observation == nil || observation.observation == nil {
+		return ctx
+	}
+	return provider.WithPinnedRecoveryObservation(ctx, observation.observation.pinned)
+}
+
 func (observation *RecoverySourceNamespaceObservation) Revalidate(ctx context.Context) error {
 	if observation == nil || observation.observation == nil {
 		return provider.ErrRsyncRestoreUnavailable
@@ -950,7 +957,17 @@ func (observation *recoverySourceNamespaceObservation) MaterializeComposedEntrie
 	if !ok {
 		return nil, provider.ErrRsyncRestoreUnavailable
 	}
-	return source.MaterializeComposedEntries(ctx, entries)
+	result, err := source.MaterializeComposedEntries(ctx, entries)
+	if err != nil {
+		return nil, err
+	}
+	if observation.captured.composedSource {
+		envelope, err := backupsource.DecodeNamespaceEnvelope(observation.captured.namespaceEnvelope)
+		if err != nil || !guidedEntriesMatchNamespace(result, envelope.Evidence) {
+			return nil, ErrRecoverySourceChanged
+		}
+	}
+	return result, nil
 }
 
 func (observation *recoverySourceNamespaceObservation) Revalidate(ctx context.Context) error {

@@ -242,7 +242,7 @@ export function observeWorkspaceCleanup(
   publish: (cleanup: NonNullable<RecoveryJob["workspaceCleanup"]>) => void,
 ) {
   const initial = job.workspaceCleanup;
-  if (!initial || initial.status === "cleaned") return;
+  if (!initial || initial.status === "cleaned" || initial.status === "stopped") return;
   const generation = backupAuthGeneration();
   let timer: number | undefined;
   let request: AbortController | undefined;
@@ -288,7 +288,7 @@ export function observeWorkspaceCleanup(
         product.value.outcome !== job.outcome || !product.value.workspaceCleanup) return stop();
       const cleanup = product.value.workspaceCleanup;
       publish(cleanup);
-      if (cleanup.status === "cleaned") return stop();
+      if (cleanup.status === "cleaned" || cleanup.status === "stopped") return stop();
       nextAt = Math.max(nextAt, nextCheck(cleanup));
     } catch (error) {
       if (error instanceof ApiError && [401, 403, 404].includes(error.status)) stop();
@@ -1454,7 +1454,9 @@ export function useBackupRecovery(options: UseBackupRecoveryOptions) {
     return () => document.removeEventListener("visibilitychange", visibilityChanged);
   }, [clearWork, options.authTransitioning, options.jobId, reconcileJob, routeContextBinding]);
 
-  const cleanupJobId = state.job?.workspaceCleanup && state.job.workspaceCleanup.status !== "cleaned"
+  const cleanupJobId = state.job?.workspaceCleanup &&
+    state.job.workspaceCleanup.status !== "cleaned" &&
+    state.job.workspaceCleanup.status !== "stopped"
     ? state.job.id : null;
   useEffect(() => {
     const job = stateRef.current.job;

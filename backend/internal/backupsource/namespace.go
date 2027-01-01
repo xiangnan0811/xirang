@@ -19,6 +19,8 @@ func (NamespaceEvidence) String() string   { return "NamespaceEvidence{redacted}
 func (NamespaceEvidence) GoString() string { return "NamespaceEvidence{redacted}" }
 
 type NamespaceOperand struct {
+	SourceID      string   `json:"source_id,omitempty"`
+	NodeID        uint     `json:"node_id,omitempty"`
 	Kind          string   `json:"kind"`
 	Path          string   `json:"path"`
 	FilesystemIDs []uint64 `json:"filesystem_ids"`
@@ -48,7 +50,10 @@ func (e NamespaceEvidence) Valid() bool {
 	if e.Operands == nil || len(e.Operands) > 512 {
 		return false
 	}
-	for _, operand := range e.Operands {
+	for i, operand := range e.Operands {
+		if (operand.SourceID == "") != (operand.NodeID == 0) || operand.SourceID != "" && !sourceID.MatchString(operand.SourceID) || i > 0 && (operand.NodeID == 0) != (e.Operands[0].NodeID == 0) {
+			return false
+		}
 		if (operand.Kind != KindFiles && operand.Kind != KindSQLite) || !utf8.ValidString(operand.Path) || len(operand.Path) > 4096 || !strings.HasPrefix(operand.Path, "/") || path.Clean(operand.Path) != operand.Path || strings.ContainsAny(operand.Path, "\x00\r\n") || len(operand.FilesystemIDs) == 0 || len(operand.FilesystemIDs) > 4096 {
 			return false
 		}

@@ -2,8 +2,11 @@ package runtime
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
+	"io"
 	"path"
 	"reflect"
 	"strings"
@@ -13,13 +16,21 @@ import (
 	"xirang/backend/internal/backupasset"
 	"xirang/backend/internal/backupasset/catalog"
 	"xirang/backend/internal/backupasset/content"
+	"xirang/backend/internal/backupasset/provider"
 	"xirang/backend/internal/backupasset/recovery"
 	"xirang/backend/internal/backupasset/recoverylaunch"
+	"xirang/backend/internal/backupasset/recoverytarget"
 	"xirang/backend/internal/model"
 	"xirang/backend/internal/secure"
 
 	"gorm.io/gorm"
 )
+
+// GuidedComposedEntries exposes the already authenticated selection only to
+// recovery's internal eligibility and authorization checks.
+func (e *managedComposedSecurityEvidence) GuidedComposedEntries() []provider.RsyncComposedEntry {
+	return e.entries
+}
 
 type GuidedRecoveryPortView struct {
 	HostPort      uint16 `json:"host_port"`
@@ -43,24 +54,34 @@ type GuidedRecoveryServiceView struct {
 
 // GuidedRecoveryDeliveryView contains only the owner-visible durable outcome.
 type GuidedRecoveryDeliveryView struct {
-	SchemaVersion       int                         `json:"schema_version"`
-	JobID               string                      `json:"job_id"`
-	Phase               string                      `json:"phase"`
-	Destination         string                      `json:"destination"`
-	AbsoluteDestination string                      `json:"absolute_destination,omitempty"`
-	FailureCode         string                      `json:"failure_code,omitempty"`
-	FilesPublished      bool                        `json:"files_published"`
-	StartRequested      bool                        `json:"start_requested"`
-	Progress            *recovery.GuidedProgress    `json:"progress,omitempty"`
-	FinishedAt          *time.Time                  `json:"finished_at,omitempty"`
-	StoppedStage        string                      `json:"stopped_stage,omitempty"`
-	AppStarted          *bool                       `json:"app_started,omitempty"`
-	Management          string                      `json:"management,omitempty"`
-	ProjectName         string                      `json:"project_name,omitempty"`
-	Services            []GuidedRecoveryServiceView `json:"services,omitempty"`
-	LastCheck           *recovery.GuidedLastCheck   `json:"last_check,omitempty"`
-	GuidedReadiness     *recovery.GuidedLastCheck   `json:"guided_readiness,omitempty"`
-	RecheckAvailable    bool                        `json:"recheck_available"`
+	DatabaseTargetNodeID        uint                        `json:"database_target_node_id,omitempty"`
+	DatabaseAbsoluteDestination string                      `json:"database_absolute_destination,omitempty"`
+	DatabasePhase               string                      `json:"database_phase,omitempty"`
+	DatabaseFilesPublished      *bool                       `json:"database_files_published,omitempty"`
+	DatabaseConnectionVerified  *bool                       `json:"database_connection_verified,omitempty"`
+	DatabaseContainerIDs        []string                    `json:"database_container_ids,omitempty"`
+	DatabaseReason              string                      `json:"database_reason,omitempty"`
+	SchemaVersion               int                         `json:"schema_version"`
+	JobID                       string                      `json:"job_id"`
+	Phase                       string                      `json:"phase"`
+	Destination                 string                      `json:"destination"`
+	AbsoluteDestination         string                      `json:"absolute_destination,omitempty"`
+	FailureCode                 string                      `json:"failure_code,omitempty"`
+	FilesPublished              bool                        `json:"files_published"`
+	DatabaseStatus              string                      `json:"database_status"`
+	BusinessStatus              string                      `json:"business_status"`
+	FidelityLimited             bool                        `json:"fidelity_limited"`
+	StartRequested              bool                        `json:"start_requested"`
+	Progress                    *recovery.GuidedProgress    `json:"progress,omitempty"`
+	FinishedAt                  *time.Time                  `json:"finished_at,omitempty"`
+	StoppedStage                string                      `json:"stopped_stage,omitempty"`
+	AppStarted                  *bool                       `json:"app_started,omitempty"`
+	Management                  string                      `json:"management,omitempty"`
+	ProjectName                 string                      `json:"project_name,omitempty"`
+	Services                    []GuidedRecoveryServiceView `json:"services,omitempty"`
+	LastCheck                   *recovery.GuidedLastCheck   `json:"last_check,omitempty"`
+	GuidedReadiness             *recovery.GuidedLastCheck   `json:"guided_readiness,omitempty"`
+	RecheckAvailable            bool                        `json:"recheck_available"`
 }
 
 func (runtime *Runtime) ResolveGuidedWholePointEntryIDs(ctx context.Context, scope catalog.AuthorizationScope, repositoryID, pointID, generationID string) ([]string, error) {
@@ -130,10 +151,112 @@ func loadGuidedPlanSnapshot(ctx context.Context, db *gorm.DB, requesterID uint, 
 	return snapshot, nil
 }
 
+// A historical SQL export is a whole cluster, never an application project.
+// The caller checks the committed point and stored offline proof on both sides.
+func detectGuidedLegacyCluster(ctx context.Context, deps guidedLaunchDependencies, actor content.DeliveryActor, session content.DeliverySession, repositoryID, pointID, generationID string, entryIDs []string, manifestDigest string) (GuidedRecoveryLaunchDetection, error) {
+	unsupported := GuidedRecoveryLaunchDetection{Status: recoverylaunch.Unsupported}
+	request := recovery.SourceSelectionRequest{RepositoryID: repositoryID, RecoveryPointID: pointID, CatalogGenerationID: generationID, MaxItems: deps.maxItems, TargetMode: recovery.TargetModeIsolated}
+	for _, id := range entryIDs {
+		request.AssetRefs = append(request.AssetRefs, backupasset.AssetRef{RecoveryPointID: pointID, EntryID: id})
+	}
+	selection, err := deps.selections.FreezeSelection(ctx, request)
+	if err != nil {
+		return unsupported, guidedLaunchError(ctx, err)
+	}
+	if selection.Validate() != nil || selection.RepositoryID != repositoryID || selection.RecoveryPointID != pointID || selection.CatalogGenerationID != generationID || selection.SourceRevision.Immutable == nil || selection.SourceRevision.Immutable.ManifestDigest != manifestDigest {
+		return unsupported, recovery.ErrRecoverySourceChanged
+	}
+	if len(selection.AssetRefs) != 1 {
+		return unsupported, nil
+	}
+	ref := selection.AssetRefs[0]
+	dump, err := deps.authorize.Authorize(ctx, actor, ref, content.DeliveryPreview)
+	if err != nil {
+		return unsupported, guidedLaunchError(ctx, err)
+	}
+	if !validManagedRecoveryPlanSecurityAsset(selection, ref, dump) || dump.MutableRsync || dump.Size > deps.maxBytes {
+		return unsupported, nil
+	}
+	base := path.Base(dump.Path)
+	if base != ".xirang-postgres.sql" && base != ".xirang-docker-postgres.sql" {
+		return unsupported, nil
+	}
+	if dump.Size == 0 {
+		return unsupported, nil
+	}
+	source, err := deps.source.OpenContentSource(ctx, content.SourceRequest{Ref: dump.Ref, CatalogGenerationID: generationID, ExpectedSource: dump.SourceFingerprint, ExpectedEntry: dump.EntryFingerprint, Mode: content.SourceModeSequential, MaxBytes: dump.Size})
+	if err != nil || source == nil {
+		if source != nil {
+			_ = source.Close()
+		}
+		return unsupported, guidedLaunchError(ctx, err)
+	}
+	stat, caps, reader := source.Stat(), source.Capabilities(), source.Reader()
+	if reader == nil || !caps.Sequential || caps.Provider != backupasset.ProviderRsync || stat.Size != dump.Size || !stat.FingerprintStrong || stat.SourceFingerprint != dump.SourceFingerprint || stat.EntryFingerprint != dump.EntryFingerprint {
+		_ = source.Close()
+		return unsupported, recovery.ErrRecoverySourceChanged
+	}
+	// Stream the whole authenticated object once. Keep only the bounded
+	// sections used by the target's native dump recognizer.
+	hash := sha256.New()
+	stream := io.TeeReader(reader, hash)
+	prefix := make([]byte, min(dump.Size, 4<<20))
+	_, err = io.ReadFull(stream, prefix)
+	tail := prefix[max(0, len(prefix)-1024):]
+	if rest := dump.Size - int64(len(prefix)); err == nil && rest > 0 {
+		last := make([]byte, 1024)
+		if rest < 1024 {
+			copy(last, tail[rest:])
+		} else {
+			_, err = io.CopyN(io.Discard, stream, rest-1024)
+		}
+		if err == nil {
+			_, err = io.ReadFull(stream, last[max(0, 1024-rest):])
+		}
+		tail = last
+	}
+	if err == nil {
+		err = source.Revalidate(ctx)
+	}
+	if err = errors.Join(err, source.Close()); err != nil {
+		return unsupported, guidedLaunchError(ctx, err)
+	}
+	if hex.EncodeToString(hash.Sum(nil)) != dump.EntryFingerprint {
+		return unsupported, recovery.ErrRecoverySourceChanged
+	}
+	if err := deps.session.Validate(ctx, session); err != nil {
+		return unsupported, guidedLaunchError(ctx, err)
+	}
+	if err := deps.authorize.Reauthorize(ctx, actor, dump, content.DeliveryPreview); err != nil {
+		return unsupported, guidedLaunchError(ctx, err)
+	}
+	current, err := deps.selections.FreezeSelection(ctx, request)
+	if err != nil {
+		return unsupported, guidedLaunchError(ctx, err)
+	}
+	if current.Validate() != nil || current.SelectionDigest != selection.SelectionDigest || current.SourceRevisionDigest != selection.SourceRevisionDigest {
+		return unsupported, recovery.ErrRecoverySourceChanged
+	}
+	if recoverytarget.LegacyPGMajor(prefix, tail) == "" {
+		return unsupported, nil
+	}
+	return GuidedRecoveryLaunchDetection{Status: recoverylaunch.Supported, Method: "postgres_cluster", ManifestDigest: dump.EntryFingerprint}, nil
+}
+
 // PlanLaunchDigest is an internal authorization input; it never belongs in a response.
-func (runtime *Runtime) PlanLaunchDigest(ctx context.Context, actor content.DeliveryActor, session content.DeliverySession, planID string) (string, error) {
+func (runtime *Runtime) PlanLaunchDigest(ctx context.Context, actor content.DeliveryActor, session content.DeliverySession, planID string, clusterOnly bool) (string, error) {
 	detection, err := runtime.guidedPlanLaunchDetection(ctx, actor, session, planID)
-	return detection.ManifestDigest, err
+	if err != nil {
+		return "", err
+	}
+	method := recoverylaunch.DockerCompose
+	if clusterOnly {
+		method = "postgres_cluster"
+	}
+	if detection.Method != method {
+		return "", backupasset.ErrConflict
+	}
+	return detection.ManifestDigest, nil
 }
 
 func planLaunchDigest(ctx context.Context, db *gorm.DB, actor content.DeliveryActor, session content.DeliverySession, planID string, maxItems int,
@@ -352,13 +475,17 @@ func guidedDeliveryTerminalProjection(delivery *model.BackupAssetRecoveryDeliver
 			} else if state != recovery.JobStateCanceled || workspacePhase != string(recovery.WorkspacePhaseNone) || delivery.FailureCode != "" {
 				delivery.Phase, delivery.FailureCode = "failed", "unavailable"
 			}
-		case "published":
+		case "failed":
 			if dispatchUnknown {
+				delivery.Phase, delivery.FailureCode = "unknown", "dispatch_unknown"
+			}
+		case "published", "starting":
+			if dispatchUnknown || !receiptKnown || (delivery.Phase == "starting" && delivery.EncryptedExecutionReceipts == "") {
 				delivery.Phase, delivery.FailureCode = "unknown", "dispatch_unknown"
 			} else {
 				delivery.Phase, delivery.FailureCode = "failed", "unavailable"
 			}
-		case "publishing", "starting", "checking":
+		case "publishing", "checking":
 			delivery.Phase, delivery.FailureCode = "unknown", "dispatch_unknown"
 		}
 	}
@@ -496,18 +623,26 @@ func (runtime *Runtime) getGuidedDelivery(ctx context.Context, requesterID uint,
 	var guidedReadiness *recovery.GuidedLastCheck
 	var recheckAvailable bool
 	var dispatchUnknown, receiptKnown bool
-	if plaintext, decryptErr := secure.DecryptIfNeeded(row.ProgressReceipts); decryptErr == nil {
+	plaintext, decryptErr := secure.DecryptIfNeeded(row.ProgressReceipts)
+	if decryptErr == nil {
+		delivery.EncryptedExecutionReceipts = plaintext
+		dispatchUnknown, receiptKnown = recovery.GuidedReceiptDispatchUnknown(*delivery)
+	}
+	guidedDeliveryTerminalProjection(delivery, state, row.WorkspacePhase, dispatchUnknown, receiptKnown)
+	if decryptErr == nil {
 		privateReceipt := *delivery
-		privateReceipt.EncryptedExecutionReceipts = plaintext
+		// Cancellation before any file effect retains the public awaiting_files
+		// phase. Database import, however, is no longer scheduled.
+		if terminal && privateReceipt.Phase == "awaiting_files" {
+			privateReceipt.Phase = "failed"
+		}
 		guidedReadiness = recovery.ProjectGuidedReadiness(state, row.FailureCategory, privateReceipt)
 		if terminal {
 			recheckAvailable = recovery.GuidedRecheckAvailable(privateReceipt)
 		}
 		progress = recovery.GuidedReceiptProgress(privateReceipt)
 		receiptFacts = recovery.GuidedReceiptSummary(privateReceipt)
-		dispatchUnknown, receiptKnown = recovery.GuidedReceiptDispatchUnknown(privateReceipt)
 	}
-	guidedDeliveryTerminalProjection(delivery, state, row.WorkspacePhase, dispatchUnknown, receiptKnown)
 	var live *recovery.GuidedProgress
 	var liveAttemptID string
 	if manager, ok := runtime.recoveryManager.(*managedRecoveryRuntime); ok && manager != nil {
@@ -542,7 +677,16 @@ func (runtime *Runtime) getGuidedDelivery(ctx context.Context, requesterID uint,
 		return runtime.getGuidedDelivery(ctx, requesterID, jobID, false)
 	}
 	view := GuidedRecoveryDeliveryView{SchemaVersion: 1, JobID: delivery.JobID, Phase: delivery.Phase, Destination: delivery.EncryptedDestination, AbsoluteDestination: absoluteDestination, FailureCode: delivery.FailureCode, FilesPublished: delivery.PublishedAt != nil, StartRequested: delivery.LaunchManifestDigest != "", Progress: progress, GuidedReadiness: guidedReadiness, RecheckAvailable: recheckAvailable}
+	view.BusinessStatus, view.DatabaseStatus = "unverified", "unknown"
 	if receiptFacts != nil {
+		view.DatabaseStatus, view.FidelityLimited = receiptFacts.DatabaseStatus, receiptFacts.FidelityLimited
+		view.DatabaseReason = receiptFacts.DatabaseReason
+		view.DatabaseContainerIDs = receiptFacts.DatabaseContainerIDs
+		if receiptFacts.DatabaseTargetNodeID != 0 {
+			view.DatabaseTargetNodeID, view.DatabaseAbsoluteDestination = receiptFacts.DatabaseTargetNodeID, receiptFacts.DatabaseAbsoluteDestination
+			view.DatabasePhase = receiptFacts.DatabasePhase
+			view.DatabaseFilesPublished, view.DatabaseConnectionVerified = &receiptFacts.DatabaseFilesPublished, &receiptFacts.DatabaseConnectionVerified
+		}
 		view.AppStarted, view.LastCheck = receiptFacts.AppStarted, receiptFacts.LastCheck
 		if view.StartRequested {
 			view.Management = receiptFacts.Management

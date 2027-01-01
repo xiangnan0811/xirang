@@ -1,6 +1,7 @@
 import { useTranslation } from "react-i18next";
-import { CheckSquare, MoreHorizontal, Play, Terminal } from "lucide-react";
+import { CheckSquare, MoreHorizontal, Play, RotateCcw, Terminal } from "lucide-react";
 import { Select } from "@/components/ui/select";
+import { RECOVERY_BATCH_MAX_ITEMS } from "@/lib/api/recovery-batch-api";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -43,6 +44,8 @@ export type TasksFiltersProps = {
   onClearSelection: () => void;
   onBatchTrigger: () => void;
   onBatchCommand: () => void;
+  canRecover?: boolean;
+  onBatchRecover?: () => void;
   selectedNodeCount: number;
   hasUnresolvedSelectedTasks: boolean;
 };
@@ -75,6 +78,8 @@ export function TasksFilters({
   onClearSelection,
   onBatchTrigger,
   onBatchCommand,
+  canRecover = false,
+  onBatchRecover,
   selectedNodeCount,
   hasUnresolvedSelectedTasks,
 }: TasksFiltersProps) {
@@ -130,6 +135,22 @@ export function TasksFilters({
                     {t("nodes.batchCommandCount", { count: selectedNodeCount })}
                     {hasUnresolvedSelectedTasks ? (
                       <span className="block text-xs">{t("tasks.batchCommandUnresolvedSelection")}</span>
+                    ) : null}
+                  </span>
+                </DropdownMenuItem>
+              ) : null}
+              {canRecover && onBatchRecover ? (
+                <DropdownMenuItem
+                  disabled={selectedCount === 0 || selectedCount > RECOVERY_BATCH_MAX_ITEMS}
+                  onClick={onBatchRecover}
+                >
+                  <RotateCcw className="mr-2 size-3.5 shrink-0" aria-hidden />
+                  <span className="max-w-64 whitespace-normal">
+                    {t("backupAssets.batch.batchMenuRecover", { count: selectedCount })}
+                    {selectedCount > RECOVERY_BATCH_MAX_ITEMS ? (
+                      <span className="block text-xs">
+                        {t("backupAssets.batch.batchMenuLimit", { max: RECOVERY_BATCH_MAX_ITEMS })}
+                      </span>
                     ) : null}
                   </span>
                 </DropdownMenuItem>

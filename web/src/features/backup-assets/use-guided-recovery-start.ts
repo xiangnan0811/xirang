@@ -4,15 +4,18 @@ import { useAuth } from "@/context/auth-context.hooks";
 import {
   createBackupRecoveryApi,
   generateRecoveryGrantSecret,
+  sameDatabaseTarget,
+  type RecoveryDatabaseTarget,
   type RecoveryPlan,
   type RecoveryPreflight,
   type RecoveryProduct,
 } from "@/lib/api/backup-recovery-api";
 import { ApiError, getAuthSessionGeneration, type SessionExpiryReturn } from "@/lib/api/core";
+import { guidedAbsoluteLeaf, isGuidedAbsoluteDestination } from "@/lib/api/guided-destination";
 import {
   createGuidedRecoveryApi,
-  guidedAbsoluteLeaf,
   readGuidedPreflight,
+  type GuidedDatabaseScope,
   type GuidedIntentInput,
   type GuidedLaunchOptions,
   type GuidedPlanTarget,
@@ -20,7 +23,16 @@ import {
 } from "@/lib/api/guided-recovery-api";
 import { createGuidedLaunchPreviewApi, type GuidedLaunchPreview } from "@/lib/api/guided-launch-preview-api";
 import { STEP_UP_ACTIONS } from "@/lib/api/totp-api";
-import { canCheckCancellation, forgetPlan, pendingPlan, planCreationUncertain, rememberPlan, type PlanRequest } from "./recovery-plan-requests";
+import {
+  canCheckCancellation,
+  forgetPlan,
+  markSplitRefused,
+  matchesPlanTargets,
+  pendingPlan,
+  planCreationUncertain,
+  rememberPlan,
+  type PlanRequest,
+} from "./recovery-plan-requests";
 import type { GuidedResume } from "./plan-receipt";
 import { reconcilePlanReceipt } from "./plan-receipt-read";
 
@@ -44,9 +56,10 @@ export type GuidedLaunchLoad =
   | { status: "idle" }
   | { status: "loading" }
   | { status: "ready"; options: GuidedLaunchOptions }
+  | { status: "empty_recovery_tree" }
   | { status: "error" };
 
-type SettledLaunch = { key: string; load: Extract<GuidedLaunchLoad, { status: "ready" | "error" }> };
+type SettledLaunch = { key: string; load: Extract<GuidedLaunchLoad, { status: "ready" | "empty_recovery_tree" | "error" }> };
 
 /**
  * Asks the server whether this exact source selection can be started automatically. Source-only and
@@ -73,8 +86,14 @@ export function useGuidedLaunchOptions(source: GuidedRecoverySource, enabled: bo
           load: product.status === "available" ? { status: "ready", options: product.value } : { status: "error" },
         });
       },
-      () => {
-        if (live()) setSettled({ key, load: { status: "error" } });
+      (error) => {
+        if (!live()) return;
+        setSettled({
+          key,
+          load: error instanceof ApiError && error.status === 409 && classifyConflict(error) === "empty_recovery_tree"
+            ? { status: "empty_recovery_tree" }
+            : { status: "error" },
+        });
       },
     );
     return () => controller.abort();
@@ -122,18 +141,35 @@ export interface GuidedReview {
    */
   validUntil: number | null;
   preview: GuidedPreviewLoad;
+  clusterOnly?: boolean;
+  /** Present only for a split restore whose database target was confirmed by the server plan and preflight. */
+  databaseTarget?: RecoveryDatabaseTarget;
+  /** Present only for a split restore whose application absolute path was confirmed by the server plan and preflight. */
+  applicationAbsoluteDestination?: string;
 }
 
 /**
- * What the owner may choose. A confirmed port conflict allows no start at all (resolve it and check again, or
- * restore files). Compose needs the preview to have found it. An unknown preview (only read for a launchable
- * source) still allows the existing Engine start as an explicit, flagged choice; no preview at all allows files only.
+ * What the owner may choose. Split restores allow only Compose with database import and start once the preview
+ * confirms Compose without port or architecture issues (never downgrading to Engine or files only). For single-
+ * machine restores, a confirmed port conflict or target architecture mismatch allows no start at all.
  */
 export function guidedFinishOptions(review: GuidedReview): GuidedFinish[] {
   const { preview } = review;
+  if (review.databaseTarget !== undefined) {
+    if (preview.status !== "ready") return [];
+    if (
+      !preview.preview.composeAvailable ||
+      preview.preview.portsAvailable === false ||
+      preview.preview.platformCompatible === false ||
+      preview.preview.applicationPorts === undefined
+    ) {
+      return [];
+    }
+    return ["compose"];
+  }
   switch (preview.status) {
     case "ready":
-      if (preview.preview.portsAvailable === false) return ["files"];
+      if (preview.preview.portsAvailable === false || preview.preview.platformCompatible === false) return ["files"];
       return preview.preview.composeAvailable ? ["compose", "engine", "files"] : ["engine", "files"];
     case "unknown":
     case "loading":
@@ -145,7 +181,8 @@ export function guidedFinishOptions(review: GuidedReview): GuidedFinish[] {
 }
 
 /** Compose where confirmed, else Engine on a clean preview; anything uncertain defaults to files only. */
-export function guidedDefaultFinish(review: GuidedReview): GuidedFinish {
+export function guidedDefaultFinish(review: GuidedReview): GuidedFinish | null {
+  if (review.databaseTarget !== undefined) return guidedFinishOptions(review)[0] ?? null;
   return review.preview.status === "ready" ? guidedFinishOptions(review)[0]! : "files";
 }
 
@@ -162,22 +199,30 @@ export type GuidedStartError =
   /** The recovery point was committed without the source proof guided restore requires; terminal for it. */
   | "source_proof_missing"
   | "guided_scan_failed"
+  | "pg_role_blocked"
   | "target_permission"
   | "target_protected"
+  | "empty_recovery_tree"
   | "selection_limit"
   | "guided_scan_limit"
+  | "split_target_unavailable"
   | BackupSensitiveDenial;
 
 export type GuidedStartState =
   | { status: "idle"; retirement?: "offered" | "checking" | "not_sent" | "unknown" | "retired" }
   /** `review`/`finish`: the confirmed summary while that confirmation is being verified and sent. */
-  | { status: "running"; step: GuidedStartStep; review?: GuidedReview; finish?: GuidedFinish }
+  | { status: "running"; step: GuidedStartStep; review?: GuidedReview; finish?: GuidedFinish; databaseScope?: GuidedDatabaseScope }
   | { status: "blocked"; reasons: GuidedBlockReason[] }
-  | { status: "planning_unknown" }
+  | { status: "planning_unknown"; reason?: "split_target_drift" }
   /** Checked and waiting for the owner's explicit choice; `expired` once the check window has passed. */
   | { status: "review"; review: GuidedReview; expired: boolean }
   /** `retryInSeconds` (rate limited only): Start stays unavailable until it passes, then the state returns to idle. */
-  | { status: "error"; error: GuidedStartError; retryInSeconds?: number }
+  | {
+      status: "error";
+      error: GuidedStartError;
+      retryInSeconds?: number;
+      retirement?: "offered" | "checking" | "not_sent" | "unknown";
+    }
   /**
    * Start was sent but no job is confirmed: `noJobYet` means the last read found none, which still does not
    * prove the Start had no effect. Only ever resolved by reading the guided job; never resent.
@@ -217,8 +262,10 @@ export interface GuidedStartRequest {
   source: GuidedRecoverySource;
   targetNodeId: number;
   target: GuidedStartTarget;
+  /** Optional separate PostgreSQL node and absolute destination; omitted for single-machine recovery. */
+  databaseTarget?: RecoveryDatabaseTarget;
   /** What the source's launch options said; only `supported` reads the launch preview. */
-  launch: "supported" | "unsupported" | "unknown";
+  launch: "supported" | "unsupported" | "unknown" | "postgres_cluster";
 }
 
 /** What the review binds: the exact checked plan revision and preflight, and the destination leaf to send. */
@@ -227,6 +274,7 @@ interface PendingConfirmation {
   planRevision: string;
   preflightId: string;
   destination: string;
+  databaseTarget?: RecoveryDatabaseTarget;
 }
 
 interface PlanCache {
@@ -237,7 +285,7 @@ interface PlanCache {
 }
 
 /** Only an exact closed 409 reason with no parameters gets a specialized message. */
-function classifyConflict(error: ApiError): GuidedStartError {
+export function classifyConflict(error: ApiError): GuidedStartError {
   if (error.httpStatus !== undefined && error.httpStatus !== 409) return "conflict";
   const reason: unknown = (error.detail as { data?: { reason?: unknown } | null } | null | undefined)?.data?.reason;
   if (typeof reason !== "object" || reason === null || Array.isArray(reason)) return "conflict";
@@ -250,9 +298,12 @@ function classifyConflict(error: ApiError): GuidedStartError {
     case "composed_source_namespace_missing":
     case "rsync_source_namespace_missing":
       return "source_proof_missing";
+    case "pg_role_blocked":
     case "guided_scan_limit":
     case "target_permission":
     case "target_protected":
+    case "empty_recovery_tree":
+    case "split_target_unavailable":
       return code;
     case "guided_scan_failed":
       return "guided_scan_failed";
@@ -301,6 +352,19 @@ function isAmbiguous(error: unknown): boolean {
 function startDefinitelyRejected(error: unknown): boolean {
   return error instanceof ApiError &&
     (error.status === 400 || error.status === 401 || error.status === 403 || error.status === 429);
+}
+
+function isSplitTargetUnavailable(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 409 && classifyConflict(error) === "split_target_unavailable";
+}
+
+function splitApplicationPathMatches(
+  planPath: string | undefined,
+  expectedPath: string | undefined,
+  isSplit: boolean,
+): boolean {
+  if (!isSplit) return true;
+  return isGuidedAbsoluteDestination(planPath) && (expectedPath === undefined || planPath === expectedPath);
 }
 
 /**
@@ -366,6 +430,7 @@ export function useGuidedRecoveryStart(source: GuidedRecoverySource, routing: Gu
   const runIdRef = useRef(0);
   const planCacheRef = useRef<PlanCache | null>(null);
   const pendingRef = useRef<PendingConfirmation | null>(null);
+  const splitRefusalRef = useRef<{ planId: string; planRevision: string } | null>(null);
   const routingRef = useRef(routing);
   useEffect(() => {
     routingRef.current = routing;
@@ -384,6 +449,7 @@ export function useGuidedRecoveryStart(source: GuidedRecoverySource, routing: Gu
     runRef.current = null;
     planCacheRef.current = null;
     pendingRef.current = null;
+    splitRefusalRef.current = null;
   }, [identity]);
 
   // A rate-limited request re-enables Start only once the wait has passed; nothing is resent automatically.
@@ -411,13 +477,21 @@ export function useGuidedRecoveryStart(source: GuidedRecoverySource, routing: Gu
     const cache = planCacheRef.current;
     if (cache?.plan?.id === route.planId && cache.receipt) forgetPlan(cache.receipt);
     planCacheRef.current = null;
+    splitRefusalRef.current = null;
     setState({ status: "accepted", ...route });
     routingRef.current.onRouteChange(route);
   }, []);
 
   /** Read-only: which job, if any, the plan's guided Start created. */
-  const lookUp = useCallback(async (planId: string, live: () => boolean, signal: AbortSignal) => {
+  const lookUp = useCallback(async (
+    planId: string,
+    live: () => boolean,
+    signal: AbortSignal,
+    options?: { splitRefusal?: { planId: string; planRevision: string } },
+  ) => {
     if (token === null) return;
+    const splitRefusal = options?.splitRefusal ??
+      (splitRefusalRef.current?.planId === planId ? splitRefusalRef.current : null);
     setState((current) => ({
       status: "unknown", planId, checking: true, noJobYet: current.status === "unknown" && current.noJobYet,
     }));
@@ -429,8 +503,15 @@ export function useGuidedRecoveryStart(source: GuidedRecoverySource, routing: Gu
         return;
       }
       if (product.status === "available") {
+        if (splitRefusal !== null &&
+          planCacheRef.current?.plan?.id === splitRefusal.planId &&
+          planCacheRef.current.plan.revision === splitRefusal.planRevision) {
+          routingRef.current.onDispatchRejected?.(planId);
+          setState({ status: "error", error: "split_target_unavailable", retirement: "offered" });
+          return;
+        }
         setState({ status: "unknown", planId, checking: false, noJobYet: true });
-        routingRef.current.onRouteChange({ planId, jobId: null });
+        if (splitRefusal === null) routingRef.current.onRouteChange({ planId, jobId: null });
         return;
       }
     } catch {
@@ -439,7 +520,7 @@ export function useGuidedRecoveryStart(source: GuidedRecoverySource, routing: Gu
     setState((current) => ({
       status: "unknown", planId, checking: false, noJobYet: current.status === "unknown" && current.noJobYet,
     }));
-    routingRef.current.onRouteChange({ planId, jobId: null });
+    if (splitRefusal === null) routingRef.current.onRouteChange({ planId, jobId: null });
   }, [accept, token]);
 
   /**
@@ -477,8 +558,11 @@ export function useGuidedRecoveryStart(source: GuidedRecoverySource, routing: Gu
 
   /** Read-only up to the review: plans, preflights and previews; never authorizes or starts anything. */
   const check = useCallback(async (request: GuidedStartRequest, resume?: GuidedResume) => {
-    if (runRef.current !== null || state.status === "planning_unknown" || state.status === "unknown" || state.status === "accepted") return;
-    if (state.status === "idle" && (state.retirement === "checking" || state.retirement === "not_sent" || state.retirement === "unknown")) return;
+    if (runRef.current !== null || state.status === "planning_unknown" || state.status === "unknown" || state.status === "accepted" ||
+      (state.status === "error" && state.error === "empty_recovery_tree")) return;
+    if ((state.status === "idle" || state.status === "error") &&
+      (state.retirement === "checking" || state.retirement === "not_sent" || state.retirement === "unknown")) return;
+    if (state.status === "error" && state.retirement === "offered") return;
     pendingRef.current = null;
     const run = openRun();
     if (run === null) return;
@@ -488,7 +572,7 @@ export function useGuidedRecoveryStart(source: GuidedRecoverySource, routing: Gu
 
     try {
       setState({ status: "running", step: "planning" });
-      const { target } = request;
+      const { target, databaseTarget } = request;
       const planTarget: GuidedPlanTarget = target.kind === "root"
         ? { targetRootId: target.rootId }
         : { absoluteDestination: target.absoluteDestination };
@@ -496,20 +580,40 @@ export function useGuidedRecoveryStart(source: GuidedRecoverySource, routing: Gu
       const binding = JSON.stringify([
         guidedSourceKey(request.source), request.targetNodeId,
         target.kind, target.kind === "root" ? target.rootId : target.absoluteDestination,
+        databaseTarget ? [databaseTarget.targetNodeId, databaseTarget.absoluteDestination] : null,
       ]);
+      const expectedAppPath = databaseTarget !== undefined && target.kind === "path"
+        ? target.absoluteDestination
+        : undefined;
       const previous = pendingPlan(Number(userId), "guided", request.source.recoveryPointId);
-      if (previous && (previous.cancelPlanId || (previous !== resume?.request && previous !== planCacheRef.current?.receipt))) {
+      if (previous && (previous.cancelPlanId || previous.splitRefusedPlanId ||
+        (previous !== resume?.request && previous !== planCacheRef.current?.receipt))) {
         setState({ status: "planning_unknown" });
         return;
       }
       let cache = planCacheRef.current;
       if (resume) {
         const { plan, request: original } = resume;
+        const isSplit = plan.databaseTarget !== undefined;
+        const splitAppMatches = !isSplit || (
+          isGuidedAbsoluteDestination(plan.absoluteDestination) &&
+          target.kind === "path" &&
+          target.absoluteDestination === plan.absoluteDestination
+        );
+        const targetMatches = isSplit
+          ? original.direct === true && plan.targetNodeId === request.targetNodeId && splitAppMatches
+          : target.kind === "root" && target.rootId === plan.targetRootId && plan.targetNodeId === request.targetNodeId;
         if (previous !== original || original.owner !== userId || guidedSourceKey(original) !== guidedSourceKey(request.source) ||
           plan.repositoryId !== original.repositoryId || plan.recoveryPointId !== original.recoveryPointId ||
           plan.targetMode !== "isolated" || plan.conflictPolicy !== "fail_on_conflict" ||
-          plan.targetNodeId !== request.targetNodeId || target.kind !== "root" || target.rootId !== plan.targetRootId) {
-          setState({ status: "planning_unknown" });
+          !matchesPlanTargets(original, plan) || !sameDatabaseTarget(plan.databaseTarget, databaseTarget) ||
+          !targetMatches) {
+          setState({
+            status: "planning_unknown",
+            ...(!sameDatabaseTarget(plan.databaseTarget, databaseTarget) || !splitAppMatches
+              ? { reason: "split_target_drift" as const }
+              : {}),
+          });
           return;
         }
         if (cache?.plan?.id !== plan.id) cache = { binding, idempotencyKey: original.key, plan, receipt: original };
@@ -530,10 +634,25 @@ export function useGuidedRecoveryStart(source: GuidedRecoverySource, routing: Gu
         // browser clock cannot establish that a second POST is safe or useful.
         const fresh = await recovery.getPlan(runToken, plan.id, signal);
         if (!live()) return;
-        if (fresh.status !== "available" || fresh.value.id !== plan.id || fresh.value.repositoryId !== plan.repositoryId ||
-          fresh.value.recoveryPointId !== plan.recoveryPointId || fresh.value.targetNodeId !== plan.targetNodeId ||
-          fresh.value.targetRootId !== plan.targetRootId || !["draft", "preflight_ready"].includes(fresh.value.state)) {
+        if (fresh.status !== "available") {
           setState({ status: "planning_unknown" });
+          return;
+        }
+        const splitAppMatches = databaseTarget === undefined
+          ? fresh.value.databaseTarget === undefined
+          : splitApplicationPathMatches(fresh.value.absoluteDestination, expectedAppPath, true) &&
+            (plan.absoluteDestination === undefined || fresh.value.absoluteDestination === plan.absoluteDestination);
+        const splitMatches = sameDatabaseTarget(fresh.value.databaseTarget, plan.databaseTarget) &&
+          sameDatabaseTarget(fresh.value.databaseTarget, databaseTarget) &&
+          splitAppMatches;
+        if (fresh.value.id !== plan.id || fresh.value.repositoryId !== plan.repositoryId ||
+          fresh.value.recoveryPointId !== plan.recoveryPointId || fresh.value.targetNodeId !== plan.targetNodeId ||
+          fresh.value.targetRootId !== plan.targetRootId || !splitMatches ||
+          !["draft", "preflight_ready"].includes(fresh.value.state)) {
+          setState({
+            status: "planning_unknown",
+            ...(!splitMatches ? { reason: "split_target_drift" as const } : {}),
+          });
           return;
         }
         plan = fresh.value;
@@ -546,11 +665,25 @@ export function useGuidedRecoveryStart(source: GuidedRecoverySource, routing: Gu
         }
         if (status.status === "ready") ready = status;
       } else {
-        const planInput = { ...request.source, ...planTarget, targetNodeId: request.targetNodeId,
-          idempotencyKey: cache.idempotencyKey, signal };
+        const planInput = {
+          ...request.source,
+          ...planTarget,
+          targetNodeId: request.targetNodeId,
+          ...(databaseTarget !== undefined ? { databaseTarget } : {}),
+          idempotencyKey: cache.idempotencyKey,
+          signal,
+        };
         let delaySeconds = 0;
         while (true) {
-          const creation = rememberPlan(Number(userId), "guided", planInput.idempotencyKey, request.source, target.kind === "path");
+          const creation = rememberPlan(
+            Number(userId),
+            "guided",
+            planInput.idempotencyKey,
+            request.source,
+            target.kind === "path",
+            databaseTarget,
+            expectedAppPath,
+          );
           let created;
           try {
             created = await guided.createPlan(runToken, planInput);
@@ -565,7 +698,7 @@ export function useGuidedRecoveryStart(source: GuidedRecoverySource, routing: Gu
           }
           if (!live()) return;
           if (created.status === "unavailable") {
-            setState({ status: "planning_unknown" });
+            setState({ status: "planning_unknown", ...(databaseTarget ? { reason: "split_target_drift" as const } : {}) });
             return;
           }
           if (created.status === "available") {
@@ -574,6 +707,15 @@ export function useGuidedRecoveryStart(source: GuidedRecoverySource, routing: Gu
             planCacheRef.current = cache;
             if (plan.state !== "draft") {
               setState({ status: "planning_unknown" });
+              return;
+            }
+            const splitMatches = sameDatabaseTarget(plan.databaseTarget, databaseTarget) &&
+              splitApplicationPathMatches(plan.absoluteDestination, expectedAppPath, databaseTarget !== undefined);
+            if (plan.targetNodeId !== request.targetNodeId || !splitMatches) {
+              setState({
+                status: "planning_unknown",
+                ...(!splitMatches ? { reason: "split_target_drift" as const } : {}),
+              });
               return;
             }
             break;
@@ -598,13 +740,30 @@ export function useGuidedRecoveryStart(source: GuidedRecoverySource, routing: Gu
             return;
           }
           const preflight = product.value;
+          const isSplit = databaseTarget !== undefined || plan.databaseTarget !== undefined;
+          const splitAppMatches = splitApplicationPathMatches(preflight.absoluteDestination, expectedAppPath, isSplit) &&
+            (!isSplit || preflight.absoluteDestination === plan.absoluteDestination);
+          const splitMatches = sameDatabaseTarget(preflight.databaseTarget, plan.databaseTarget) &&
+            sameDatabaseTarget(preflight.databaseTarget, databaseTarget) &&
+            splitAppMatches;
+          if (!splitMatches) {
+            setState({ status: "planning_unknown", reason: "split_target_drift" });
+            return;
+          }
           const block = guidedPreflightBlock(preflight);
           if (block !== null) {
             setState({ status: "blocked", reasons: block });
             return;
           }
-          plan = { ...plan, state: "preflight_ready", revision: preflight.planRevision!,
-            estimatedItems: preflight.impact.estimatedItems, estimatedBytes: preflight.impact.estimatedBytes };
+          plan = {
+            ...plan,
+            state: "preflight_ready",
+            revision: preflight.planRevision!,
+            estimatedItems: preflight.impact.estimatedItems,
+            estimatedBytes: preflight.impact.estimatedBytes,
+            ...(preflight.databaseTarget !== undefined ? { databaseTarget: preflight.databaseTarget } : {}),
+            ...(preflight.absoluteDestination !== undefined ? { absoluteDestination: preflight.absoluteDestination } : {}),
+          };
           planCacheRef.current = { ...cache, plan };
           ready = { preflightId: preflight.preflightId!, validUntil: reviewValidUntil(preflight, Date.now()) };
         } catch (error) {
@@ -613,9 +772,16 @@ export function useGuidedRecoveryStart(source: GuidedRecoverySource, routing: Gu
             setState({ status: "error", error: "preflight_unavailable" });
             return;
           }
-          if (error instanceof ApiError && error.status === 409 && classifyConflict(error) === "conflict") {
-            setState({ status: "planning_unknown" });
-            return;
+          if (error instanceof ApiError && error.status === 409) {
+            const kind = classifyConflict(error);
+            if (kind === "split_target_unavailable") {
+              setState({ status: "error", error: "split_target_unavailable", retirement: "offered" });
+              return;
+            }
+            if (kind === "conflict") {
+              setState({ status: "planning_unknown" });
+              return;
+            }
           }
           throw error;
         }
@@ -632,6 +798,7 @@ export function useGuidedRecoveryStart(source: GuidedRecoverySource, routing: Gu
         planRevision: plan.revision,
         preflightId: ready.preflightId,
         destination,
+        ...(plan.databaseTarget !== undefined ? { databaseTarget: plan.databaseTarget } : {}),
       };
       setState({
         status: "review",
@@ -642,6 +809,11 @@ export function useGuidedRecoveryStart(source: GuidedRecoverySource, routing: Gu
           estimatedBytes: plan.estimatedBytes,
           validUntil: ready.validUntil,
           preview,
+          clusterOnly: request.launch === "postgres_cluster",
+          ...(plan.databaseTarget !== undefined ? { databaseTarget: plan.databaseTarget } : {}),
+          ...(plan.databaseTarget !== undefined && plan.absoluteDestination !== undefined
+            ? { applicationAbsoluteDestination: plan.absoluteDestination }
+            : {}),
         },
       });
     } catch (error) {
@@ -656,9 +828,15 @@ export function useGuidedRecoveryStart(source: GuidedRecoverySource, routing: Gu
     }
   }, [openRun, state, userId]);
 
-  /** Re-reads an unknown launch preview for the current review. Read-only. */
+  /** Re-reads an unknown (or split port-missing) launch preview for the current review. Read-only. */
   const retryPreview = useCallback(async () => {
-    if (state.status !== "review" || state.expired || state.review.preview.status !== "unknown" ||
+    const previewRetryable = state.status === "review" && (
+      state.review.preview.status === "unknown" ||
+      (state.review.databaseTarget !== undefined &&
+        state.review.preview.status === "ready" &&
+        state.review.preview.preview.applicationPorts === undefined)
+    );
+    if (state.status !== "review" || state.expired || !previewRetryable ||
       runRef.current !== null || token === null) return;
     const { planId } = state.review;
     const controller = new AbortController();
@@ -685,11 +863,19 @@ export function useGuidedRecoveryStart(source: GuidedRecoverySource, routing: Gu
    * Sends the reviewed request with the owner's explicit finish. Starting needs a ready preview and Compose needs
    * that preview to have found it; an expired review must be checked again.
    */
-  const confirm = useCallback(async (finish: GuidedFinish, returnFocus?: HTMLElement) => {
+  const confirm = useCallback(async (
+    finish: GuidedFinish,
+    returnFocus?: HTMLElement,
+    databaseScope?: GuidedDatabaseScope,
+  ) => {
     if (runRef.current !== null || state.status !== "review" || state.expired) return;
     const { review } = state;
     const pending = pendingRef.current;
+    const isSplit = review.databaseTarget !== undefined;
     if (pending === null || pending.planId !== review.planId || !guidedFinishOptions(review).includes(finish)) return;
+    if (isSplit && (finish !== "compose" || databaseScope !== "database" || !sameDatabaseTarget(pending.databaseTarget, review.databaseTarget))) {
+      return;
+    }
     if (review.validUntil !== null && Date.now() >= review.validUntil) {
       setState({ ...state, expired: true });
       return;
@@ -700,9 +886,19 @@ export function useGuidedRecoveryStart(source: GuidedRecoverySource, routing: Gu
     const { token: runToken, generation, signal, live } = run;
     const guided = createGuidedRecoveryApi();
     const creation = planCacheRef.current?.receipt;
+    const effectiveDatabaseScope = isSplit
+      ? "database"
+      : finish === "compose" || (review.clusterOnly && finish === "files" && databaseScope === "cluster")
+        ? databaseScope : undefined;
 
     try {
-      setState({ status: "running", step: "verifying", review, finish });
+      setState({
+        status: "running",
+        step: "verifying",
+        review,
+        finish,
+        ...(effectiveDatabaseScope !== undefined ? { databaseScope: effectiveDatabaseScope } : {}),
+      });
       const intentInput: GuidedIntentInput = {
         planId: pending.planId,
         expectedPlanRevision: pending.planRevision,
@@ -710,6 +906,7 @@ export function useGuidedRecoveryStart(source: GuidedRecoverySource, routing: Gu
         destination: pending.destination,
         startAfterRestore: finish !== "files",
         ...(finish === "files" ? {} : { management: finish }),
+        ...(effectiveDatabaseScope !== undefined ? { databaseScope: effectiveDatabaseScope } : {}),
         idempotencyKey: newKey("guided-start"),
       };
       const intent = await guided.requestIntent(runToken, { ...intentInput, signal });
@@ -739,7 +936,13 @@ export function useGuidedRecoveryStart(source: GuidedRecoverySource, routing: Gu
       }
       // The owner persists the opaque plan handle first; if it cannot, nothing is sent.
       const sessionExpiryReturn = routingRef.current.onBeforeDispatch?.(pending.planId);
-      setState({ status: "running", step: "starting", review, finish });
+      setState({
+        status: "running",
+        step: "starting",
+        review,
+        finish,
+        ...(effectiveDatabaseScope !== undefined ? { databaseScope: effectiveDatabaseScope } : {}),
+      });
       // Unsignalled on purpose: once sent, letting the request finish keeps its outcome knowable, even when
       // the owner unmounts meanwhile.
       let receipt: RecoveryProduct<GuidedStartReceipt> | null = null;
@@ -751,6 +954,7 @@ export function useGuidedRecoveryStart(source: GuidedRecoverySource, routing: Gu
       } catch (error) {
         startError = error;
       }
+      const splitRefused = receipt?.status !== "available" && startError !== null && isSplitTargetUnavailable(startError);
       if (receipt?.status !== "available" && startError !== null && startDefinitelyRejected(startError)) {
         routingRef.current.onDispatchRejected?.(pending.planId);
         if (live()) setState(errorState(startError));
@@ -760,15 +964,37 @@ export function useGuidedRecoveryStart(source: GuidedRecoverySource, routing: Gu
       if (!backupSensitiveCurrent(generation)) return;
       // The previous route is restored on definite rejection, so retain the
       // creation handle through that branch, including a rejected step-up.
-      if (creation && (sessionExpiryReturn || receipt?.status === "available")) forgetPlan(creation);
+      // An explicit 409 split_target_unavailable also keeps the handle until a
+      // read-only job lookup settles it, regardless of sessionExpiryReturn.
+      if (creation && !splitRefused && (sessionExpiryReturn || receipt?.status === "available")) {
+        forgetPlan(creation);
+      }
       if (receipt?.status === "available") {
         accept({ planId: receipt.value.planId, jobId: receipt.value.jobId });
+        return;
+      }
+      if (splitRefused) {
+        // Persist the refusal, not a negative lookup. Every reopening must still check the original job.
+        if (creation) markSplitRefused(creation, pending.planId, pending.planRevision);
+        const splitRefusal = { planId: pending.planId, planRevision: pending.planRevision };
+        splitRefusalRef.current = splitRefusal;
+        if (live()) await lookUp(pending.planId, live, signal, { splitRefusal });
+        else routingRef.current.onRouteChange({ planId: pending.planId, jobId: null });
         return;
       }
       if (live()) await lookUp(pending.planId, live, signal);
       else routingRef.current.onRouteChange({ planId: pending.planId, jobId: null });
     } catch (error) {
       if (!live()) return;
+      const kind = classify(error);
+      if (kind === "split_target_unavailable") {
+        setState({
+          status: "error",
+          error: kind,
+          ...(planCacheRef.current?.plan ? { retirement: "offered" as const } : {}),
+        });
+        return;
+      }
       setState(errorState(error));
     } finally {
       run.close();
@@ -803,19 +1029,41 @@ export function useGuidedRecoveryStart(source: GuidedRecoverySource, routing: Gu
   }, [state.status]);
 
   const retireForEdit = useCallback(async (onRetired: () => void) => {
-    if (runRef.current || state.status !== "idle" ||
-      (state.retirement !== "offered" && state.retirement !== "not_sent" && state.retirement !== "unknown")) return;
+    const canRetire =
+      (state.status === "idle" || (state.status === "error" && state.error === "split_target_unavailable")) &&
+      (state.retirement === "offered" || state.retirement === "not_sent" || state.retirement === "unknown");
+    if (runRef.current || !canRetire) return;
     const cache = planCacheRef.current;
     if (!cache?.plan || !cache.receipt || cache.receipt.owner !== userId ||
       pendingPlan(userId, "guided", source.recoveryPointId) !== cache.receipt) return;
     const { plan, receipt } = cache;
+    const keepError = state.status === "error" && state.error === "split_target_unavailable";
     if (!canCheckCancellation(receipt, plan)) return;
     const run = openRun();
     if (!run) return;
     const live = () => run.live() && pendingPlan(userId, "guided", source.recoveryPointId) === receipt;
-    setState({ status: "idle", retirement: "checking" });
+    setState(keepError
+      ? { status: "error", error: "split_target_unavailable", retirement: "checking" }
+      : { status: "idle", retirement: "checking" });
     try {
-      const result = await reconcilePlanReceipt(run.token, receipt, plan.id, run.signal, live, plan);
+      // A rejected split preflight may already have advanced the draft. Never rebase a reviewed plan or a retry.
+      let retirePlan = plan;
+      if (keepError && plan.databaseTarget && plan.state === "draft" && state.retirement === "offered") {
+        const fresh = await createBackupRecoveryApi().getPlan(run.token, plan.id, run.signal);
+        if (!live()) return;
+        if (fresh.status === "available" && fresh.value.id === plan.id &&
+          fresh.value.repositoryId === plan.repositoryId && fresh.value.recoveryPointId === plan.recoveryPointId &&
+          fresh.value.targetNodeId === plan.targetNodeId && fresh.value.targetRootId === plan.targetRootId &&
+          sameDatabaseTarget(fresh.value.databaseTarget, plan.databaseTarget) &&
+          fresh.value.absoluteDestination === plan.absoluteDestination) {
+          retirePlan = fresh.value;
+          planCacheRef.current = { ...cache, plan: retirePlan };
+        } else {
+          setState({ status: "error", error: "split_target_unavailable", retirement: "not_sent" });
+          return;
+        }
+      }
+      const result = await reconcilePlanReceipt(run.token, receipt, plan.id, run.signal, live, retirePlan);
       if (!live()) return;
       if (result?.status === "job") {
         accept({ planId: plan.id, jobId: result.jobId });
@@ -823,6 +1071,7 @@ export function useGuidedRecoveryStart(source: GuidedRecoverySource, routing: Gu
       }
       if (result?.status === "retired") {
         planCacheRef.current = null;
+        splitRefusalRef.current = null;
         forgetPlan(receipt);
         onRetired();
         setState({ status: "idle", retirement: "retired" });
@@ -833,7 +1082,12 @@ export function useGuidedRecoveryStart(source: GuidedRecoverySource, routing: Gu
     } finally {
       run.close();
     }
-    if (live()) setState({ status: "idle", retirement: receipt.cancelPlanId ? "unknown" : "not_sent" });
+    if (live()) {
+      const nextRetirement = receipt.cancelPlanId ? "unknown" : "not_sent";
+      setState(keepError
+        ? { status: "error", error: "split_target_unavailable", retirement: nextRetirement }
+        : { status: "idle", retirement: nextRetirement });
+    }
   }, [accept, openRun, source.recoveryPointId, state, userId]);
 
   /** Clears a settled message after the user edits the request; never interrupts a run or a rate-limit wait. */
@@ -841,7 +1095,8 @@ export function useGuidedRecoveryStart(source: GuidedRecoverySource, routing: Gu
     if (runRef.current !== null) return;
     setState((current) => (
       current.status === "blocked" ||
-      (current.status === "error" && current.retryInSeconds === undefined)
+      (current.status === "error" && current.retryInSeconds === undefined &&
+        current.error !== "empty_recovery_tree" && current.retirement === undefined)
         ? { status: "idle" }
         : current
     ));

@@ -89,6 +89,7 @@ clean: ## Remove build artifacts
 
 swag-init: ## Regenerate OpenAPI docs from handler annotations
 	cd backend && swag init -g cmd/server/main.go -o internal/api/docs --parseDependency
+	python3 -B scripts/sync-swagger-pattern.py
 
 # ── Docker 镜像 ──
 DOCKER_TAG ?= $(VERSION)

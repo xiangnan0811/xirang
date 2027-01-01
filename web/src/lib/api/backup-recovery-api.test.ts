@@ -9,6 +9,7 @@ import {
   mapRecoveryPlanProduct,
   mapRecoveryPreflightProduct,
   mapRecoveryResultPageProduct,
+  sameDatabaseTarget,
 } from "./backup-recovery-api";
 
 vi.mock("./core", async () => {
@@ -149,6 +150,23 @@ describe("backup recovery API boundary", () => {
     }
     expect(mapRecoveryJobProduct({ ...job, target_mode: "in_place" }).status).toBe("unavailable");
     expect(mapRecoveryJobProduct(rawJob({ workspace_cleanup: retry })).status).toBe("unavailable");
+
+    const stopped = { status: "stopped", reason: "workspace_missing" };
+    expect(mapRecoveryJobProduct({ ...job, workspace_cleanup: stopped })).toMatchObject({
+      status: "available", value: { workspaceCleanup: stopped },
+    });
+    for (const invalidStopped of [
+      { ...stopped, retry_at: "2026-08-16T02:00:00Z" },
+      { ...stopped, retry_at: null },
+      { ...stopped, path: "/private" },
+      { status: "stopped", reason: "access" },
+      { status: "stopped", reason: "identity_changed" },
+      { status: "stopped" },
+    ]) {
+      expect(mapRecoveryJobProduct({ ...job, workspace_cleanup: invalidStopped }).status).toBe("unavailable");
+    }
+    expect(mapRecoveryJobProduct({ ...job, target_mode: "in_place", workspace_cleanup: stopped }).status).toBe("unavailable");
+    expect(mapRecoveryJobProduct(rawJob({ workspace_cleanup: stopped })).status).toBe("unavailable");
   });
   beforeEach(() => {
     requestMock.mockReset();
@@ -719,5 +737,304 @@ describe("backup recovery API boundary", () => {
       method: "POST", token: "token", signal,
       body: { schema_version: 1, expected_revision: "11" },
     });
+  });
+});
+
+describe("split database target", () => {
+  const splitTarget = { targetNodeId: 12, absoluteDestination: "/srv/app-db" };
+
+  it("compares database targets strictly as pairs", () => {
+    expect(sameDatabaseTarget(undefined, undefined)).toBe(true);
+    expect(sameDatabaseTarget(splitTarget, undefined)).toBe(false);
+    expect(sameDatabaseTarget(undefined, splitTarget)).toBe(false);
+    expect(sameDatabaseTarget(splitTarget, { ...splitTarget })).toBe(true);
+    expect(sameDatabaseTarget(splitTarget, { ...splitTarget, targetNodeId: 13 })).toBe(false);
+    expect(sameDatabaseTarget(splitTarget, { ...splitTarget, absoluteDestination: "/srv/other-db" })).toBe(false);
+  });
+
+  it("maps valid paired Y fields on isolated fail-on-conflict plans and omits them on single-node plans", () => {
+    const base = {
+      ...rawPlan(),
+      target_mode: "isolated",
+      target_node_id: 4,
+      target_root_id: "guided-abc123",
+      conflict_policy: "fail_on_conflict",
+    };
+    const single = mapRecoveryPlanProduct(base);
+    expect(single.status).toBe("available");
+    expect(single.status === "available" && Object.hasOwn(single.value, "databaseTarget")).toBe(false);
+
+    const split = mapRecoveryPlanProduct({
+      ...base,
+      absolute_destination: "/srv/app",
+      database_target_node_id: 12,
+      database_absolute_destination: "/srv/app-db",
+    });
+    expect(split).toEqual({
+      status: "available",
+      value: expect.objectContaining({
+        targetNodeId: 4,
+        absoluteDestination: "/srv/app",
+        databaseTarget: splitTarget,
+      }),
+    });
+    expect(single.status === "available" && Object.hasOwn(single.value, "absoluteDestination")).toBe(false);
+  });
+
+  it.each([
+    ["only database_target_node_id", { database_target_node_id: 12 }],
+    ["only database_absolute_destination", { database_absolute_destination: "/srv/app-db" }],
+    ["missing application absolute_destination", { database_target_node_id: 12, database_absolute_destination: "/srv/app-db" }],
+    ["malformed application absolute_destination", { absolute_destination: "srv/app", database_target_node_id: 12, database_absolute_destination: "/srv/app-db" }],
+    ["null application absolute_destination", { absolute_destination: null, database_target_node_id: 12, database_absolute_destination: "/srv/app-db" }],
+    ["single-node plan leaking absolute_destination", { absolute_destination: "/srv/app" }],
+    ["same node as application", { absolute_destination: "/srv/app", database_target_node_id: 4, database_absolute_destination: "/srv/app-db" }],
+    ["zero database node id", { absolute_destination: "/srv/app", database_target_node_id: 0, database_absolute_destination: "/srv/app-db" }],
+    ["negative database node id", { absolute_destination: "/srv/app", database_target_node_id: -2, database_absolute_destination: "/srv/app-db" }],
+    ["string database node id", { absolute_destination: "/srv/app", database_target_node_id: "12", database_absolute_destination: "/srv/app-db" }],
+    ["null database_target_node_id", { absolute_destination: "/srv/app", database_target_node_id: null, database_absolute_destination: "/srv/app-db" }],
+    ["relative database path", { absolute_destination: "/srv/app", database_target_node_id: 12, database_absolute_destination: "srv/app-db" }],
+    ["trailing slash database path", { absolute_destination: "/srv/app", database_target_node_id: 12, database_absolute_destination: "/srv/app-db/" }],
+    ["reserved workspace database path", { absolute_destination: "/srv/app", database_target_node_id: 12, database_absolute_destination: "/srv/.xirang-guided-jobs/db" }],
+    ["in-place split plan", { target_mode: "in_place", absolute_destination: "/srv/app", database_target_node_id: 12, database_absolute_destination: "/srv/app-db" }],
+    ["overwrite split plan", { conflict_policy: "overwrite_selected", absolute_destination: "/srv/app", database_target_node_id: 12, database_absolute_destination: "/srv/app-db" }],
+  ])("rejects plan with %s", (_label, overrides) => {
+    const base = {
+      ...rawPlan(),
+      target_mode: "isolated",
+      target_node_id: 4,
+      target_root_id: "guided-abc123",
+      conflict_policy: "fail_on_conflict",
+      ...overrides,
+    };
+    expect(mapRecoveryPlanProduct(base)).toEqual({ status: "unavailable", reason: "invalid_product" });
+  });
+
+  it("maps valid paired Y fields on persisted and unpersisted preflights and rejects half-pairs or invalid policies", () => {
+    const base = {
+      ...rawPreflight(),
+      target_mode: "isolated",
+      conflict_policy: "fail_on_conflict",
+    };
+    const single = mapRecoveryPreflightProduct(base);
+    expect(single.status).toBe("available");
+    expect(single.status === "available" && Object.hasOwn(single.value, "databaseTarget")).toBe(false);
+
+    const persistedSplit = mapRecoveryPreflightProduct({
+      ...base,
+      absolute_destination: "/srv/app",
+      database_target_node_id: 12,
+      database_absolute_destination: "/srv/app-db",
+    });
+    expect(persistedSplit).toEqual({
+      status: "available",
+      value: expect.objectContaining({
+        persisted: true,
+        absoluteDestination: "/srv/app",
+        databaseTarget: splitTarget,
+      }),
+    });
+    expect(single.status === "available" && Object.hasOwn(single.value, "absoluteDestination")).toBe(false);
+
+    const unpersistedSplit = mapRecoveryPreflightProduct({
+      schema_version: 1,
+      plan_id: planId,
+      persisted: false,
+      eligible: false,
+      preferred: false,
+      reasons: ["node_offline"],
+      impact: base.impact,
+      security: base.security,
+      absolute_destination: "/srv/app",
+      database_target_node_id: 12,
+      database_absolute_destination: "/srv/app-db",
+    });
+    expect(unpersistedSplit).toEqual({
+      status: "available",
+      value: expect.objectContaining({
+        persisted: false,
+        absoluteDestination: "/srv/app",
+        databaseTarget: splitTarget,
+      }),
+    });
+
+    for (const invalid of [
+      { ...base, database_target_node_id: 12 },
+      { ...base, database_absolute_destination: "/srv/app-db" },
+      { ...base, database_target_node_id: 12, database_absolute_destination: "/srv/app-db" },
+      { ...base, absolute_destination: "srv/app", database_target_node_id: 12, database_absolute_destination: "/srv/app-db" },
+      { ...base, absolute_destination: "/srv/app" },
+      { ...base, absolute_destination: "/srv/app", database_target_node_id: 0, database_absolute_destination: "/srv/app-db" },
+      { ...base, absolute_destination: "/srv/app", database_target_node_id: 12, database_absolute_destination: "/db" },
+      { ...rawPreflight(), absolute_destination: "/srv/app", database_target_node_id: 12, database_absolute_destination: "/srv/app-db" },
+      {
+        schema_version: 1,
+        plan_id: planId,
+        persisted: false,
+        eligible: false,
+        preferred: false,
+        reasons: ["node_offline"],
+        impact: base.impact,
+        security: base.security,
+        database_target_node_id: 12,
+      },
+      {
+        schema_version: 1,
+        plan_id: planId,
+        persisted: false,
+        eligible: false,
+        preferred: false,
+        reasons: ["node_offline"],
+        impact: base.impact,
+        security: base.security,
+        database_target_node_id: 12,
+        database_absolute_destination: "/srv/app-db",
+      },
+      {
+        schema_version: 1,
+        plan_id: planId,
+        persisted: false,
+        eligible: false,
+        preferred: false,
+        reasons: ["node_offline"],
+        impact: base.impact,
+        security: base.security,
+        absolute_destination: "/srv/app",
+      },
+    ]) {
+      expect(mapRecoveryPreflightProduct(invalid)).toEqual({ status: "unavailable", reason: "invalid_product" });
+    }
+  });
+});
+
+describe("split transfer progress and item placement", () => {
+  const itemPage = (item: Record<string, unknown>) => ({
+    schema_version: 1,
+    job_id: jobId,
+    page: 1,
+    page_size: 25,
+    total: 1,
+    items: [{
+      id: "d".repeat(32), ordinal: 0, operation: "create", outcome: "succeeded",
+      estimated_bytes: 1024, bytes_written: 1024, verified_size: 1024,
+      created_at: "2026-08-16T01:05:00Z", updated_at: "2026-08-16T01:08:00Z",
+      ...item,
+    }],
+  });
+
+  it("maps source_only succeeded items with zero bytes_written and full verified_size", () => {
+    expect(mapRecoveryJobItemPageProduct(itemPage({
+      placement: "source_only", bytes_written: 0, verified_size: 1024,
+    }))).toMatchObject({
+      status: "available",
+      value: {
+        items: [{ placement: "source_only", bytesWritten: 0, verifiedSize: 1024, estimatedBytes: 1024 }],
+      },
+    });
+  });
+
+  it.each(["application", "database", "both"] as const)(
+    "keeps strict single-copy byte checks for placement=%s",
+    (placement) => {
+      expect(mapRecoveryJobItemPageProduct(itemPage({ placement }))).toMatchObject({
+        status: "available",
+        value: { items: [{ placement, bytesWritten: 1024, verifiedSize: 1024 }] },
+      });
+      expect(mapRecoveryJobItemPageProduct(itemPage({
+        placement, bytes_written: 0, verified_size: 1024,
+      }))).toEqual({ status: "unavailable", reason: "invalid_product" });
+    },
+  );
+
+  it("omits placement on legacy single-node items and rejects invalid placement or source_only mismatch", () => {
+    const legacy = mapRecoveryJobItemPageProduct(itemPage({}));
+    expect(legacy.status).toBe("available");
+    expect(legacy.status === "available" && Object.hasOwn(legacy.value.items[0]!, "placement")).toBe(false);
+
+    for (const bad of [
+      { placement: "source_only", bytes_written: 1024, verified_size: 1024 },
+      { placement: "source_only", bytes_written: 0, verified_size: 512 },
+      { placement: "unknown" },
+      { placement: null },
+      { bytes_written: 0, verified_size: 1024 },
+    ]) {
+      expect(mapRecoveryJobItemPageProduct(itemPage(bad))).toEqual({
+        status: "unavailable", reason: "invalid_product",
+      });
+    }
+  });
+
+  it("maps paired transfer progress counters while preserving zero and omitting them on single-node jobs", () => {
+    const legacy = mapRecoveryJobProduct(rawJob({ delete_checkpoint: undefined, target_mode: "isolated" }));
+    expect(legacy.status).toBe("available");
+    if (legacy.status === "available") {
+      expect(Object.hasOwn(legacy.value.progress, "transferTotalBytes")).toBe(false);
+      expect(Object.hasOwn(legacy.value.progress, "transferConfirmedBytes")).toBe(false);
+    }
+
+    const zero = mapRecoveryJobProduct(rawJob({
+      delete_checkpoint: undefined,
+      target_mode: "isolated",
+      progress: {
+        total_items: 5, completed_items: 0, succeeded_items: 0, skipped_items: 0, failed_items: 0,
+        bytes_written: 0, transfer_total_bytes: 0, transfer_confirmed_bytes: 0,
+      },
+    }));
+    expect(zero).toMatchObject({
+      status: "available",
+      value: { progress: { transferTotalBytes: 0, transferConfirmedBytes: 0 } },
+    });
+
+    const dualCopy = mapRecoveryJobProduct(rawJob({
+      delete_checkpoint: undefined,
+      target_mode: "isolated",
+      estimated_bytes: 4096,
+      progress: {
+        total_items: 5, completed_items: 1, succeeded_items: 1, skipped_items: 0, failed_items: 0,
+        bytes_written: 0, transfer_total_bytes: 8192, transfer_confirmed_bytes: 4096,
+      },
+    }));
+    expect(dualCopy).toMatchObject({
+      status: "available",
+      value: { progress: { bytesWritten: 0, transferTotalBytes: 8192, transferConfirmedBytes: 4096 } },
+    });
+
+    for (const invalidProgress of [
+      { transfer_total_bytes: 100 },
+      { transfer_confirmed_bytes: 0 },
+      { transfer_total_bytes: 100, transfer_confirmed_bytes: 101 },
+      { transfer_total_bytes: -1, transfer_confirmed_bytes: 0 },
+      { transfer_total_bytes: 100, transfer_confirmed_bytes: null },
+    ]) {
+      expect(mapRecoveryJobProduct(rawJob({
+        delete_checkpoint: undefined,
+        target_mode: "isolated",
+        progress: {
+          total_items: 5, completed_items: 1, succeeded_items: 1, skipped_items: 0, failed_items: 0,
+          bytes_written: 0, ...invalidProgress,
+        },
+      }))).toEqual({ status: "unavailable", reason: "invalid_product" });
+    }
+
+    expect(mapRecoveryJobProduct(rawJob({
+      state: "queued",
+      delete_checkpoint: undefined,
+      target_mode: "isolated",
+      progress: {
+        total_items: 5, completed_items: 0, succeeded_items: 0, skipped_items: 0, failed_items: 0,
+        bytes_written: 0, transfer_total_bytes: 8192, transfer_confirmed_bytes: 1,
+      },
+    }))).toEqual({ status: "unavailable", reason: "invalid_product" });
+
+    expect(mapRecoveryJobProduct(rawJob({
+      state: "failed",
+      failure_category: "pre_write_failed",
+      delete_checkpoint: undefined,
+      target_mode: "isolated",
+      progress: {
+        total_items: 5, completed_items: 0, succeeded_items: 0, skipped_items: 0, failed_items: 0,
+        bytes_written: 0, transfer_total_bytes: 8192, transfer_confirmed_bytes: 1,
+      },
+    }))).toEqual({ status: "unavailable", reason: "invalid_product" });
   });
 });

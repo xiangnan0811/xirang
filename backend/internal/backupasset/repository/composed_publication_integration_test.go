@@ -22,6 +22,11 @@ import (
 )
 
 func TestComposedTaskPublishesSeparateHistoricalTrees(t *testing.T) {
+	t.Run("v1", func(t *testing.T) { testComposedHistoricalTrees(t, 1) })
+	t.Run("v2", func(t *testing.T) { testComposedHistoricalTrees(t, 2) })
+}
+
+func testComposedHistoricalTrees(t *testing.T, version int) {
 	if _, err := exec.LookPath("rsync"); err != nil {
 		t.Skip("rsync not installed")
 	}
@@ -39,10 +44,29 @@ func TestComposedTaskPublishesSeparateHistoricalTrees(t *testing.T) {
 	}
 	write(first, "first")
 	write(second, "second")
-	sources, err := backupsource.Encode(backupsource.Config{Version: 1, Sources: []backupsource.Source{
+	cfg := backupsource.Config{Version: version, Sources: []backupsource.Source{
 		{ID: "first", Kind: backupsource.KindFiles, Path: first, Output: "alpha"},
 		{ID: "second", Kind: backupsource.KindFiles, Path: second, Output: "beta"},
-	}})
+	}}
+	if version == 2 {
+		if err := db.AutoMigrate(&task.RecoveryFollowup{}); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Exec(`CREATE TABLE IF NOT EXISTS task_backup_source_nodes (task_id INTEGER NOT NULL, node_id INTEGER NOT NULL, PRIMARY KEY(task_id,node_id))`).Error; err != nil {
+			t.Fatal(err)
+		}
+		other := model.Node{Name: "additional source", BackupDir: "second-source"}
+		if err := db.Create(&other).Error; err != nil {
+			t.Fatal(err)
+		}
+		cfg.Sources[0].NodeID, cfg.Sources[1].NodeID = configured.NodeID, other.ID
+		for _, src := range cfg.Sources {
+			if err := db.Exec("INSERT INTO task_backup_source_nodes(task_id,node_id) VALUES (?,?)", configured.ID, src.NodeID).Error; err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	sources, err := backupsource.Encode(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,8 +175,16 @@ func TestComposedTaskPublishesSeparateHistoricalTrees(t *testing.T) {
 	}
 	payload, err := os.ReadFile(filepath.Join(older, backupsource.InventoryPath))
 	var inventory backupsource.Inventory
-	if err != nil || json.Unmarshal(payload, &inventory) != nil || inventory.Version != 1 || len(inventory.Sources) != 2 {
+	if err != nil || json.Unmarshal(payload, &inventory) != nil || inventory.Version != version || len(inventory.Sources) != 2 {
 		t.Fatalf("point lacks its verified source layout: %v", err)
+	}
+	if version == 2 {
+		for _, item := range inventory.Sources {
+			if item.StartedAt == nil || item.CapturedAt.Before(*item.StartedAt) || len(item.Fidelity) != 2 {
+				t.Fatal("missing source window or file metadata")
+			}
+		}
+		checkPublishedSourceOwnership(t, db, setup, configured.ID, cfg.Sources[0].NodeID, cfg.Sources[1].NodeID)
 	}
 }
 

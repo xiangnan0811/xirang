@@ -1,9 +1,9 @@
 # Retained bases and complete APK inputs are pinned by deploy/build-inputs/lock.json.
-FROM docker.io/linnea7171/xirang@sha256:31a232f998a66e6cb2e53bb4d7d1b12ed7cd6f0417cf970711914dfadd5c1da0 AS cgo-builder-inputs
-FROM docker.io/linnea7171/xirang@sha256:4473637b8ea288a34213d7788a43b55a436e4de9d7b56b40235ca8008a75cb1e AS clamav-builder-inputs
-FROM docker.io/linnea7171/xirang@sha256:fee39ec2092a2d16d11331d384d1e877bce3f8d6f023e0a1c1b5edab8a3f64ec AS supercronic-builder-inputs
-FROM docker.io/linnea7171/xirang@sha256:6bcc6ce7ee7b3b201f836725b0dbe37135c6775237aa8da645cb7411603626bb AS core-runtime-inputs
-FROM docker.io/linnea7171/xirang@sha256:fb4e24fd9e0b336389cd86ae7cbfa2d68e3bee281f86254e9d52516b7e9e0b41 AS worker-runtime-inputs
+FROM docker.io/linnea7171/xirang@sha256:2640fc60e3a8eda19c63112a8403cea39c99a3e010ebde403e2bd0f21cbdbca0 AS cgo-builder-inputs
+FROM docker.io/linnea7171/xirang@sha256:05e51d66a9087c27fbef887ccbdb87081cacc1ee0f7ea0ea899c28cfae64f72c AS clamav-builder-inputs
+FROM docker.io/linnea7171/xirang@sha256:dbf5781fcdb41cdd62cfd69cafcc78c09ef75b1e2cdc6ff24143a0bbef4bd0af AS supercronic-builder-inputs
+FROM docker.io/linnea7171/xirang@sha256:6524278cb660304ac257b9f4aa186a050c8aa4f24a9e9980863efb48b2494362 AS core-runtime-inputs
+FROM docker.io/linnea7171/xirang@sha256:d2784f01e0e9e16f54036d17da11331c9092c44b6e228d3283b3509a948325e3 AS worker-runtime-inputs
 
 # The signed CVD archives are architecture-independent. Only the archive
 # files are consumed from this vendor image, including on arm64 builds. CI and
@@ -162,7 +162,7 @@ RUN --network=none --mount=from=core-runtime-inputs,source=/inputs,target=/build
       pcre2=10.49-r0 \
       postgresql18-client=18.7-r0 \
       rsync=3.5.2-r1 \
-      sqlite=3.54.1-r1 \
+      sqlite=3.54.1-r2 \
       ssl_client=1.37.0-r34 \
       tiff=4.7.2-r0 \
       tzdata=2026f-r0 \

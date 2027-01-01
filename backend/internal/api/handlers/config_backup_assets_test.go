@@ -88,6 +88,9 @@ func migrateConfigAssetGraphDB(t *testing.T, db *gorm.DB) {
 
 func migrateAutoLinkGrants(t *testing.T, db *gorm.DB) {
 	t.Helper()
+	if err := db.Exec("CREATE TABLE IF NOT EXISTS task_backup_source_nodes (task_id BIGINT NOT NULL, node_id BIGINT NOT NULL, PRIMARY KEY (task_id, node_id))").Error; err != nil {
+		t.Fatalf("migrate source node references: %v", err)
+	}
 	if err := db.Exec("CREATE TABLE IF NOT EXISTS backup_asset_auto_links (task_id BIGINT PRIMARY KEY, fingerprint VARCHAR(64) NOT NULL, actor_id BIGINT NOT NULL, target_identity TEXT NOT NULL DEFAULT '')").Error; err != nil {
 		t.Fatalf("migrate auto-link grants: %v", err)
 	}
@@ -597,7 +600,7 @@ func TestConfigImportV2DisconnectedBindingsZeroProviderCalls(t *testing.T) {
 
 func TestConfigImportV1Compatibility(t *testing.T) {
 	target := openConfigHandlerTestDB(t)
-	if err := target.AutoMigrate(&model.Node{}, &model.Policy{}, &model.Task{}, &model.SystemSetting{}, &model.SSHKey{}, &model.BackupRepository{}); err != nil {
+	if err := target.AutoMigrate(&model.Node{}, &model.Policy{}, &model.Task{}, &model.TaskBackupSourceNode{}, &model.SystemSetting{}, &model.SSHKey{}, &model.BackupRepository{}); err != nil {
 		t.Fatalf("migrate v1 target: %v", err)
 	}
 	body := `{"version":"1.0","exported_at":"2026-03-24T00:00:00Z","data":{"nodes":[{"name":"v1-node","host":"10.0.0.1","port":22,"username":"root","auth_type":"key"}]}}`

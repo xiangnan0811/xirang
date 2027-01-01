@@ -329,7 +329,16 @@ func (h *AppCredentialHandler) Create(c *gin.Context) {
 		Description: strings.TrimSpace(req.Description),
 		Config:      buildConfigJSON(req),
 	}
-	if err := h.db.Create(&item).Error; err != nil {
+	// A new credential can make a pending recovery's target ambiguous.
+	// Use the same automation guard as update, delete and schedule transfer.
+	db := h.db.WithContext(c.Request.Context())
+	var err error
+	if item.Type == "docker-postgres" {
+		err = referenceWriteTransaction(db, func(tx *gorm.DB) error { return tx.Create(&item).Error })
+	} else {
+		err = db.Create(&item).Error
+	}
+	if err != nil {
 		respondInternalError(c, err)
 		return
 	}

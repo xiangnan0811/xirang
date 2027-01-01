@@ -9,7 +9,7 @@ import type { RecoveryPlan } from "@/lib/api/backup-recovery-api";
 import { getAuthSessionGeneration } from "@/lib/api/core";
 import { readReceipt, type Receipt } from "./plan-receipt-read";
 import { defaultBackupAssetsRouteState, serializeBackupAssetsRoute } from "./backup-assets-route-state";
-import { canCheckCancellation, forgetPlan, pendingPlan, useCancellationRefusal, usePendingPlan, type PlanRequest } from "./recovery-plan-requests";
+import { canCheckCancellation, forgetPlan, matchesSplitRefusal, pendingPlan, useCancellationRefusal, usePendingPlan, type PlanRequest } from "./recovery-plan-requests";
 
 export interface GuidedResume {
   request: PlanRequest;
@@ -86,17 +86,23 @@ export function PlanReceipt({ item, onResume, onRetired }: {
     }));
     forgetPlan(item);
   };
-  const stopped = receipt?.status === "expired" || receipt?.status === "blocked";
+  const splitRefused = receipt?.status === "resume" && matchesSplitRefusal(item, receipt.plan);
+  const stopped = receipt?.status === "expired" || receipt?.status === "blocked" || splitRefused;
   // A draft plan can only go on where its restore form can open; elsewhere it can still be looked up or dropped.
-  const continuable = receipt?.status !== "resume" || onResume !== undefined;
+  const continuable = !splitRefused && (receipt?.status !== "resume" || onResume !== undefined);
   return (
     <div className="grid min-w-0 gap-2">
-      <InlineAlert className="[overflow-wrap:anywhere]" tone={receipt && !stopped ? "info" : "warning"}>
+      <InlineAlert
+        className="[overflow-wrap:anywhere]"
+        tone={receipt && !stopped ? "info" : splitRefused ? "critical" : "warning"}
+        title={splitRefused ? t("backupAssets.guided.split.rejectedTitle") : undefined}
+      >
         {receipt === undefined ? t("backupAssets.recovery.receipt.checking") : receipt === null
           ? t(retry ? "backupAssets.recovery.receipt.retireNotSent" : item.cancelPlanId
-            ? "backupAssets.recovery.receipt.retireUnknown" : "backupAssets.recovery.planningUnknown.body") : stopped
-            ? t(receipt.status === "blocked" ? "backupAssets.recovery.receipt.blocked" : "backupAssets.recovery.receipt.expired")
-            : t("backupAssets.recovery.receipt.found", { id: receipt.plan.id })}
+            ? "backupAssets.recovery.receipt.retireUnknown" : "backupAssets.recovery.planningUnknown.body")
+          : splitRefused ? t("backupAssets.guided.split.rejectedBody")
+          : stopped ? t(receipt.status === "blocked" ? "backupAssets.recovery.receipt.blocked" : "backupAssets.recovery.receipt.expired")
+          : t("backupAssets.recovery.receipt.found", { id: receipt.plan.id })}
       </InlineAlert>
       {!stopped && !retry && continuable ? <Button type="button" variant="outline" disabled={receipt === undefined}
         onClick={receipt ? resume : () => run.current?.()}>

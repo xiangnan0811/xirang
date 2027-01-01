@@ -139,7 +139,9 @@ func parseSandboxInvocationWithResolver(args []string, environment sandboxEnviro
 	height := flags.Int("height", 0, "")
 	quality := flags.Int("quality", 0, "")
 	language := flags.String("language", "", "")
-	if err := flags.Parse(args); err != nil || flags.NArg() != 0 {
+	managedImage := flags.Bool("managed-image", false, "")
+	if err := flags.Parse(args); err != nil || flags.NArg() != 0 ||
+		*managedImage && (*executableID != "clamscan" || *profile != "clam_scan_v1") {
 		return sandboxInvocation{}, errSandboxContract
 	}
 	invocation := sandboxInvocation{Profile: *profile}
@@ -235,12 +237,18 @@ func parseSandboxInvocationWithResolver(args []string, environment sandboxEnviro
 		if environment.InputPath == "/proc/self/fd/3" {
 			inputArgument = environment.InputPath
 		}
+		// ClamAV counts the exported tar, its layers and unpacked files
+		// cumulatively. The input and each individual file stay capped at 1 GiB.
+		maxScan := "--max-scansize=1073741824"
+		if *managedImage {
+			maxScan = "--max-scansize=2147483648"
+		}
 		invocation.Args = []string{
 			"--no-summary",
 			"--stdout",
 			"--infected",
 			"--max-filesize=1073741824",
-			"--max-scansize=1073741824",
+			maxScan,
 			"--max-files=100000",
 			"--max-recursion=16",
 			"--alert-exceeds-max=yes",

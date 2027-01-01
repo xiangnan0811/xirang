@@ -18,6 +18,9 @@ func ComputeWorkKey(value WorkDescriptorV1) (string, error) {
 	if err := ValidateWorkDescriptorV1(value); err != nil {
 		return "", err
 	}
+	if err := validateFinalScanDescriptor(value, true); err != nil {
+		return "", err
+	}
 	digest := sha256.New()
 	encoder := canonicalEncoder{writer: digest}
 	encoder.string(workKeyDomain)
@@ -63,6 +66,11 @@ func ComputeWorkKey(value WorkDescriptorV1) (string, error) {
 	encoder.int64(int64(parameters.MaxOutputCount))
 	encoder.string(parameters.TruncationPolicy)
 	encoder.boolean(parameters.RequiresMaterialization)
+	if value.FinalSHA256V1 != "" {
+		encoder.string("sealed-config-v1")
+		encoder.string(value.FinalSHA256V1)
+		encoder.int64(value.FinalSizeV1)
+	}
 	if encoder.err != nil {
 		return "", fmt.Errorf("%w: canonical encoding: %v", ErrInvalidContract, encoder.err)
 	}
@@ -129,6 +137,9 @@ func DecodeWorkDescriptorV1(payload []byte) (WorkDescriptorV1, error) {
 		return WorkDescriptorV1{}, err
 	}
 	if err := ValidateWorkDescriptorV1(value); err != nil {
+		return WorkDescriptorV1{}, err
+	}
+	if err := validateFinalScanDescriptor(value, true); err != nil {
 		return WorkDescriptorV1{}, err
 	}
 	return value, nil
@@ -206,6 +217,20 @@ func requireDescriptorFields(payload []byte) error {
 	var root map[string]json.RawMessage
 	if err := json.Unmarshal(payload, &root); err != nil {
 		return fmt.Errorf("%w: descriptor object", ErrInvalidContract)
+	}
+	if digest, ok := root["final_sha256_v1"]; ok {
+		if bytes.Equal(bytes.TrimSpace(digest), []byte("null")) || bytes.Equal(bytes.TrimSpace(digest), []byte(`""`)) {
+			return fmt.Errorf("%w: invalid final_sha256_v1", ErrInvalidContract)
+		}
+		delete(root, "final_sha256_v1")
+	} else if _, hasSize := root["final_size_v1"]; hasSize {
+		return fmt.Errorf("%w: final size without digest", ErrInvalidContract)
+	}
+	if size, ok := root["final_size_v1"]; ok {
+		if bytes.Equal(bytes.TrimSpace(size), []byte("null")) {
+			return fmt.Errorf("%w: invalid final_size_v1", ErrInvalidContract)
+		}
+		delete(root, "final_size_v1")
 	}
 	if err := requireExactFields(root, []string{
 		"schema_version", "source", "catalog_generation_id", "source_fingerprint", "entry_fingerprint",

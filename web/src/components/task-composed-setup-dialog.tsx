@@ -25,7 +25,7 @@ import { BackupAssetsTaskContextLink } from "@/features/backup-assets/backup-ass
 import { backupAssetsRestoreHref } from "@/features/backup-assets/backup-assets-route-state";
 import { createComposedTaskApi } from "@/lib/api/composed-task-api";
 import { getAuthSessionGeneration } from "@/lib/api/core";
-import type { BackupSource, ComposedPreflightResult, TaskRecord } from "@/types/domain";
+import type { BackupSource, ComposedPreflightResult, NodeRecord, TaskRecord } from "@/types/domain";
 
 const composedApi = createComposedTaskApi();
 
@@ -44,6 +44,8 @@ type TaskComposedSetupDialogProps = {
   onOpenChange: (open: boolean) => void;
   task: TaskRecord | null;
   token: string | null;
+  /** Optional node list for resolving per-source node names in v2 tasks. */
+  nodes?: NodeRecord[];
   /** Shown right after creation: the task was saved paused. */
   justCreated?: boolean;
   /** Refreshes the inventory after activation or a revision conflict. */
@@ -63,6 +65,7 @@ export function TaskComposedSetupDialog({
   onOpenChange,
   task,
   token,
+  nodes = [],
   justCreated = false,
   onActivated,
   onResume,
@@ -104,6 +107,8 @@ export function TaskComposedSetupDialog({
 
   const displayTask = activatedTask ?? task;
   const sources = displayTask.backupSources;
+  const isV2 = sources?.version === 2;
+  const nodeById = new Map(nodes.map((node) => [node.id, node]));
   const currentKey = setupKey(task);
   const visibleCheck = check && check.key === currentKey ? check : null;
   const checkResult = visibleCheck && "result" in visibleCheck ? visibleCheck.result : null;
@@ -189,7 +194,7 @@ export function TaskComposedSetupDialog({
             </DialogTitle>
           </div>
           <DialogDescription className="[overflow-wrap:anywhere]">
-            {t("composedSources.setup.description", { node: task.nodeName })}
+            {t(isV2 ? "composedSources.setup.descriptionV2" : "composedSources.setup.description", { node: task.nodeName })}
           </DialogDescription>
           <DialogCloseButton aria-label={t("common.close")} disabled={busy} />
         </DialogHeader>
@@ -212,6 +217,18 @@ export function TaskComposedSetupDialog({
                 {sources.sources.map((source) => {
                   const Icon = KIND_ICON[source.kind];
                   const result = resultById.get(source.id);
+                  const sourceNode = isV2 && "nodeId" in source ? nodeById.get(source.nodeId) : undefined;
+                  const sourceNodeLabel = isV2 && "nodeId" in source
+                    ? sourceNode
+                      ? `${sourceNode.name} (${sourceNode.host})`
+                      : t("composedSources.v2.nodeFallback", { id: source.nodeId })
+                    : null;
+                  const pauseTargets = isV2 && source.kind === "files" && "pauseTargets" in source && source.pauseTargets
+                    ? source.pauseTargets
+                    : [];
+                  const pauseWriters = isV2 && source.kind === "files" && "pauseWriters" in source && source.pauseWriters === true;
+                  const isLegacyPause = pauseWriters && pauseTargets.length === 0;
+                  const needsPauseReconfirm = isLegacyPause || (pauseWriters && result?.status === "blocked");
                   return (
                     <li key={source.id} className="space-y-1.5 px-3 py-2.5">
                       <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
@@ -220,14 +237,43 @@ export function TaskComposedSetupDialog({
                         <span className="font-mono text-xs text-muted-foreground">{source.id}</span>
                       </div>
                       <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-0.5 text-xs">
+                        {sourceNodeLabel ? (
+                          <>
+                            <dt className="text-muted-foreground">{t("composedSources.fields.node")}</dt>
+                            <dd className="min-w-0 [overflow-wrap:anywhere]">{sourceNodeLabel}</dd>
+                          </>
+                        ) : null}
                         <dt className="text-muted-foreground">
                           {t(source.kind === "postgres" ? "composedSources.fields.database" : "composedSources.setup.sourceLabel")}
                         </dt>
                         <dd className="break-all font-mono">{source.kind === "postgres" ? source.database : source.path}</dd>
                         <dt className="text-muted-foreground">{t("composedSources.fields.output")}</dt>
                         <dd className="break-all font-mono">{source.output}</dd>
+                        {isV2 && source.kind === "files" ? (
+                          <>
+                            <dt className="text-muted-foreground">{t("composedSources.v2.writerPolicyLabel")}</dt>
+                            <dd className="min-w-0 [overflow-wrap:anywhere]">
+                              {isLegacyPause
+                                ? t("composedSources.v2.writerPolicyLegacy")
+                                : pauseWriters && pauseTargets.length > 0
+                                  ? t("composedSources.v2.writerPolicySelected", { count: pauseTargets.length })
+                                  : t("composedSources.v2.writerPolicyRunning")}
+                            </dd>
+                          </>
+                        ) : null}
                       </dl>
-                      {result ? <ComposedSourceCheck result={result} /> : null}
+                      {result ? (
+                        <ComposedSourceCheck
+                          result={result}
+                          sourceKind={source.kind}
+                          showComposeEvidence={isV2}
+                        />
+                      ) : null}
+                      {needsPauseReconfirm ? (
+                        <InlineAlert tone="warning">
+                          <p className="[overflow-wrap:anywhere]">{t("composedSources.v2.setupPauseActionHint")}</p>
+                        </InlineAlert>
+                      ) : null}
                     </li>
                   );
                 })}

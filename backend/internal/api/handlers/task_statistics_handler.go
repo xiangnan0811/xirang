@@ -7,6 +7,7 @@ import (
 	"io"
 	"time"
 
+	"xirang/backend/internal/middleware"
 	"xirang/backend/internal/model"
 	"xirang/backend/internal/taskstats"
 
@@ -65,30 +66,33 @@ func (h *TaskStatisticsHandler) Query(c *gin.Context) {
 		End:         payload.End.UTC(),
 	}
 
-	ownedIDs, needFilter, err := ownershipNodeFilter(c, h.db)
-	if err != nil {
-		respondInternalError(c, err)
+	var response *taskstats.QueryResponse
+	forbidden := false
+	err = withReadonlySnapshot(c.Request.Context(), h.db, func(db *gorm.DB) error {
+		ownedIDs, needFilter, err := ownershipNodeFilter(c, db)
+		if err != nil {
+			return err
+		}
+		if needFilter {
+			if len(req.Filters.TaskIDs) > 0 {
+				allowed, err := h.authorizeExplicitTasks(c, db, req.Filters.TaskIDs)
+				if err != nil {
+					return err
+				}
+				if !allowed {
+					forbidden = true
+					return nil
+				}
+			}
+			req.RestrictToNodeIDs(ownedIDs)
+		}
+		response, err = taskstats.Query(c.Request.Context(), db, req)
+		return err
+	})
+	if forbidden && err == nil {
+		respondForbidden(c, "无权查询未授权节点上的任务统计")
 		return
 	}
-	if needFilter {
-		if len(req.Filters.TaskIDs) == 0 {
-			// Empty task_ids means all tasks visible to the current operator;
-			// scope at query time without materializing an IN list of task IDs.
-			req.RestrictToNodeIDs(ownedIDs)
-		} else {
-			allowed, err := h.authorizeExplicitTasks(c, req.Filters.TaskIDs, ownedIDs)
-			if err != nil {
-				respondInternalError(c, err)
-				return
-			}
-			if !allowed {
-				respondForbidden(c, "无权查询未授权节点上的任务统计")
-				return
-			}
-		}
-	}
-
-	response, err := taskstats.Query(c.Request.Context(), h.db, req)
 	if err != nil {
 		switch {
 		case errors.Is(err, taskstats.ErrInvalidMetric),
@@ -126,25 +130,29 @@ func decodeTaskStatisticsPayload(reader io.Reader) (taskStatisticsPayload, error
 // authorizeExplicitTasks checks every requested task against the operator's
 // owned node set. Missing tasks are forbidden too, avoiding a partial result or
 // a fallback to an unrestricted query.
-func (h *TaskStatisticsHandler) authorizeExplicitTasks(c *gin.Context, taskIDs, ownedNodeIDs []uint) (bool, error) {
+func (h *TaskStatisticsHandler) authorizeExplicitTasks(c *gin.Context, db *gorm.DB, taskIDs []uint) (bool, error) {
 	var tasks []model.Task
-	if err := h.db.WithContext(c.Request.Context()).Select("id, node_id").Where("id IN ?", taskIDs).Find(&tasks).Error; err != nil {
+	if err := db.WithContext(c.Request.Context()).Select("id, node_id, executor_type, backup_sources_json").Where("id IN ?", taskIDs).Find(&tasks).Error; err != nil {
 		return false, err
 	}
-	owned := make(map[uint]struct{}, len(ownedNodeIDs))
-	for _, nodeID := range ownedNodeIDs {
-		owned[nodeID] = struct{}{}
-	}
-	byID := make(map[uint]uint, len(tasks))
+	byID := make(map[uint]bool, len(tasks))
 	for _, task := range tasks {
-		byID[task.ID] = task.NodeID
+		allowed, err := model.TaskNodesOwned(db, task, middleware.CurrentUserID(c), false)
+		if err != nil {
+			return false, err
+		}
+		if allowed {
+			condition, args := model.TaskSourceOwnership("tasks.id", "", middleware.CurrentUserID(c))
+			var count int64
+			if err := db.WithContext(c.Request.Context()).Model(&model.Task{}).Where("tasks.id = ?", task.ID).Where(condition, args...).Count(&count).Error; err != nil {
+				return false, err
+			}
+			allowed = count != 0
+		}
+		byID[task.ID] = allowed
 	}
 	for _, taskID := range taskIDs {
-		nodeID, ok := byID[taskID]
-		if !ok {
-			return false, nil
-		}
-		if _, ok := owned[nodeID]; !ok {
+		if !byID[taskID] {
 			return false, nil
 		}
 	}

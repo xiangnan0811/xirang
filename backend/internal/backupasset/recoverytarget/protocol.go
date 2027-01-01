@@ -9,6 +9,8 @@ import (
 	"path"
 	"strings"
 	"unicode/utf8"
+
+	"xirang/backend/internal/backupsource"
 )
 
 const (
@@ -19,56 +21,55 @@ const (
 )
 
 type Request struct {
-	Version                       int            `json:"schema_version"`
-	Operation                     string         `json:"operation"`
-	JobID                         string         `json:"job_id"`
-	Root                          string         `json:"root"`
-	Parent                        string         `json:"parent"`
-	Name                          string         `json:"name"`
-	DirectParent                  *Identity      `json:"direct_parent,omitempty"`
-	WorkspaceMarker               []byte         `json:"workspace_marker,omitempty"`
-	Expected                      *IdentitySet   `json:"expected,omitempty"`
-	ExpectedWorkspaceMarkerSHA256 string         `json:"expected_workspace_marker_sha256,omitempty"`
-	ExpectedPayloadIdentity       *Identity      `json:"expected_payload_identity,omitempty"`
-	ExpectedPublishedIdentity     *Identity      `json:"expected_published_identity,omitempty"`
-	Items                         []Item         `json:"items,omitempty"`
-	Launch                        *LaunchCommand `json:"launch,omitempty"`
+	Version                       int                 `json:"schema_version"`
+	Operation                     string              `json:"operation"`
+	JobID                         string              `json:"job_id"`
+	Root                          string              `json:"root"`
+	Parent                        string              `json:"parent"`
+	Name                          string              `json:"name"`
+	DirectParent                  *Identity           `json:"direct_parent,omitempty"`
+	WorkspaceMarker               []byte              `json:"workspace_marker,omitempty"`
+	Expected                      *IdentitySet        `json:"expected,omitempty"`
+	ExpectedWorkspaceMarkerSHA256 string              `json:"expected_workspace_marker_sha256,omitempty"`
+	ExpectedPayloadIdentity       *Identity           `json:"expected_payload_identity,omitempty"`
+	ExpectedPublishedIdentity     *Identity           `json:"expected_published_identity,omitempty"`
+	Items                         []Item              `json:"items,omitempty"`
+	Configs                       []ConfigPublication `json:"configs,omitempty"`
+	Launch                        *LaunchCommand      `json:"launch,omitempty"`
+	PGContainers                  []string            `json:"pg_containers,omitempty"`
 }
 
 // Item describes the complete payload inventory. Path "" is the payload
 // itself; all other paths are relative to it and include directory entries.
 // Size and SHA256 are used only for regular files; LinkTarget only for links.
 type Item struct {
-	Path       string `json:"path"`
-	Type       string `json:"type"` // "directory", "regular", or "symlink"
-	Size       uint64 `json:"size,omitempty"`
-	SHA256     string `json:"sha256,omitempty"`
-	LinkTarget string `json:"link_target,omitempty"`
+	Path            string                     `json:"path"`
+	Type            string                     `json:"type"` // "directory", "regular", or "symlink"
+	Size            uint64                     `json:"size,omitempty"`
+	SHA256          string                     `json:"sha256,omitempty"`
+	LinkTarget      string                     `json:"link_target,omitempty"`
+	Mode            *uint32                    `json:"mode,omitempty"`
+	UID             *uint32                    `json:"uid,omitempty"`
+	GID             *uint32                    `json:"gid,omitempty"`
+	MtimeNS         *int64                     `json:"mtime_ns,omitempty"`
+	HardlinkGroup   string                     `json:"hardlink_group,omitempty"`
+	Generated       bool                       `json:"generated,omitempty"`
+	CreateDirectory bool                       `json:"create_directory,omitempty"`
+	SealedConfig    *backupsource.SealedConfig `json:"-"`
 }
 
 // MarshalJSON keeps size present for an empty regular file and omits fields
 // that do not apply to the selected type.
 func (item Item) MarshalJSON() ([]byte, error) {
-	switch item.Type {
-	case "regular":
-		return json.Marshal(struct {
-			Path   string `json:"path"`
-			Type   string `json:"type"`
-			Size   uint64 `json:"size"`
-			SHA256 string `json:"sha256"`
-		}{item.Path, item.Type, item.Size, item.SHA256})
-	case "symlink":
-		return json.Marshal(struct {
-			Path       string `json:"path"`
-			Type       string `json:"type"`
-			LinkTarget string `json:"link_target"`
-		}{item.Path, item.Type, item.LinkTarget})
-	default:
-		return json.Marshal(struct {
-			Path string `json:"path"`
-			Type string `json:"type"`
-		}{item.Path, item.Type})
+	type wireItem Item
+	var size *uint64
+	if item.Type == "regular" {
+		size = &item.Size
 	}
+	return json.Marshal(struct {
+		wireItem
+		Size *uint64 `json:"size,omitempty"`
+	}{wireItem(item), size})
 }
 
 type Identity struct {
@@ -106,7 +107,9 @@ type Response struct {
 	PublishedIdentity *Identity     `json:"published_identity,omitempty"`
 	ItemCount         uint64        `json:"item_count,omitempty"`
 	LogicalBytes      uint64        `json:"logical_bytes,omitempty"`
+	FidelityLimited   bool          `json:"fidelity_limited,omitempty"`
 	Launch            *LaunchResult `json:"launch,omitempty"`
+	PGNetwork         *PGNetwork    `json:"pg_network,omitempty"`
 }
 
 func response(outcome Outcome) Response { return Response{Version: SchemaVersion, Outcome: outcome} }
@@ -140,12 +143,12 @@ func decodeRequest(frame []byte) (Request, bool) {
 		return req, false
 	}
 	var raw map[string]json.RawMessage
-	if json.Unmarshal(frame, &raw) != nil || !members(raw, []string{"schema_version", "operation", "job_id", "root", "parent", "name"}, []string{"direct_parent", "workspace_marker", "expected", "expected_workspace_marker_sha256", "expected_payload_identity", "expected_published_identity", "items", "launch"}) {
+	if json.Unmarshal(frame, &raw) != nil || !members(raw, []string{"schema_version", "operation", "job_id", "root", "parent", "name"}, []string{"direct_parent", "workspace_marker", "expected", "expected_workspace_marker_sha256", "expected_payload_identity", "expected_published_identity", "items", "launch", "configs", "pg_containers"}) {
 		return req, false
 	}
 	strict := json.NewDecoder(bytes.NewReader(frame))
 	strict.DisallowUnknownFields()
-	if strict.Decode(&req) != nil {
+	if strict.Decode(&req) != nil || !validConfigsFrame(raw["configs"], req) {
 		return req, false
 	}
 	if value, ok := raw["direct_parent"]; ok && !identityMembers(value) {
@@ -158,6 +161,17 @@ func decodeRequest(frame []byte) (Request, bool) {
 		}
 	case "inspect":
 		if len(raw) != 6 && (len(raw) != 7 || req.DirectParent == nil) {
+			return req, false
+		}
+	case "pg_network":
+		if len(raw) != 6 && (len(raw) != 7 || !hasNonNull(raw, "pg_containers")) {
+			return req, false
+		}
+	case "cleanup_workspace":
+		if len(raw) < 8 || len(raw) > 9 || !hasNonNull(raw, "direct_parent") || !hasNonNull(raw, "expected_workspace_marker_sha256") {
+			return req, false
+		}
+		if value, ok := raw["expected_payload_identity"]; ok && !identityMembers(value) {
 			return req, false
 		}
 	case "prepare", "publish":
@@ -189,25 +203,8 @@ func decodeRequest(frame []byte) (Request, bool) {
 		if req.Operation == "prepare" {
 			break
 		}
-		var items []map[string]json.RawMessage
-		if json.Unmarshal(raw["items"], &items) != nil || len(items) != len(req.Items) {
+		if !validItemsFrame(raw["items"], req.Items) {
 			return req, false
-		}
-		for i, item := range items {
-			var required, optional []string
-			switch req.Items[i].Type {
-			case "directory":
-				required = []string{"path", "type"}
-			case "regular":
-				required = []string{"path", "type", "size", "sha256"}
-			case "symlink":
-				required = []string{"path", "type", "link_target"}
-			default:
-				return req, false
-			}
-			if !members(item, required, optional) {
-				return req, false
-			}
 		}
 	case "launch":
 		if !launchFrame(raw, req) {
@@ -219,6 +216,32 @@ func decodeRequest(frame []byte) (Request, bool) {
 		}
 	}
 	return req, ValidateRequest(req)
+}
+
+func validItemsFrame(raw json.RawMessage, items []Item) bool {
+	var fields []map[string]json.RawMessage
+	if json.Unmarshal(raw, &fields) != nil || len(fields) != len(items) {
+		return false
+	}
+	for i, object := range fields {
+		required := []string{"path", "type"}
+		optional := []string{"mode", "uid", "gid", "mtime_ns", "generated"}
+		switch items[i].Type {
+		case "directory":
+			optional = append(optional, "create_directory")
+		case "regular":
+			required = append(required, "size", "sha256")
+			optional = append(optional, "hardlink_group")
+		case "symlink":
+			required = append(required, "link_target")
+		default:
+			return false
+		}
+		if !members(object, required, optional) {
+			return false
+		}
+	}
+	return true
 }
 
 func identityMembers(raw json.RawMessage) bool {
@@ -311,7 +334,7 @@ func ValidateRequest(req Request) bool {
 	if req.DirectParent != nil && (req.Parent != "" || req.DirectParent.Inode == 0 || req.DirectParent.MountID == 0) {
 		return false
 	}
-	if req.Operation != "create_workspace" && req.WorkspaceMarker != nil {
+	if !validConfigs(req) || req.Operation != "create_workspace" && req.WorkspaceMarker != nil || req.Operation != "pg_network" && req.PGContainers != nil {
 		return false
 	}
 	destination := req.Name
@@ -331,6 +354,25 @@ func ValidateRequest(req Request) bool {
 			req.Expected == nil && req.Items == nil && req.ExpectedWorkspaceMarkerSHA256 == "" && req.ExpectedPayloadIdentity == nil && req.ExpectedPublishedIdentity == nil && req.Launch == nil
 	case "inspect":
 		return req.Expected == nil && req.Items == nil && req.ExpectedWorkspaceMarkerSHA256 == "" && req.ExpectedPayloadIdentity == nil && req.ExpectedPublishedIdentity == nil && req.Launch == nil
+	case "pg_network":
+		if req.DirectParent != nil || req.Configs != nil || req.Expected != nil || req.Items != nil || req.ExpectedWorkspaceMarkerSHA256 != "" || req.ExpectedPayloadIdentity != nil || req.ExpectedPublishedIdentity != nil || req.Launch != nil || len(req.PGContainers) > 128 {
+			return false
+		}
+		seen := make(map[string]struct{}, len(req.PGContainers))
+		for _, id := range req.PGContainers {
+			if !lowerHex(id, 64) {
+				return false
+			}
+			if _, exists := seen[id]; exists {
+				return false
+			}
+			seen[id] = struct{}{}
+		}
+		return true
+	case "cleanup_workspace":
+		return req.DirectParent != nil && req.Configs == nil && req.Expected == nil && req.Items == nil &&
+			req.ExpectedPublishedIdentity == nil && req.Launch == nil && lowerHex(req.ExpectedWorkspaceMarkerSHA256, 64) &&
+			(req.ExpectedPayloadIdentity == nil || req.ExpectedPayloadIdentity.Inode != 0 && req.ExpectedPayloadIdentity.MountID != 0)
 	case "prepare", "publish":
 		if req.ExpectedPublishedIdentity != nil || req.Launch != nil {
 			return false
@@ -417,6 +459,9 @@ func validRelative(s string, empty bool) bool {
 func validItems(items []Item) bool {
 	entries := make(map[string]Item, len(items))
 	for _, item := range items {
+		if item.CreateDirectory && (item.Type != "directory" || item.Path == "" || item.Generated || item.Mode == nil || item.UID == nil || item.GID == nil || item.MtimeNS == nil) {
+			return false
+		}
 		if !validRelative(item.Path, true) {
 			return false
 		}
@@ -453,14 +498,14 @@ func validItems(items []Item) bool {
 		if parent == "." {
 			parent = ""
 		}
-		if e, ok := entries[parent]; !ok || e.Type != "directory" {
+		if e, ok := entries[parent]; !ok || e.Type != "directory" || e.CreateDirectory && !item.CreateDirectory {
 			return false
 		}
 		if item.Type == "symlink" && !safeLink(p, item.LinkTarget, entries) {
 			return false
 		}
 	}
-	return true
+	return ValidFidelity(items)
 }
 
 // Resolve link expansions as well as literal dot segments. Merely cleaning

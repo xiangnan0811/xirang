@@ -30,7 +30,7 @@ type composedNamespaceProbe struct {
 	remote   bool
 	source   backupsource.Source
 	observed []backupsource.NamespaceOperand
-	identity syscall.Stat_t
+	identity composedNamespaceIdentity
 	valid    bool
 }
 
@@ -74,7 +74,7 @@ func (capture *composedNamespaceCapture) after(ctx context.Context, probe compos
 		return
 	}
 	current, identity, ok := observeComposedNamespace(ctx, probe.source)
-	if !ok || probe.identity.Dev != identity.Dev || probe.identity.Ino != identity.Ino || !reflect.DeepEqual(probe.observed, current) {
+	if !ok || !reflect.DeepEqual(probe.identity, identity) || !reflect.DeepEqual(probe.observed, current) {
 		capture.available = false
 		return
 	}
@@ -123,8 +123,13 @@ func (capture *ComposedBackupCapture) NamespaceEvidence() (backupsource.Namespac
 	return capture.namespace.evidence, true
 }
 
-func observeComposedNamespace(ctx context.Context, source backupsource.Source) ([]backupsource.NamespaceOperand, syscall.Stat_t, bool) {
-	var identity syscall.Stat_t
+type composedNamespaceIdentity struct {
+	device, inode uint64
+	binds         map[string][2]uint64
+}
+
+func observeComposedNamespace(ctx context.Context, source backupsource.Source) ([]backupsource.NamespaceOperand, composedNamespaceIdentity, bool) {
+	var identity composedNamespaceIdentity
 	if ctx == nil || ctx.Err() != nil || (source.Kind != backupsource.KindFiles && source.Kind != backupsource.KindSQLite) {
 		return nil, identity, false
 	}
@@ -136,10 +141,18 @@ func observeComposedNamespace(ctx context.Context, source backupsource.Source) (
 	if !ok {
 		return nil, identity, false
 	}
-	identity = *stat
+	identity.device, identity.inode = uint64(stat.Dev), stat.Ino
 	canonical, err := filepath.EvalSymlinks(source.Path)
 	if err != nil || !filepath.IsAbs(canonical) {
 		return nil, identity, false
+	}
+	dirs := pgNamespaceDirs(ctx)
+	remaining := len(dirs)
+	if remaining > 0 {
+		identity.binds = make(map[string][2]uint64, remaining)
+		for _, rel := range dirs {
+			identity.binds[filepath.Join(canonical, rel)] = [2]uint64{}
+		}
 	}
 	ids := make(map[uint64]struct{})
 	count := 0
@@ -163,6 +176,21 @@ func observeComposedNamespace(ctx context.Context, source backupsource.Source) (
 		if walkErr != nil || count > composedNamespaceMaxEntries || ctx.Err() != nil {
 			return fs.ErrInvalid
 		}
+		if _, bound := identity.binds[p]; bound {
+			// Prove the directory itself, without entering a postgres-owned
+			// 0700 tree that is captured via its bound logical export.
+			entry, err := d.Info()
+			if err != nil || !entry.IsDir() || !add(p) {
+				return fs.ErrInvalid
+			}
+			s, ok := entry.Sys().(*syscall.Stat_t)
+			if !ok {
+				return fs.ErrInvalid
+			}
+			identity.binds[p] = [2]uint64{uint64(s.Dev), s.Ino}
+			remaining--
+			return filepath.SkipDir
+		}
 		if d.Type()&os.ModeSymlink != 0 {
 			return nil
 		}
@@ -171,6 +199,9 @@ func observeComposedNamespace(ctx context.Context, source backupsource.Source) (
 		}
 		return nil
 	}); err != nil {
+		return nil, identity, false
+	}
+	if remaining != 0 {
 		return nil, identity, false
 	}
 	ordered := make([]uint64, 0, len(ids))

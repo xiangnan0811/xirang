@@ -83,17 +83,41 @@ func (h *AlertHandler) getAlertDispatcher() *alerting.Dispatcher {
 	return alerting.NewDispatcher(h.db, nil, nil)
 }
 
+// alertTaskVisibility applies the current and historical task source boundaries
+// in addition to the alert's node and the independent drill visibility rules.
+func alertTaskVisibility(query *gorm.DB, userID uint) *gorm.DB {
+	query = query.Where(`(alerts.task_id IS NULL OR EXISTS (
+		SELECT 1 FROM tasks AS alert_current_task
+		WHERE alert_current_task.id = alerts.task_id
+		AND alert_current_task.node_id IN (SELECT node_id FROM node_owners WHERE user_id = ?)
+	))`, userID)
+	condition, args := model.TaskSourceOwnership("alerts.task_id", "alerts.task_run_id", userID)
+	return query.Where(condition, args...).Where(`NOT EXISTS (SELECT 1 FROM alert_source_nodes AS retained_source
+		WHERE retained_source.alert_id = alerts.id AND NOT EXISTS (
+		SELECT 1 FROM node_owners AS retained_owner WHERE retained_owner.node_id = retained_source.node_id AND retained_owner.user_id = ?))`, userID)
+}
+
+// Repeat the ownership predicate on the mutation itself. An operator may
+// lose a source between the initial lookup and the update.
+func scopedAlertAction(c *gin.Context, db *gorm.DB) *gorm.DB {
+	query := db.Model(&model.Alert{})
+	if middleware.CurrentRole(c) != "operator" {
+		return query
+	}
+	userID := middleware.CurrentUserID(c)
+	query = query.Where("alerts.node_id IN (SELECT node_id FROM node_owners WHERE user_id = ?)", userID)
+	return alertTaskVisibility(middleware.DrillAlertVisibility(query, "alerts", userID), userID)
+}
+
 func authorizeAlertOwnership(c *gin.Context, db *gorm.DB, alert model.Alert) (bool, error) {
 	allowed, err := authorizeNodeOwnership(c, db, alert.NodeID)
 	if err != nil || !allowed || middleware.CurrentRole(c) != "operator" {
 		return allowed, err
 	}
-	if alert.TaskRunID == nil && !strings.HasPrefix(alert.ErrorCode, "XR-DRILL-") {
-		return true, nil
-	}
 	var count int64
 	query := db.Model(&model.Alert{}).Where("alerts.id = ?", alert.ID)
-	err = middleware.DrillAlertVisibility(query, "alerts", middleware.CurrentUserID(c)).Count(&count).Error
+	query = middleware.DrillAlertVisibility(query, "alerts", middleware.CurrentUserID(c))
+	err = alertTaskVisibility(query, middleware.CurrentUserID(c)).Count(&count).Error
 	return count > 0, err
 }
 
@@ -122,6 +146,7 @@ func (h *AlertHandler) List(c *gin.Context) {
 	} else if needFilter {
 		query = query.Where("node_id IN ?", nodeIDs)
 		query = middleware.DrillAlertVisibility(query, "alerts", middleware.CurrentUserID(c))
+		query = alertTaskVisibility(query, middleware.CurrentUserID(c))
 	}
 
 	status := strings.TrimSpace(c.Query("status"))
@@ -300,13 +325,14 @@ func (h *AlertHandler) Ack(c *gin.Context) {
 		"status":     "acked",
 		"updated_at": time.Now(),
 	}
-	if err := h.db.Model(&model.Alert{}).
-		Where("id = ? AND status != ?", id, "resolved").
-		Updates(updates).Error; err != nil {
+	if err := scopedAlertAction(c, h.db).Where("id = ? AND status != ?", id, "resolved").Updates(updates).Error; err != nil {
 		respondInternalError(c, err)
 		return
 	}
-	if err := h.db.Where("COALESCE(error_code, '') NOT LIKE ?", alerting.GuidedRecoveryNotificationPrefix+"%").First(&alert, id).Error; err != nil {
+	if err := scopedAlertAction(c, h.db).Where("COALESCE(error_code, '') NOT LIKE ?", alerting.GuidedRecoveryNotificationPrefix+"%").First(&alert, id).Error; errors.Is(err, gorm.ErrRecordNotFound) {
+		respondForbidden(c, "无权操作该告警")
+		return
+	} else if err != nil {
 		respondInternalError(c, err)
 		return
 	}
@@ -347,11 +373,14 @@ func (h *AlertHandler) Resolve(c *gin.Context) {
 		"retryable":  false,
 		"updated_at": time.Now(),
 	}
-	if err := h.db.Model(&model.Alert{}).Where("id = ?", id).Updates(updates).Error; err != nil {
+	if err := scopedAlertAction(c, h.db).Where("id = ?", id).Updates(updates).Error; err != nil {
 		respondInternalError(c, err)
 		return
 	}
-	if err := h.db.Where("COALESCE(error_code, '') NOT LIKE ?", alerting.GuidedRecoveryNotificationPrefix+"%").First(&alert, id).Error; err != nil {
+	if err := scopedAlertAction(c, h.db).Where("COALESCE(error_code, '') NOT LIKE ?", alerting.GuidedRecoveryNotificationPrefix+"%").First(&alert, id).Error; errors.Is(err, gorm.ErrRecordNotFound) {
+		respondForbidden(c, "无权操作该告警")
+		return
+	} else if err != nil {
 		respondInternalError(c, err)
 		return
 	}
@@ -389,10 +418,7 @@ func (h *AlertHandler) BulkResolve(c *gin.Context) {
 
 	var response bulkResolveAlertsResponse
 	if err := h.db.Transaction(func(tx *gorm.DB) error {
-		query := tx.Model(&model.Alert{}).Where("status != ? AND COALESCE(error_code, '') NOT LIKE ?", "resolved", alerting.GuidedRecoveryNotificationPrefix+"%")
-		if middleware.CurrentRole(c) == "operator" {
-			query = middleware.DrillAlertVisibility(query, "alerts", middleware.CurrentUserID(c))
-		}
+		query := scopedAlertAction(c, tx).Where("status != ? AND COALESCE(error_code, '') NOT LIKE ?", "resolved", alerting.GuidedRecoveryNotificationPrefix+"%")
 		var totalTarget int64
 		if req.NodeID != nil {
 			if *req.NodeID == 0 {
@@ -404,10 +430,7 @@ func (h *AlertHandler) BulkResolve(c *gin.Context) {
 				return bulkResolveForbiddenError{message: "无权操作该节点告警"}
 			}
 			query = query.Where("node_id = ?", *req.NodeID)
-			countQuery := tx.Model(&model.Alert{}).Where("node_id = ? AND status != ?", *req.NodeID, "resolved")
-			if middleware.CurrentRole(c) == "operator" {
-				countQuery = middleware.DrillAlertVisibility(countQuery, "alerts", middleware.CurrentUserID(c))
-			}
+			countQuery := scopedAlertAction(c, tx).Where("node_id = ? AND status != ? AND COALESCE(error_code, '') NOT LIKE ?", *req.NodeID, "resolved", alerting.GuidedRecoveryNotificationPrefix+"%")
 			if err := countQuery.Count(&totalTarget).Error; err != nil {
 				return err
 			}
@@ -804,6 +827,7 @@ func (h *AlertHandler) UnreadCount(c *gin.Context) {
 	} else if needFilter {
 		query = query.Where("node_id IN ?", nodeIDs)
 		query = middleware.DrillAlertVisibility(query, "alerts", middleware.CurrentUserID(c))
+		query = alertTaskVisibility(query, middleware.CurrentUserID(c))
 	}
 
 	var counts struct {

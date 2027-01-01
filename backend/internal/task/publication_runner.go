@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
@@ -51,6 +52,38 @@ func providerResultFromExecutor(exitCode int, err error) providerRunResult {
 	}
 	return result
 }
+
+// An interrupted capture can have two independent cleanup outcomes. Keep the
+// original error tree intact for retry, timeout and cancellation decisions.
+func composedCleanupMessage(prefix string, err error) string {
+	var database, writer bool
+	var visit func(error)
+	visit = func(e error) {
+		switch cause := e.(type) {
+		case *executor.RemoteExecutionUnknownError:
+			if errors.Is(cause, executor.ErrWriterRestorationUnknown) {
+				writer = true
+			} else {
+				database = true
+			}
+		case interface{ Unwrap() []error }:
+			for _, child := range cause.Unwrap() {
+				visit(child)
+			}
+		case interface{ Unwrap() error }:
+			visit(cause.Unwrap())
+		}
+	}
+	visit(err)
+	if writer {
+		prefix += "，未确认应用容器已解除暂停，请检查所选容器的运行状态"
+	}
+	if database {
+		prefix += "，数据库进程及暂存清理未确认"
+	}
+	return prefix
+}
+
 func newPublicationCleanupContext(parent context.Context) (context.Context, context.CancelFunc) {
 	if parent == nil {
 		parent = context.Background()
@@ -312,7 +345,23 @@ func (m *Manager) executeProviderWithCapture(
 		return rejectPrecondition(providerRunResult{ExitCode: -1, Err: fmt.Errorf("%w: unsupported managed publication provider", backupasset.ErrInvalidState), Managed: true})
 	}
 	if composed {
-		prepared, err := executor.PrepareComposedBackup(commandCtx, taskEntity, m.loadComposedCredential, logf, progressf)
+		captureCtx := commandCtx
+		var prior executor.RecoverySourceEvidence
+		var recovered bool
+		cfg, err := backupsource.Decode(taskEntity.BackupSourcesJSON)
+		if err != nil {
+			return rejectPrecondition(providerRunResult{ExitCode: -1, Err: backupasset.ErrInvalidState, Managed: true})
+		}
+		if cfg.Version == 2 {
+			prior, recovered, err = loadRecoverySourceEvidence(commandCtx, m.db, taskEntity)
+			if err != nil {
+				return rejectPrecondition(providerRunResult{ExitCode: -1, Err: err, Managed: true})
+			}
+			if recovered {
+				captureCtx = executor.WithRecoverySourceEvidence(commandCtx, prior)
+			}
+		}
+		prepared, err := executor.PrepareComposedBackupWithNodes(captureCtx, taskEntity, m.recoveryCredentialLoader(prior), logf, progressf, m.composedNodes(taskEntity))
 		if err != nil {
 			result := providerResultFromExecutor(-1, err)
 			result.Managed = true
@@ -323,6 +372,12 @@ func (m *Manager) executeProviderWithCapture(
 				logf("warn", "多来源备份暂存目录清理失败")
 			}
 		}()
+		if recovered {
+			current, ok, err := loadRecoverySourceEvidence(commandCtx, m.db, taskEntity)
+			if err != nil || !ok || !reflect.DeepEqual(prior, current) {
+				return rejectPrecondition(providerRunResult{ExitCode: -1, Err: ErrFollowupScope, Managed: true})
+			}
+		}
 		if evidence, available := prepared.NamespaceEvidence(); available {
 			recorder, ok := session.(interface {
 				RecordComposedSourceNamespace(context.Context, backupsource.NamespaceEvidence) error

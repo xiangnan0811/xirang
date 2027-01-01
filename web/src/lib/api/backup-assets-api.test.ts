@@ -160,11 +160,34 @@ describe("backup assets API boundary", () => {
       body: { schema_version: 1, catalog_generation_id: generationId },
     }));
 
+    requestMock.mockResolvedValueOnce({
+      ...wire,
+      sources: [{ ...wire.sources[0], started_at: "2026-07-19T07:59:30.123456Z" }],
+    });
+    expect(await api.listComposedSources("token", baseRecoveryPointId, generationId)).toMatchObject({
+      status: "available",
+      value: { sources: [{ startedAt: "2026-07-19T07:59:30.123Z", capturedAt: "2026-07-19T08:00:00.000Z" }] },
+    });
+
+    requestMock.mockResolvedValueOnce({
+      ...wire,
+      sources: [{ ...wire.sources[0], started_at: "2026-07-19T08:00:00Z" }],
+    });
+    expect(await api.listComposedSources("token", baseRecoveryPointId, generationId)).toMatchObject({
+      status: "available",
+      value: { sources: [{ startedAt: "2026-07-19T08:00:00.000Z", capturedAt: "2026-07-19T08:00:00.000Z" }] },
+    });
+
     for (const rejected of [
       { ...wire, catalog_generation_id: "4".repeat(32) },
       { ...wire, sources: [{ ...wire.sources[0], parent_ref: { recovery_point_id: compareRecoveryPointId, entry_id: parentEntryId } }] },
       { ...wire, sources: [{ ...wire.sources[0], output: ".xirang-sources.json/db" }] },
       { ...wire, sources: [{ ...wire.sources[0], output: "app/cache\ncopy.db" }] },
+      { ...wire, sources: [{ ...wire.sources[0], started_at: "2026-07-19T08:00:01Z" }] },
+      { ...wire, sources: [{ ...wire.sources[0], started_at: "2026-07-19T08:00:00.000000900Z", captured_at: "2026-07-19T08:00:00.000000100Z" }] },
+      { ...wire, sources: [{ ...wire.sources[0], started_at: "2026-07-19T07:59:00+08:00" }] },
+      { ...wire, sources: [{ ...wire.sources[0], started_at: null }] },
+      { ...wire, sources: [{ ...wire.sources[0], unknown_field: true }] },
     ]) {
       requestMock.mockResolvedValueOnce(rejected);
       expect(await api.listComposedSources("token", baseRecoveryPointId, generationId)).toMatchObject({ status: "blocked" });

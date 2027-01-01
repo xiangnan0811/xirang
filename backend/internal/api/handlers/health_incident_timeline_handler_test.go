@@ -84,6 +84,10 @@ func migrateHealthIncidentTimelineTables(t *testing.T, db *gorm.DB) {
 		&model.Policy{},
 		&model.Task{},
 		&model.TaskRun{},
+		&model.TaskBackupSourceNode{},
+		&model.TaskRunSourceNode{},
+		&model.AlertSourceNode{},
+		&model.TrafficSampleSourceNode{},
 		&model.RestoreDrillEvidence{},
 		&model.BackupCompletion{},
 		&model.Alert{},
@@ -730,7 +734,10 @@ func TestHealthIncidentTimelineDegradedPolicyRanksLatestThreePerPolicy(t *testin
 					t.Fatalf("fixture requires increasing policy IDs: low=%d high=%d", lowPolicy.ID, highPolicy.ID)
 				}
 				lowTask := model.Task{Name: "incident-low-task", NodeID: ownedNode.ID, PolicyID: &lowPolicy.ID, ExecutorType: "rsync", Status: "success"}
-				highTask := model.Task{Name: "incident-high-task", NodeID: ownedNode.ID, PolicyID: &highPolicy.ID, ExecutorType: "composed", Status: "failed"}
+				highTask := model.Task{
+					Name: "incident-high-task", NodeID: ownedNode.ID, PolicyID: &highPolicy.ID, ExecutorType: "composed", Status: "failed",
+					BackupSourcesJSON: `{"version":1,"sources":[{"id":"files","kind":"files","path":"/srv","output":"files"}]}`,
+				}
 				otherTask := model.Task{Name: "incident-other-task", NodeID: otherNode.ID, PolicyID: &highPolicy.ID, ExecutorType: "rsync", Status: "success"}
 				for _, task := range []*model.Task{&lowTask, &highTask, &otherTask} {
 					if err := db.Create(task).Error; err != nil {

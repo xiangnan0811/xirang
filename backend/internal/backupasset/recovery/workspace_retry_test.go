@@ -54,6 +54,58 @@ func TestRecoveryWorkspaceRetryPostgres(t *testing.T) {
 	testWorkspaceRetry(t, newRecoveryResultLifecyclePostgresFixture(t))
 }
 
+func TestMissingWorkspaceStopSQLite(t *testing.T) {
+	testMissingWorkspaceStop(t, newRecoveryResultLifecycleFixture(t))
+}
+
+func TestMissingWorkspaceStopPostgres(t *testing.T) {
+	testMissingWorkspaceStop(t, newRecoveryResultLifecyclePostgresFixture(t))
+}
+
+func testMissingWorkspaceStop(t *testing.T, f *recoveryResultLifecycleFixture) {
+	t.Helper()
+	ctx := t.Context()
+	f.updateJob(t, map[string]any{
+		"state": string(JobStateNeedsAttention), "failure_category": "guided_delivery_failed",
+		"workspace_marker_validation_attempt_id": "", "workspace_marker_validation_attempt_fence": 0, "workspace_marker_validation_node_fence": 0,
+	})
+	claim, before := f.prepareWorkspaceCleanupDrained(t, "first-owner")
+	request := ClaimRecoveryWorkspaceCleanupRequest{JobID: claim.JobID, WorkerID: "next-owner"}
+	for _, cause := range []error{errWorkspaceMissing, context.DeadlineExceeded, errWorkspaceMissing} {
+		f.target.err = cause
+		_, err := f.service.ValidateRecoveryWorkspaceCleanup(ctx, claim)
+		assertSanitizedCleanupValidationFailure(t, err)
+		var job model.BackupAssetRecoveryJob
+		if err := f.db.Where("id = ?", claim.JobID).Take(&job).Error; err != nil {
+			t.Fatal(err)
+		}
+		if job.WorkspaceCleanupRetryAt == nil || !job.WorkspaceCleanupRetryAt.After(f.now) {
+			t.Fatal("nonconsecutive missing observations stopped cleanup")
+		}
+		f.now = *job.WorkspaceCleanupRetryAt
+		claim, err = f.service.ClaimWorkspaceCleanup(ctx, request)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, err := f.service.ValidateRecoveryWorkspaceCleanup(ctx, claim)
+	assertSanitizedCleanupValidationFailure(t, err)
+	var stopped model.BackupAssetRecoveryJob
+	if err := f.db.Where("id = ?", claim.JobID).Take(&stopped).Error; err != nil {
+		t.Fatal(err)
+	}
+	assertCleanupExecutionProvenanceUnchanged(t, before, stopped)
+	if stopped.WorkspaceCleanupRetryAt != nil || stopped.WorkspaceCleanupReason != "workspace_missing" || stopped.State != before.State || stopped.FailureCategory != before.FailureCategory || f.target.removeCalls != 0 {
+		t.Fatal("repeated absence must stop without deletion or success")
+	}
+	if due, err := f.service.ListScheduledCleanupCandidates(ctx, 1); err != nil || len(due) != 0 {
+		t.Fatalf("stopped job scheduled: %v %v", due, err)
+	}
+	if _, err := f.service.ClaimWorkspaceCleanup(ctx, request); !errors.Is(err, ErrRecoveryResultCleanupConflict) {
+		t.Fatalf("stopped job claimed: %v", err)
+	}
+}
+
 func testWorkspaceRetry(t *testing.T, f *recoveryResultLifecycleFixture) {
 	t.Helper()
 	ctx := context.Background()
@@ -72,6 +124,8 @@ func testWorkspaceRetry(t *testing.T, f *recoveryResultLifecycleFixture) {
 		{context.DeadlineExceeded, "timeout", 20 * time.Minute},
 		{ErrRecoveryTargetUnavailable, "access", 40 * time.Minute},
 		{errors.New("RAW_CLEANUP_TARGET_PRIVATE"), "unconfirmed", time.Hour},
+		{errWorkspaceMissing, "workspace_missing", 8 * time.Hour},
+		// Prior ownership was validated, so even repeated absence needs review.
 		{errWorkspaceMissing, "workspace_missing", 8 * time.Hour},
 	} {
 		f.target.err = test.cause

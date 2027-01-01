@@ -234,6 +234,7 @@ describe("config api", () => {
         { entity: "tasks", index: 0, name: "nightly-db", code: "composed_credential_unavailable", detail: "RAW_CREDENTIAL" },
         { entity: "tasks", index: 1, code: "composed_rebind_required" },
         { entity: "tasks", index: 2, code: "composed_existing_binding" },
+        { entity: "tasks", index: 3, code: "composed_node_mapping_unavailable", detail: "RAW_NODE" },
       ],
     });
 
@@ -241,6 +242,7 @@ describe("config api", () => {
       { entity: "tasks", index: 0, name: "nightly-db", code: "composed_credential_unavailable" },
       { entity: "tasks", index: 1, code: "composed_rebind_required" },
       { entity: "tasks", index: 2, code: "composed_existing_binding" },
+      { entity: "tasks", index: 3, code: "composed_node_mapping_unavailable" },
     ]);
     expect(JSON.stringify(result)).not.toContain("RAW_CREDENTIAL");
   });

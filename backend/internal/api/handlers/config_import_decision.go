@@ -51,13 +51,15 @@ func revokeConfigImportAutoLinks(ctx context.Context, tx *gorm.DB, accumulator *
 		condition = condition.Or("id IN ?", tasks)
 	}
 	if len(nodes) > 0 {
-		condition = condition.Or("node_id IN ?", nodes)
+		condition = condition.Or("node_id IN ?", nodes).
+			Or("id IN (SELECT task_id FROM task_backup_source_nodes WHERE node_id IN ?)", nodes)
 	}
 	if len(policies) > 0 {
 		condition = condition.Or("policy_id IN ?", policies)
 	}
 	if len(keys) > 0 {
-		condition = condition.Or("node_id IN (SELECT id FROM nodes WHERE ssh_key_id IN ?)", keys)
+		condition = condition.Or("node_id IN (SELECT id FROM nodes WHERE ssh_key_id IN ?)", keys).
+			Or("id IN (SELECT task_id FROM task_backup_source_nodes WHERE node_id IN (SELECT id FROM nodes WHERE ssh_key_id IN ?))", keys)
 	}
 	var ids []uint
 	if err := query.Where(condition).Order("id").Pluck("id", &ids).Error; err != nil {
@@ -1231,6 +1233,12 @@ func evaluateConfigImportTasks(ctx context.Context, decision *configImportDecisi
 			sources, _, err := configImportedComposedSources(data)
 			if err != nil {
 				accumulator.rejected(configImportEntityTasks, index, name, configImportWarningInvalidInput)
+				continue
+			}
+			// The export format does not identify source nodes by a portable name.
+			// Numeric IDs from another installation must never become local bindings.
+			if sources.Version == 2 {
+				accumulator.rejected(configImportEntityTasks, index, name, configImportWarningComposedNodeMappingUnavailable)
 				continue
 			}
 			unavailable := false

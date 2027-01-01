@@ -1,7 +1,7 @@
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { Link, Navigate, useLocation, useNavigate, useOutletContext } from "react-router-dom";
 import { useTranslation } from "react-i18next";
-import { ArrowLeft, CircleCheck, CircleDashed, ClipboardList, FolderSearch, History, LayoutDashboard } from "lucide-react";
+import { ArrowLeft, CircleCheck, CircleDashed, ClipboardList, FolderSearch, History, Layers, LayoutDashboard } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import {
@@ -21,6 +21,8 @@ import {
   serializeBackupAssetsRoute,
   type BackupAssetsRouteState,
 } from "@/features/backup-assets/backup-assets-route-state";
+import { RecoveryBatchWizard } from "@/features/backup-assets/recovery-batch-wizard";
+import { readRecoveryBatchTaskIds } from "@/features/backup-assets/recovery-batch-model";
 import { RecoveryPlanWizard } from "@/features/backup-assets/recovery-plan-wizard";
 import { GuidedRecoveryProgress } from "@/features/backup-assets/guided-recovery-progress";
 import { RECOVERY_HISTORY_HEADING_ID, RecoveryHistoryPanel } from "@/features/backup-assets/recovery-history-panel";
@@ -73,6 +75,7 @@ function GuidedJobRoute({ route, planId }: { route: BackupAssetsRouteState; plan
                 key={planId}
                 planId={planId}
                 jobId={route.jobId ?? null}
+                showFollowupReceipt
                 onRouteChange={({ jobId }) => navigate(serializeBackupAssetsRoute({ ...route, jobId: jobId ?? undefined }), { replace: true })}
               />
             ) : (
@@ -195,12 +198,58 @@ interface RecoveryDefaultViewProps {
  */
 function RecoveryDefaultView({ token, role, authTransitioning, taskId, recoveryPointId }: RecoveryDefaultViewProps) {
   const { t } = useTranslation();
+  const location = useLocation();
+  const navigate = useNavigate();
   const outletFilesHref = useOutletContext<string | null>() ?? null;
   const dataRole = canAccessBackupData(role);
   const canBrowse = dataRole && !authTransitioning;
   const hasPoint = recoveryPointId !== undefined;
   const filesHref = recoveryFilesHref(taskId, recoveryPointId, outletFilesHref);
   const historyToken = role === "admin" && !authTransitioning ? token : null;
+  const canBatchRecover = historyToken !== null;
+  const navBatchTaskIds = useMemo(() => readRecoveryBatchTaskIds(location.state), [location.state]);
+  const [seenNavKey, setSeenNavKey] = useState<string | null>(() => (
+    navBatchTaskIds.length > 0 ? location.key : null
+  ));
+  const [wizardState, setWizardState] = useState<{ open: boolean; taskIds: number[] }>(() => ({
+    open: canBatchRecover && navBatchTaskIds.length > 0,
+    taskIds: navBatchTaskIds,
+  }));
+
+  if (navBatchTaskIds.length > 0 && seenNavKey !== location.key) {
+    setSeenNavKey(location.key);
+    if (canBatchRecover) {
+      setWizardState({ open: true, taskIds: navBatchTaskIds });
+    }
+  }
+
+  useEffect(() => {
+    if (navBatchTaskIds.length === 0) return;
+    navigate(
+      { pathname: location.pathname, search: location.search, hash: location.hash },
+      { replace: true, state: null },
+    );
+  }, [location.hash, location.pathname, location.search, navBatchTaskIds.length, navigate]);
+
+  const openWizard = () => {
+    if (!canBatchRecover) return;
+    setWizardState({ open: true, taskIds: taskId !== undefined ? [taskId] : [] });
+  };
+
+  if (canBatchRecover && wizardState.open) {
+    return (
+      <Stagger className="space-y-5">
+        <Reveal>
+          <RecoveryBatchWizard
+            key={JSON.stringify(wizardState.taskIds)}
+            initialTaskIds={wizardState.taskIds}
+            onClose={() => setWizardState({ open: false, taskIds: [] })}
+          />
+        </Reveal>
+      </Stagger>
+    );
+  }
+
   // Task context is a separate destination only once an exact point is the primary target.
   const taskDataHref = canBrowse && hasPoint && taskId !== undefined ? backupAssetsTaskContextHref(taskId) : null;
   const showOverviewSecondary = canBrowse && !hasPoint;
@@ -226,12 +275,18 @@ function RecoveryDefaultView({ token, role, authTransitioning, taskId, recoveryP
             token={historyToken}
             headingLevel="h2"
             headerAction={(
-              <Button size="sm" className={ACTION_CLASS} asChild>
-                <Link to={filesHref}>
-                  <FolderSearch className="size-4" aria-hidden />
-                  {t("backups.recovery.browsePoints")}
-                </Link>
-              </Button>
+              <div className="flex flex-wrap items-center gap-2">
+                <Button type="button" variant="outline" size="sm" className={ACTION_CLASS} onClick={openWizard}>
+                  <Layers className="size-4" aria-hidden />
+                  {t("backupAssets.batch.entryButton")}
+                </Button>
+                <Button size="sm" className={ACTION_CLASS} asChild>
+                  <Link to={filesHref}>
+                    <FolderSearch className="size-4" aria-hidden />
+                    {t("backups.recovery.browsePoints")}
+                  </Link>
+                </Button>
+              </div>
             )}
           />
         </Reveal>
@@ -296,6 +351,12 @@ function RecoveryDefaultView({ token, role, authTransitioning, taskId, recoveryP
                     </Link>
                   </Button>
                 )}
+                {canBatchRecover ? (
+                  <Button type="button" variant="outline" className={ACTION_CLASS} onClick={openWizard}>
+                    <Layers className="size-4" aria-hidden />
+                    {t("backupAssets.batch.entryButton")}
+                  </Button>
+                ) : null}
                 {historyToken !== null ? (
                   // The history sits below the evidence card, off the first screen on narrow layouts.
                   <Button

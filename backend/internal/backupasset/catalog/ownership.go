@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"xirang/backend/internal/backupasset"
+	"xirang/backend/internal/model"
 
 	"gorm.io/gorm"
 )
@@ -103,9 +104,10 @@ func (ownership *Ownership) AuthorizedPointIDs(
 				points.semantics, points.state, points.lineage_json`).
 		Where("points.id IN ?", unique)
 	if scope.Role == "operator" {
-		// Current ownership follows the live Task node. Historical point/link
-		// snapshots are validated together below as immutable lineage evidence.
-		query = query.
+		// Legacy lineage follows the live Task. A v2 point also requires the
+		// original source nodes, even if they were removed from that Task.
+		condition, args := model.TaskSourceOwnership("points.producing_task_id", "points.producing_task_run_id", scope.UserID)
+		query = query.Where(condition, args...).
 			Joins(`JOIN tasks AS producing_tasks ON producing_tasks.id = points.producing_task_id
 				AND producing_tasks.archived_at IS NULL`).
 			Joins("JOIN nodes AS producing_nodes ON producing_nodes.id = producing_tasks.node_id AND producing_nodes.archived = ?", false).

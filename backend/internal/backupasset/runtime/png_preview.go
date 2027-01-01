@@ -269,7 +269,7 @@ func (g *pngPreviewGate) lookup(ctx context.Context, a content.AuthorizedAsset, 
 		return state, "", err
 	}
 	profile, _ := capabilityspec.Lookup(capabilityspec.CapabilityMalwareScan, capabilityspec.ProfileSignatureScanV1, false)
-	ev, found, err := r.malwareEvidenceFor(ctx, a, profile, pipeline, scan.id, scan.attempt)
+	ev, found, err := r.malwareEvidenceFor(ctx, a, profile, pipeline, scan.id, scan.attempt, nil)
 	if err != nil || !found {
 		return state, "", err
 	}

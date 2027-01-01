@@ -137,6 +137,7 @@ func (err *planCreateFaultError) Unwrap() error {
 // source revision, and encrypted target details are private service-boundary
 // values and must not be projected into API responses.
 type CreatePlanRequest struct {
+	split             *splitTarget
 	RequesterID       uint
 	Endpoint          string
 	IdempotencyKey    string
@@ -1552,6 +1553,14 @@ func (service *PlanService) createPlanTx(
 	if err := revalidateSelectedEntries(ctx, tx, source, request.Selection.AssetRefs); err != nil {
 		return CreatePlanResult{}, sanitizePlanSourceError(ctx, err)
 	}
+	if request.split != nil {
+		if !source.composedRsync() || source.point.State != string(backupasset.RecoveryPointCommitted) || request.directTarget == nil {
+			return CreatePlanResult{}, ErrRecoverySourceChanged
+		}
+		if err := lockSplitNodesTx(ctx, tx, model.BackupAssetRecoveryPlan{TargetNodeID: request.Plan.Binding.Target.NodeID, DatabaseTargetNodeID: request.split.Y.NodeID, Endpoint: request.Endpoint, TargetMode: string(request.Plan.Binding.Target.Mode)}); err != nil {
+			return CreatePlanResult{}, err
+		}
+	}
 	var targetRoot settings.RecoveryTargetRootResolution
 	if request.directTarget != nil {
 		candidate := request.directTarget
@@ -1559,9 +1568,8 @@ func (service *PlanService) createPlanTx(
 			candidate.credential.node.ID != request.Plan.Binding.Target.NodeID {
 			return CreatePlanResult{}, ErrRecoveryTargetChanged
 		}
-		roots, listErr := settings.NewService(tx).ListRecoveryTargetRoots(ctx, candidate.credential.node.ID)
-		if listErr != nil || len(roots) != 0 {
-			return CreatePlanResult{}, ErrRecoveryTargetChanged
+		if err := validateGuidedParent(ctx, tx, candidate.credential.node.ID, candidate.parent, request.split != nil); err != nil {
+			return CreatePlanResult{}, err
 		}
 		digest, digestErr := settings.RecoveryTargetRootLocatorDigest(candidate.credential.node.ID, request.Plan.Binding.Target.RootID, candidate.parent)
 		if digestErr != nil || digest != request.Plan.Binding.Target.RootLocatorDigest ||
@@ -1581,6 +1589,9 @@ func (service *PlanService) createPlanTx(
 		return CreatePlanResult{}, ErrRecoveryPlanUnavailable
 	}
 	plan := recoveryPlanRow(request, keyDigest, planID, source, targetRoot, now)
+	if request.split != nil {
+		plan.DatabaseTargetNodeID = request.split.Y.NodeID
+	}
 	items, logicalBytes, err := recoveryPlanItemRows(ctx, tx, source, request.Selection, planID, now, request.Plan.Binding.Target.Mode)
 	if err != nil {
 		return CreatePlanResult{}, err
@@ -1591,8 +1602,16 @@ func (service *PlanService) createPlanTx(
 	if err := service.beforePlanPersist(planCreateBeforePlanInsert, -1); err != nil {
 		return CreatePlanResult{}, err
 	}
-	if err := tx.WithContext(ctx).Create(&plan).Error; err != nil {
+	// BeforeSave seals the locator in-place. The companion validation below
+	// must still compare the authenticated parent with its plaintext value.
+	insert := plan
+	if err := tx.WithContext(ctx).Create(&insert).Error; err != nil {
 		return CreatePlanResult{}, sanitizePlanDatabaseError(ctx, err)
+	}
+	if request.split != nil {
+		if err := persistSplitTarget(ctx, tx, plan, request.split); err != nil {
+			return CreatePlanResult{}, err
+		}
 	}
 	if request.directTarget != nil {
 		candidate := request.directTarget
@@ -1822,6 +1841,12 @@ func planIntentDigest(request CreatePlanRequest) string {
 		values = append(values, revision.MutableObservation.SourceFingerprint, revision.MutableObservation.CatalogGenerationID,
 			revision.MutableObservation.ObservedAt.UTC().Format(time.RFC3339Nano))
 	}
+	if request.split != nil {
+		values = append(values, "xirang/recovery/split/v1", request.split.digest())
+	}
+	if request.Endpoint == GuidedPlanEndpoint && request.Selection.wholeTree {
+		values = append(values, "xirang/recovery/ordinary-whole-tree/v1")
+	}
 	return framedDigest(planIntentDigestDomain, values...)
 }
 
@@ -1843,6 +1868,7 @@ func recoveryPlanRow(
 		SourceRevisionDigest:          binding.SourceRevisionDigest,
 		SourceRevisionKind:            string(binding.SourceRevision.Kind),
 		CatalogGenerationID:           request.Selection.CatalogGenerationID,
+		WholeTree:                     request.Endpoint == GuidedPlanEndpoint && request.Selection.wholeTree,
 		EncryptedSourceLocator:        source.point.EncryptedProviderLocator,
 		TargetMode:                    string(binding.Target.Mode),
 		TargetNodeID:                  binding.Target.NodeID,
@@ -2016,6 +2042,9 @@ func classifyPlanCreateError(ctx context.Context, err error) error {
 	if errors.Is(err, context.DeadlineExceeded) {
 		return context.DeadlineExceeded
 	}
+	if errors.Is(err, ErrSplitTargetUnavailable) {
+		return ErrSplitTargetUnavailable
+	}
 	if errors.Is(err, errPlanIdempotencyRace) || errors.Is(err, errPlanDatabaseBusy) ||
 		errors.Is(err, ErrInvalidRecoveryPlan) || errors.Is(err, ErrExactSelectionLimit) || errors.Is(err, ErrPlanIdempotencyConflict) ||
 		errors.Is(err, ErrRecoverySourceUnavailable) || errors.Is(err, ErrRecoverySourceChanged) ||
@@ -2043,6 +2072,8 @@ func publicPlanCreateError(ctx context.Context, err error) error {
 		return context.DeadlineExceeded
 	}
 	switch {
+	case errors.Is(err, ErrSplitTargetUnavailable):
+		return ErrSplitTargetUnavailable
 	case isPlanCreateFault(err):
 		return err
 	case errors.Is(err, ErrInvalidRecoveryPlan), errors.Is(err, ErrExactSelectionLimit), errors.Is(err, ErrPlanIdempotencyConflict),
@@ -2170,6 +2201,9 @@ func (validator *SourceValidator) FreezeSelection(ctx context.Context, request S
 			AssetRefs:           refs,
 			SourceRevision:      revision,
 		}, privateBinding)
+		if err == nil && ordinaryTreeSelection(source, request) {
+			selection.wholeTree, err = selectedAllRoots(ctx, tx, request)
+		}
 		return err
 	})
 	if err != nil {
@@ -2682,6 +2716,9 @@ func expandExactAssetRefs(
 	refs := make([]backupasset.AssetRef, 0, len(selected))
 	for _, ref := range selected {
 		refs = append(refs, ref)
+	}
+	if len(refs) == 0 && ordinaryTreeSelection(source, request) {
+		return nil, ErrEmptyRecoveryTree
 	}
 	return canonicalExactAssetRefs(source.point.ID, refs)
 }
@@ -3561,7 +3598,7 @@ func isAuthorizationFault(err error) bool {
 }
 
 func isAuthorizationPublicError(err error) bool {
-	return errors.Is(err, ErrInvalidRecoveryAuthorization) ||
+	return errors.Is(err, ErrSplitTargetUnavailable) || errors.Is(err, ErrInvalidRecoveryAuthorization) ||
 		errors.Is(err, ErrInvalidAuthorizationGrantSecret) ||
 		errors.Is(err, ErrAuthorizationIdempotencyConflict) ||
 		errors.Is(err, ErrAuthorizationProofUsed) ||
@@ -4553,7 +4590,7 @@ func (service *AuthorizationService) persistExecuteAuthorizationTx(
 		subtle.ConstantTimeCompare([]byte(grant.GrantHash), []byte(normalized.grantSecretHash)) != 1 {
 		return RecoveryAuthorizationResult{}, ErrAuthorizationDenied
 	}
-	if err := service.nodeAdmission.AdmitRecoveryTx(ctx, tx, plan.TargetNodeID); err != nil {
+	if err := service.admitPlanTargetsTx(ctx, tx, *plan); err != nil {
 		return RecoveryAuthorizationResult{}, ErrAuthorizationDenied
 	}
 	lockedCleanupKey, err := service.locatorKeys.LockActiveTx(ctx, tx, prepared.cleanupKey)
@@ -4661,7 +4698,8 @@ func (service *AuthorizationService) persistExecuteAuthorizationTx(
 	}
 	nodeLease := model.BackupAssetRecoveryNodeLease{
 		ID: nodeLeaseID, NodeID: plan.TargetNodeID, HolderKind: "recovery_job", JobID: jobID,
-		AttemptID: authorizationStringPointer(attemptID), OwnerID: "recovery-authorization",
+		DatabaseNodeID: plan.DatabaseTargetNodeID,
+		AttemptID:      authorizationStringPointer(attemptID), OwnerID: "recovery-authorization",
 		Fence: 1, State: "active", LeaseExpiresAt: leaseExpiresAt, CreatedAt: now, UpdatedAt: now,
 	}
 	if err := tx.WithContext(ctx).Create(&nodeLease).Error; err != nil {

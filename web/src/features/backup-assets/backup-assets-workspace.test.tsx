@@ -2907,13 +2907,14 @@ describe("BackupAssetsWorkspace guided Start dispatch", () => {
   const filesState = { usr: null, key: "files-entry", idx: 3 };
   const currentHref = () => `${window.location.pathname}${window.location.search}${window.location.hash}`;
 
-  async function renderGuided() {
+  async function renderGuided(options: { composedSource?: boolean } = {}) {
     setViewport(1440);
     window.history.replaceState(filesState, "", filesHref);
     guidedForm.props = null;
     const onRoutePatch = vi.fn();
     const selectedPoint = {
       ...recoveryPoint,
+      ...(options.composedSource ? { composedSource: true as const } : {}),
       recoveryEnabled: true,
       catalog: recoveryPoint.catalog.status === "available" ? {
         status: "available" as const,
@@ -3006,6 +3007,15 @@ describe("BackupAssetsWorkspace guided Start dispatch", () => {
 
     expect(onRoutePatch).not.toHaveBeenCalled();
     expect(currentHref()).toBe(expiry.at);
+  });
+
+  it("passes composedSource only when the selected recovery point is composed", async () => {
+    const single = await renderGuided();
+    expect(single.props.composedSource).toBeUndefined();
+    single.unmount();
+
+    const composed = await renderGuided({ composedSource: true });
+    expect(composed.props.composedSource).toBe(true);
   });
 
   it("follows an accepted Start only from the entry it owns", async () => {

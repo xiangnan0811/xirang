@@ -401,6 +401,11 @@ func (service *WorkerProtocolService) Pull(ctx context.Context, identity WorkerT
 	if result.RowsAffected != 1 {
 		return WorkerJobEnvelope{}, ErrAttemptLost
 	}
+	if descriptor.FinalSHA256V1 != "" {
+		descriptor.EntryFingerprint = descriptor.FinalSHA256V1
+		descriptor.FinalSHA256V1 = ""
+		descriptor.FinalSizeV1 = 0
+	}
 	effectiveDeadline := minimumTime(leased.Lease.WorkerLeaseExpiresAt, leased.Lease.RecoveryPointLeaseExpiresAt)
 	return WorkerJobEnvelope{
 		SchemaVersion: 1, ProtocolVersion: WorkerProtocolVersion,
@@ -559,6 +564,7 @@ func (service *WorkerProtocolService) ActivateInput(ctx context.Context, identit
 	var binding content.AttemptSourceBinding
 	var transitionRevision int64
 	var pngOwners int64
+	var sealed *sealedInputBinding
 	err := service.coordinator.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var job model.BackupAssetProcessingJob
 		result := tx.WithContext(ctx).Clauses(clause.Locking{Strength: "UPDATE"}).
@@ -577,6 +583,12 @@ func (service *WorkerProtocolService) ActivateInput(ctx context.Context, identit
 		}
 		if err := authorizeProtectedDatabaseInput(tx, descriptor, job.ID); err != nil {
 			return err
+		}
+		if descriptor.FinalSHA256V1 != "" {
+			sealed, err = authorizeSealedInput(tx, job, descriptor)
+			if err != nil {
+				return err
+			}
 		}
 		// PNG previews of mutable sources are process-bound. The existing
 		// workspace owner identifies these jobs even after Core restarts.
@@ -634,6 +646,20 @@ func (service *WorkerProtocolService) ActivateInput(ctx context.Context, identit
 		return WorkerInputActivation{}, errors.Join(ErrGrantDenied, err)
 	}
 	session, info, err := service.input.OpenSession(ctx, binding)
+	if err == nil && sealed != nil {
+		var wrapped content.AttemptInputSession
+		wrapped, err = openSealedInput(ctx, session, info, *sealed, binding.Limits, func() bool {
+			service.inputMu.Lock()
+			defer service.inputMu.Unlock()
+			owned, ok := service.inputSessions[activated.SessionID]
+			return ok && service.coordinator.utcNow().Before(owned.expiresAt.UTC())
+		})
+		if err != nil {
+			_ = session.Close()
+		} else {
+			session, info = wrapped, wrapped.Info()
+		}
+	}
 	if err == nil && pngOwners > 0 {
 		var checked content.AttemptInputSession
 		err = content.ErrAttemptSourceChanged
@@ -663,7 +689,8 @@ func (service *WorkerProtocolService) ActivateInput(ctx context.Context, identit
 		jobID: request.JobID, attemptID: request.AttemptID, expiresAt: activated.ExpiresAt,
 	}
 	service.inputMu.Lock()
-	if _, exists := service.inputSessions[activated.SessionID]; exists {
+	_, exists := service.inputSessions[activated.SessionID]
+	if exists || sealed != nil && !service.coordinator.utcNow().Before(activated.ExpiresAt.UTC()) {
 		service.inputMu.Unlock()
 		_ = session.Close()
 		return WorkerInputActivation{}, ErrGrantDenied

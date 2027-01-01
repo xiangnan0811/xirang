@@ -45,6 +45,7 @@ export const TasksTable = React.memo(function TasksTable({
   onViewHistory,
   canConnectTaskPreview,
   canBrowseBackupData,
+  canRecover = false,
   onConnectTaskPreview,
   canManageRsyncVersioning,
   onManageRsyncVersioning,
@@ -196,6 +197,7 @@ export const TasksTable = React.memo(function TasksTable({
                       canTriggerTasks={canTriggerTasks}
                       canConnectTaskPreview={canConnectTaskPreview}
                       canBrowseBackupData={canBrowseBackupData}
+                      canRecover={canRecover}
                       canManageRsyncVersioning={canManageRsyncVersioning}
                       canManageRcloneVersioning={canManageRcloneVersioning}
                       canManageComposedSetup={canManageComposedSetup}

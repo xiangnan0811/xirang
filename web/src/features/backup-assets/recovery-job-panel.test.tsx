@@ -95,6 +95,24 @@ function readyResults(): RecoveryResultPage {
 }
 
 describe("RecoveryJobPanel", () => {
+  it("reports actual two-machine bytes and distinguishes source verification from two copies", () => {
+    const page = itemPage();
+    page.items[0] = { ...page.items[0]!, placement: "source_only", bytesWritten: 0 };
+    page.items[1] = { ...page.items[1]!, placement: "both" };
+    const splitJob = job();
+    render(<RecoveryJobPanel
+      job={{ ...splitJob, progress: { ...splitJob.progress, transferTotalBytes: 900, transferConfirmedBytes: 200 } }}
+      itemPage={page} resultPage={null} onLoadItems={vi.fn()} onLoadResults={vi.fn()}
+      onDownloadResult={vi.fn()} onRetainResults={vi.fn()} onCleanupResults={vi.fn()}
+    />);
+    expect(screen.getByText(i18n.t("backupAssets.recovery.job.transferTotal")).nextElementSibling).toHaveTextContent("900 B");
+    expect(screen.getByText(i18n.t("backupAssets.recovery.job.bytesWritten")).nextElementSibling).toHaveTextContent("200 B");
+    const [source, shared] = within(screen.getByTestId("recovery-item-page")).getAllByRole("listitem");
+    expect(source).toHaveTextContent(i18n.t("backupAssets.recovery.job.placement.source_only"));
+    expect(source).toHaveTextContent("0 B");
+    expect(shared).toHaveTextContent("2 × 100 B");
+  });
+
   it("keeps the job outcome separate from cleanup lifecycle and pages bounded item rows", () => {
     const loadItems = vi.fn();
     render(
@@ -181,9 +199,16 @@ describe("RecoveryJobPanel", () => {
       status: "retry", reason: "identity_changed", retryAt: "2026-08-16T16:00:00Z",
     } }));
     expect(screen.getByText(i18n.t("backupAssets.recovery.job.workspace.identity_changed"))).toBeInTheDocument();
+    rerender(panel({ ...timedOut, workspaceCleanup: { status: "stopped", reason: "workspace_missing" } }));
+    expect(screen.getByText(i18n.t("backupAssets.recovery.job.workspace.title"))).toBeInTheDocument();
+    expect(screen.queryByText(i18n.t("backupAssets.recovery.job.workspace.workspace_missing"))).not.toBeInTheDocument();
+    expect(screen.getByText(i18n.t("backupAssets.guided.progress.workspaceStopped"))).toBeInTheDocument();
+    expect(screen.queryByText(i18n.t("backupAssets.recovery.job.workspace.cleaned"))).not.toBeInTheDocument();
+    expect(screen.queryByText(/Automatic recheck no earlier than|系统最早于.*自动复查/)).not.toBeInTheDocument();
+
     rerender(panel({ ...timedOut, workspaceCleanup: { status: "cleaned" } }));
     expect(screen.getByText(i18n.t("backupAssets.recovery.job.workspace.cleaned"))).toBeInTheDocument();
-    expect(screen.queryByText(/Automatic recheck|自动复查/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Automatic recheck no earlier than|系统最早于.*自动复查/)).not.toBeInTheDocument();
     expect(screen.getByTestId("recovery-job-outcome")).toHaveTextContent(i18n.t("backupAssets.recovery.job.outcome.succeeded"));
     expect(screen.queryByText(/Restore delivery needs attention|恢复交付需要处理/)).not.toBeInTheDocument();
     // The earlier time-out stays on record beside the newer check, and neither vouches for the data.

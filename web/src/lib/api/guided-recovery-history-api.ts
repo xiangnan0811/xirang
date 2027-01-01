@@ -5,13 +5,8 @@ import {
   type RecoveryJobOutcome,
   type RecoveryProduct,
 } from "./backup-recovery-api";
-import {
-  guidedAbsoluteLeaf,
-  isGuidedAbsoluteDestination,
-  isGuidedDestination,
-  type GuidedDeliveryPhase,
-} from "./guided-recovery-api";
-import { createNodesApi } from "./nodes-api";
+import { guidedAbsoluteLeaf, isGuidedAbsoluteDestination, isGuidedDestination } from "./guided-destination";
+import type { GuidedDeliveryPhase } from "./guided-recovery-api";
 
 /**
  * The signed-in admin's own guided restores (`GET /recovery-jobs`, schema 1), across every target node.
@@ -42,6 +37,7 @@ export interface GuidedHistoryItem {
   planId: string;
   recoveryPointId: string;
   targetNodeId: number;
+  databaseTargetNodeId: number | null;
   state: RecoveryJobOutcome;
   phase: GuidedDeliveryPhase;
   /** Epoch milliseconds of the server's UTC instants. */
@@ -58,6 +54,7 @@ export interface GuidedHistoryItem {
   taskId: number | null;
   taskName: string | null;
   nodeName: string | null;
+  databaseNodeName: string | null;
   failureCode: string | null;
   /** Latest later readiness check; state, phase and failure code stay the execution record. */
   guidedReadiness: GuidedReadiness | null;
@@ -72,6 +69,7 @@ export interface GuidedHistoryPage {
 export interface GuidedHistoryNode {
   id: number;
   name: string;
+  archived?: boolean;
 }
 
 export const GUIDED_HISTORY_MAX_LIMIT = 100;
@@ -147,6 +145,8 @@ export function mapGuidedHistoryItem(value: unknown): GuidedHistoryItem | null {
   const taskId = optional(value, "task_id", isPositiveId);
   const taskName = optional(value, "task_name", isLabel);
   const nodeName = optional(value, "node_name", isLabel);
+  const databaseTargetNodeId = optional(value, "database_target_node_id", isPositiveId);
+  const databaseNodeName = optional(value, "database_node_name", isLabel);
   const failureCode = optional(value, "failure_code", isFailureCode);
   const absoluteDestination = optional(value, "absolute_destination", isGuidedAbsoluteDestination);
   const guidedReadiness = mapGuidedReadiness(value.guided_readiness);
@@ -159,7 +159,11 @@ export function mapGuidedHistoryItem(value: unknown): GuidedHistoryItem | null {
     updatedAt === null || updatedAt < createdAt || !isCount(estimatedBytes) || !isCount(totalItems) ||
     !isCount(completedItems) || completedItems > totalItems || !isCount(bytesWritten) ||
     typeof filesPublished !== "boolean" || typeof startRequested !== "boolean" || !isGuidedDestination(destination) ||
-    taskId === undefined || taskName === undefined || nodeName === undefined || failureCode === undefined ||
+    taskId === undefined || taskName === undefined || nodeName === undefined ||
+    databaseTargetNodeId === undefined || databaseNodeName === undefined ||
+    (databaseTargetNodeId !== null && databaseTargetNodeId === value.target_node_id) ||
+    (databaseTargetNodeId === null && databaseNodeName !== null) ||
+    failureCode === undefined ||
     absoluteDestination === undefined || guidedReadiness === undefined ||
     (guidedReadiness !== null && (!filesPublished || guidedReadiness.checkedAt < createdAt)) ||
     (absoluteDestination !== null && guidedAbsoluteLeaf(absoluteDestination) !== destination)) {
@@ -170,6 +174,7 @@ export function mapGuidedHistoryItem(value: unknown): GuidedHistoryItem | null {
     planId: value.plan_id,
     recoveryPointId: value.recovery_point_id,
     targetNodeId: value.target_node_id,
+    databaseTargetNodeId,
     state,
     phase,
     createdAt,
@@ -185,6 +190,7 @@ export function mapGuidedHistoryItem(value: unknown): GuidedHistoryItem | null {
     taskId,
     taskName,
     nodeName,
+    databaseNodeName,
     failureCode,
     guidedReadiness,
   };
@@ -260,11 +266,20 @@ export function createGuidedRecoveryHistoryApi(
       return mapGuidedHistoryPage(await requester(`/recovery-jobs?${search}`, { token, signal: query.signal }));
     },
     async listNodes(token, signal) {
-      const nodes = await createNodesApi().getNodes(token, { signal });
-      return nodes
-        .filter((node) => isPositiveId(node.id) && isLabel(node.name))
-        .map((node) => ({ id: node.id, name: node.name }))
-        .sort((left, right) => left.name.localeCompare(right.name));
+      const raw = await requester("/nodes?include_archived=true", { token, signal });
+      if (!Array.isArray(raw)) throw new Error("invalid nodes response");
+      const nodes: GuidedHistoryNode[] = [];
+      const seen = new Set<number>();
+      for (const candidate of raw) {
+        if (!isRawObject(candidate) || !isPositiveId(candidate.id) || !isLabel(candidate.name)) continue;
+        if (candidate.archived !== undefined && typeof candidate.archived !== "boolean") continue;
+        if (seen.has(candidate.id)) continue;
+        seen.add(candidate.id);
+        nodes.push(candidate.archived === true
+          ? { id: candidate.id, name: candidate.name, archived: true }
+          : { id: candidate.id, name: candidate.name });
+      }
+      return nodes.sort((left, right) => left.name.localeCompare(right.name) || left.id - right.id);
     },
   };
 }

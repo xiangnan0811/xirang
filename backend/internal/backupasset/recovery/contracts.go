@@ -236,6 +236,7 @@ type ExactSelection struct {
 	SourceRevisionDigest string                 `json:"-"`
 
 	privateSourceBinding *frozenSourceBinding
+	wholeTree            bool
 }
 
 // ExactSelectionAuthority is the only portable authority projection of an

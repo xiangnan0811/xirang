@@ -34,7 +34,7 @@ func confidenceRankedRuns(db *gorm.DB, base *gorm.DB, partition string) ([]model
 
 // Select each task's latest applicable non-backup run without letting another
 // task, or a proven obsolete restore source, hide its current failure.
-func confidenceFallbackRuns(ctx context.Context, db *gorm.DB, taskIDs []uint, fingerprints map[uint]string) ([]model.TaskRun, error) {
+func confidenceFallbackRuns(ctx context.Context, db *gorm.DB, taskIDs []uint, fingerprints map[uint]string, needFilter bool, userID uint) ([]model.TaskRun, error) {
 	var runCase, sourceCase strings.Builder
 	runCase.WriteString("CASE r.task_id")
 	sourceCase.WriteString("CASE r.task_id")
@@ -62,6 +62,12 @@ func confidenceFallbackRuns(ctx context.Context, db *gorm.DB, taskIDs []uint, fi
 			AND LOWER(TRIM(COALESCE(source_run.trigger_type, ''))) NOT IN ('restore', 'drill', 'migration')
 			AND (source_run.node_id_snapshot <> current_task.node_id OR
 			(TRIM(COALESCE(source_run.backup_config_fingerprint, '')) <> '' AND source_run.backup_config_fingerprint <> `+sourceIdentity+`)))`, args...)
+	if needFilter {
+		condition, args := model.TaskSourceOwnership("r.task_id", "r.id", userID)
+		base = base.Where(condition, args...)
+		condition, args = model.TaskSourceOwnership("r.task_id", "r.backup_source_run_id", userID)
+		base = base.Where(condition, args...)
+	}
 	runs, err := confidenceRankedRuns(db.WithContext(ctx), base, "r.task_id")
 	if err == nil {
 		sort.Slice(runs, func(i, j int) bool { return confidenceRunAfter(runs[i], runs[j]) })
@@ -69,8 +75,12 @@ func confidenceFallbackRuns(ctx context.Context, db *gorm.DB, taskIDs []uint, fi
 	return runs, err
 }
 
-func confidenceRelevantRuns(ctx context.Context, db *gorm.DB, taskIDs, ownedIDs []uint, needFilter bool, fingerprints map[uint]string) ([]model.TaskRun, error) {
+func confidenceRelevantRuns(ctx context.Context, db *gorm.DB, taskIDs, ownedIDs []uint, needFilter bool, userID uint, fingerprints map[uint]string) ([]model.TaskRun, error) {
 	base := db.WithContext(ctx).Table("task_runs AS r").Joins("JOIN tasks AS current_task ON current_task.id = r.task_id AND current_task.node_id = r.node_id_snapshot").Where("r.task_id IN ?", taskIDs)
+	if needFilter {
+		condition, args := model.TaskSourceOwnership("r.task_id", "r.id", userID)
+		base = base.Where(condition, args...)
+	}
 	writer := base.Session(&gorm.Session{}).Where("LOWER(TRIM(COALESCE(r.trigger_type, ''))) NOT IN ? AND TRIM(COALESCE(r.backup_generation_state, '')) <> ?", []string{"restore", "drill", "migration"}, model.TaskRunGenerationStateNoStart)
 	result, err := confidenceRankedRuns(db.WithContext(ctx), writer, "r.task_id, r.node_id_snapshot")
 	if err != nil {
@@ -94,6 +104,8 @@ func confidenceRelevantRuns(ctx context.Context, db *gorm.DB, taskIDs, ownedIDs 
 	old := db.WithContext(ctx).Table("task_runs AS r").Joins("JOIN tasks AS current_task ON current_task.id = r.task_id AND current_task.node_id <> r.node_id_snapshot").Where("r.task_id IN ? AND r.node_id_snapshot > ? AND LOWER(TRIM(COALESCE(r.trigger_type, ''))) NOT IN ?", taskIDs, model.TaskRunNodeIDLegacyUnknown, []string{"restore", "drill"})
 	if needFilter {
 		old = old.Where("r.node_id_snapshot IN ?", ownedIDs)
+		condition, args := model.TaskSourceOwnership("r.task_id", "r.id", userID)
+		old = old.Where(condition, args...)
 	}
 	runs, err = confidenceRankedRuns(db.WithContext(ctx), old, "r.task_id")
 	if err != nil {
@@ -147,10 +159,14 @@ func confidenceDrillSourceObsolete(task model.Task, source model.TaskRun, exists
 
 // confidenceVisibleDrills pages until every task has its latest non-obsolete
 // drill or its history is exhausted. Only five historical previews are kept.
-func confidenceVisibleDrills(ctx context.Context, db *gorm.DB, policyID uint, taskIDs, ownedIDs []uint, needFilter bool, tasks map[uint]model.Task, fingerprints map[uint]string) ([]model.RestoreDrillEvidence, map[uint]bool, error) {
+func confidenceVisibleDrills(ctx context.Context, db *gorm.DB, policyID uint, taskIDs, ownedIDs []uint, needFilter bool, userID uint, tasks map[uint]model.Task, fingerprints map[uint]string) ([]model.RestoreDrillEvidence, map[uint]bool, error) {
 	base := db.WithContext(ctx).Table("restore_drill_evidences AS d").Where("d.policy_id = ? AND d.task_id IN ?", policyID, taskIDs)
 	if needFilter {
 		base = base.Where("d.sandbox_node_id IN ? AND d.task_run_id IN (SELECT id FROM task_runs WHERE node_id_snapshot IN ?) AND (d.source_task_run_id IS NULL OR d.source_task_run_id IN (SELECT id FROM task_runs WHERE node_id_snapshot IN ?))", ownedIDs, ownedIDs, ownedIDs)
+		condition, args := model.TaskSourceOwnership("d.task_id", "d.task_run_id", userID)
+		base = base.Where(condition, args...)
+		condition, args = model.TaskSourceOwnership("d.task_id", "d.source_task_run_id", userID)
+		base = base.Where(condition, args...)
 	}
 	remaining := make(map[uint]bool, len(taskIDs))
 	for _, id := range taskIDs {
@@ -250,6 +266,8 @@ func confidenceRunIDs(db *gorm.DB, ids []uint) ([]model.TaskRun, error) {
 // Its caches are scoped to the enclosing read-only snapshot.
 type confidenceFactResolver struct {
 	db              *gorm.DB
+	needFilter      bool
+	userID          uint
 	tasks           map[uint]model.Task
 	fingerprints    map[uint]string
 	resourceKeys    map[uint]string
@@ -277,7 +295,12 @@ func (r *confidenceFactResolver) applicable(ctx context.Context, facts []model.B
 			pointIDs = append(pointIDs, fact.EvidenceRef)
 		}
 	}
-	runs, err := confidenceRunIDs(r.db.WithContext(ctx), runIDs)
+	runQuery := r.db.WithContext(ctx)
+	if r.needFilter {
+		condition, args := model.TaskSourceOwnership("r.task_id", "r.id", r.userID)
+		runQuery = runQuery.Where(condition, args...)
+	}
+	runs, err := confidenceRunIDs(runQuery, runIDs)
 	if err != nil {
 		return nil, err
 	}

@@ -61,6 +61,7 @@ type QueryRequest struct {
 
 	OwnershipScoped  bool   `json:"-"`
 	OwnershipNodeIDs []uint `json:"-"`
+	hiddenTaskIDs    []uint
 }
 
 // RestrictToNodeIDs applies a server-side node ownership scope. It is not part
@@ -102,6 +103,13 @@ func Query(ctx context.Context, db *gorm.DB, req QueryRequest) (*QueryResponse, 
 	}
 	if db == nil {
 		return nil, errors.New("task statistics database is unavailable")
+	}
+	if req.OwnershipScoped {
+		hidden, err := model.TaskIDsWithUnownedSources(db.WithContext(ctx), req.OwnershipNodeIDs)
+		if err != nil {
+			return nil, err
+		}
+		req.hiddenTaskIDs = hidden
 	}
 
 	step := ComputeStepSeconds(req.End.Sub(req.Start))
@@ -162,7 +170,10 @@ func querySuccessRate(ctx context.Context, db *gorm.DB, req QueryRequest, step i
 	q := db.WithContext(ctx).Table("task_runs").
 		Select("task_id, status, finished_at").
 		Where("finished_at IS NOT NULL AND finished_at >= ? AND finished_at < ?", req.Start, req.End)
-	q = applyTaskOwnershipScope(q, req)
+	q = applyTaskOwnershipScope(q, req, "task_runs.task_id")
+	if req.OwnershipScoped && len(req.OwnershipNodeIDs) > 0 {
+		q = q.Where("NOT EXISTS (SELECT 1 FROM task_run_source_nodes AS source WHERE source.run_id = task_runs.id AND source.node_id NOT IN ?)", req.OwnershipNodeIDs)
+	}
 	if len(req.Filters.TaskIDs) > 0 {
 		q = q.Where("task_id IN ?", req.Filters.TaskIDs)
 	}
@@ -210,7 +221,10 @@ func queryThroughput(ctx context.Context, db *gorm.DB, req QueryRequest, step in
 	q := db.WithContext(ctx).Table("task_traffic_samples").
 		Select("task_id, throughput_mbps, sampled_at").
 		Where("sampled_at >= ? AND sampled_at < ?", req.Start, req.End)
-	q = applyTaskOwnershipScope(q, req)
+	q = applyTaskOwnershipScope(q, req, "task_traffic_samples.task_id")
+	if req.OwnershipScoped && len(req.OwnershipNodeIDs) > 0 {
+		q = model.ScopeTrafficRunSources(q, req.OwnershipNodeIDs)
+	}
 	if len(req.Filters.TaskIDs) > 0 {
 		q = q.Where("task_id IN ?", req.Filters.TaskIDs)
 	}
@@ -253,7 +267,10 @@ func queryDuration(ctx context.Context, db *gorm.DB, req QueryRequest, step int)
 	q := db.WithContext(ctx).Table("task_runs").
 		Select("task_id, duration_ms, finished_at").
 		Where("finished_at IS NOT NULL AND finished_at >= ? AND finished_at < ? AND duration_ms > 0", req.Start, req.End)
-	q = applyTaskOwnershipScope(q, req)
+	q = applyTaskOwnershipScope(q, req, "task_runs.task_id")
+	if req.OwnershipScoped && len(req.OwnershipNodeIDs) > 0 {
+		q = q.Where("NOT EXISTS (SELECT 1 FROM task_run_source_nodes AS source WHERE source.run_id = task_runs.id AND source.node_id NOT IN ?)", req.OwnershipNodeIDs)
+	}
 	if len(req.Filters.TaskIDs) > 0 {
 		q = q.Where("task_id IN ?", req.Filters.TaskIDs)
 	}
@@ -288,14 +305,19 @@ func queryDuration(ctx context.Context, db *gorm.DB, req QueryRequest, step int)
 
 // applyTaskOwnershipScope restricts task rows to tasks on the server-selected
 // node set. An empty set deliberately yields no rows rather than all rows.
-func applyTaskOwnershipScope(q *gorm.DB, req QueryRequest) *gorm.DB {
+func applyTaskOwnershipScope(q *gorm.DB, req QueryRequest, taskIDExpr string) *gorm.DB {
 	if !req.OwnershipScoped {
 		return q
 	}
 	if len(req.OwnershipNodeIDs) == 0 {
 		return q.Where("1 = 0")
 	}
-	return q.Where("task_id IN (SELECT id FROM tasks WHERE node_id IN ?)", req.OwnershipNodeIDs)
+	q = q.Where("task_id IN (SELECT id FROM tasks WHERE node_id IN ?)", req.OwnershipNodeIDs)
+	q = q.Where("NOT EXISTS (SELECT 1 FROM task_backup_source_nodes AS source WHERE source.task_id = "+taskIDExpr+" AND source.node_id NOT IN ?)", req.OwnershipNodeIDs)
+	if len(req.hiddenTaskIDs) > 0 {
+		q = q.Where("task_id NOT IN ?", req.hiddenTaskIDs)
+	}
+	return q
 }
 
 func keysOfSuccess(groups map[uint]map[int64][2]int) []uint {

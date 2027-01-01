@@ -866,7 +866,7 @@ func TestRecoveryListScheduledCleanupCandidatesGloballyOrdersLifecycleKinds(t *t
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := db.AutoMigrate(&model.Task{}, &model.TaskRun{}, &model.BackupAssetRecoveryJob{}, &model.BackupAssetRecoveryResultSet{},
+	if err := db.AutoMigrate(&model.Task{}, &model.TaskRun{}, &model.TaskRunSourceNode{}, &model.BackupAssetRecoveryPlan{}, &model.BackupAssetRecoveryJob{}, &model.BackupAssetRecoveryResultSet{},
 		&model.BackupAssetRecoveryNodeLease{}); err != nil {
 		t.Fatal(err)
 	}
@@ -994,7 +994,7 @@ func TestRecoveryListScheduledCleanupCandidatesDurablyRotatesFailedRows(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := db.AutoMigrate(&model.TaskRun{}, &model.BackupAssetRecoveryJob{}, &model.BackupAssetRecoveryResultSet{},
+	if err := db.AutoMigrate(&model.TaskRun{}, &model.TaskRunSourceNode{}, &model.BackupAssetRecoveryPlan{}, &model.BackupAssetRecoveryJob{}, &model.BackupAssetRecoveryResultSet{},
 		&model.BackupAssetRecoveryNodeLease{}); err != nil {
 		t.Fatal(err)
 	}
@@ -3420,30 +3420,17 @@ func TestRecoveryCleanupTargetValidationRejectsDriftAndLostFence(t *testing.T) {
 	t.Run("published marker creator drift before closing CAS", func(t *testing.T) {
 		fixture := newRecoveryResultLifecycleFixture(t)
 		_, drained, _ := fixture.preparePublishedCleanupDrained(t, "result-validation-creator-drift")
-		jobQueries := 0
-		callbackName := "task7:inject_cleanup_marker_creator_drift"
-		if err := fixture.db.Callback().Query().After("gorm:query").Register(callbackName, func(tx *gorm.DB) {
-			if tx.Statement == nil || tx.Statement.Table != (model.BackupAssetRecoveryJob{}).TableName() {
-				return
-			}
-			job, ok := tx.Statement.Dest.(*model.BackupAssetRecoveryJob)
-			if !ok {
-				return
-			}
-			jobQueries++
-			if jobQueries == 2 {
-				job.WorkspaceOwner = "drifted-marker-creator"
-				job.WorkspaceFence++
-			}
-		}); err != nil {
-			t.Fatalf("register marker creator drift: %v", err)
+		// Change the creator after the target observation, regardless of how
+		// many auxiliary reads are needed to establish the two-node fence.
+		fixture.target.afterObservation = func(permit TargetCleanupPermit, _ ValidateOwnedJobDirRequest) {
+			fixture.updateJob(t, map[string]any{
+				"workspace_owner": "drifted-marker-creator", "workspace_fence": permit.MarkerCreatorFence + 1,
+			})
 		}
-		t.Cleanup(func() { _ = fixture.db.Callback().Query().Remove(callbackName) })
-
 		_, err := fixture.service.ValidateRecoveryResultCleanup(context.Background(), drained)
 		assertSanitizedCleanupValidationFailure(t, err)
-		if jobQueries < 2 || fixture.target.calls != 1 || fixture.target.removeCalls != 0 {
-			t.Fatalf("marker creator drift queries=%d target=%d remove=%d", jobQueries, fixture.target.calls, fixture.target.removeCalls)
+		if fixture.target.calls != 1 || fixture.target.removeCalls != 0 {
+			t.Fatalf("marker creator drift target=%d remove=%d", fixture.target.calls, fixture.target.removeCalls)
 		}
 		fixture.assertPublishedCleanupValidationFailure(t, drained)
 	})
@@ -4200,6 +4187,11 @@ func newRecoveryResultLifecycleFixtureFromAuthorizationAllowEmpty(
 	if !authorization.db.Migrator().HasTable(&model.TaskRun{}) {
 		if err := authorization.db.AutoMigrate(&model.Task{}, &model.TaskRun{}); err != nil {
 			t.Fatalf("migrate result lifecycle TaskRun fixture: %v", err)
+		}
+	}
+	if !authorization.db.Migrator().HasTable(&model.TaskRunSourceNode{}) {
+		if err := authorization.db.AutoMigrate(&model.TaskRunSourceNode{}); err != nil {
+			t.Fatalf("migrate result lifecycle task source fixture: %v", err)
 		}
 	}
 	executed, err := authorization.service.Authorize(context.Background(), authorization.request)

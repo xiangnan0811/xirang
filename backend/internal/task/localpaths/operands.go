@@ -2,6 +2,7 @@
 package localpaths
 
 import (
+	"context"
 	"strings"
 
 	"xirang/backend/internal/backupsource"
@@ -11,13 +12,11 @@ import (
 
 // Sources returns only source paths that the task reads on Core. Restic and
 // Rclone execute on the SSH node; Rsync and composed captures may run locally.
-func Sources(task model.Task) ([]string, error) {
-	if strings.TrimSpace(task.Node.Host) != "" {
-		return nil, nil
-	}
+func Sources(ctx context.Context, task model.Task, resolve func(context.Context, uint) (model.Node, error)) ([]string, error) {
+	local := strings.TrimSpace(task.Node.Host) == ""
 	switch strings.ToLower(strings.TrimSpace(task.ExecutorType)) {
 	case "rsync":
-		if strings.TrimSpace(task.RsyncSource) != "" && !util.IsRemotePathSpec(task.RsyncSource) {
+		if local && strings.TrimSpace(task.RsyncSource) != "" && !util.IsRemotePathSpec(task.RsyncSource) {
 			return []string{task.RsyncSource}, nil
 		}
 	case backupsource.ExecutorType:
@@ -26,8 +25,24 @@ func Sources(task model.Task) ([]string, error) {
 			return nil, err
 		}
 		var paths []string
+		localNodes := make(map[uint]bool)
 		for _, source := range config.Sources {
-			if (source.Kind == backupsource.KindFiles || source.Kind == backupsource.KindSQLite) && !util.IsRemotePathSpec(source.Path) {
+			if source.Kind != backupsource.KindFiles && source.Kind != backupsource.KindSQLite {
+				continue
+			}
+			if config.Version == 2 {
+				var known bool
+				local, known = localNodes[source.NodeID]
+				if !known {
+					node, err := resolve(ctx, source.NodeID)
+					if err != nil {
+						return nil, err
+					}
+					local = strings.TrimSpace(node.Host) == ""
+					localNodes[source.NodeID] = local
+				}
+			}
+			if local && !util.IsRemotePathSpec(source.Path) {
 				paths = append(paths, source.Path)
 			}
 		}

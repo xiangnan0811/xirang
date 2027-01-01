@@ -103,7 +103,7 @@ func NewProductionGuidedDelivery(target TargetPort) (GuidedDeliveryPort, error) 
 		if !binding.valid() {
 			return nil, GuidedDeliveryFailure{Code: "unavailable"}
 		}
-		if owner, ok := ctx.Value(guidedClaimHelperKey{}).(*guidedClaimHelper); ok && request.Direct {
+		if owner, ok := ctx.Value(guidedClaimHelperKey{}).(*guidedClaimHelper); ok && request.Direct && request.NodeID != request.DatabaseNodeID {
 			if request != owner.request {
 				invalidateGuidedClaim(ctx)
 				return nil, GuidedDeliveryFailure{Code: "unavailable"}
@@ -114,7 +114,11 @@ func NewProductionGuidedDelivery(target TargetPort) (GuidedDeliveryPort, error) 
 			}
 			return helper, nil
 		}
-		session, err := concrete.sessions.Open(withoutGuidedTransport(ctx), binding, TargetPurposeWrite, request.JobID)
+		purpose := TargetPurposeWrite
+		if operation == "cleanup_workspace" {
+			purpose = TargetPurposeCleanup
+		}
+		session, err := concrete.sessions.Open(withoutGuidedTransport(ctx), binding, purpose, request.JobID)
 		if err != nil {
 			return nil, GuidedDeliveryFailure{Code: "unavailable"}
 		}
@@ -123,7 +127,7 @@ func NewProductionGuidedDelivery(target TargetPort) (GuidedDeliveryPort, error) 
 			return nil, GuidedDeliveryFailure{Code: "unavailable"}
 		}
 		if request.Direct {
-			identity, _, _, probeErr := probeGuidedDirectSSH(ctx, session.sshClient, request.RootLocator, request.Name, operation != "launch")
+			identity, _, _, probeErr := probeGuidedDirectSSH(ctx, session.sshClient, request.RootLocator, request.Name, operation != "launch" && operation != "cleanup_workspace")
 			if probeErr != nil || identity != request.ExpectedParent || permit.Validate(ctx, request) != nil {
 				_ = session.Close()
 				return nil, GuidedDeliveryFailure{Code: "unavailable"}
@@ -211,6 +215,10 @@ func guidedClose(helper guidedHelper, resultErr *error) {
 }
 
 func guidedRun(ctx context.Context, helper guidedHelper, permit GuidedDeliveryPermit, request GuidedDeliveryRequest, frame recoveryhelpertransport.Frame, wire recoverytarget.Request) (recoverytarget.Response, error) {
+	return guidedRunBeforeStart(ctx, helper, permit, request, frame, wire, nil)
+}
+
+func guidedRunBeforeStart(ctx context.Context, helper guidedHelper, permit GuidedDeliveryPermit, request GuidedDeliveryRequest, frame recoveryhelpertransport.Frame, wire recoverytarget.Request, finalCheck func(context.Context) error) (recoverytarget.Response, error) {
 	operation := wire.Operation
 	if wire.Launch != nil {
 		operation = wire.Launch.Action
@@ -218,11 +226,23 @@ func guidedRun(ctx context.Context, helper guidedHelper, permit GuidedDeliveryPe
 	if operation == "recheck" {
 		operation = "check"
 	}
+	// Private helper actions have no schema-1 operation value. Keep the
+	// stage and counters readable when the live tracker disappears.
+	switch operation {
+	case "pg_import", "pg_verify", "pg_network", "create_workspace", "cleanup_workspace":
+		operation = ""
+	}
 	// Read-only checks still validate immediately before dispatch. Avoid a
 	// second full remote authority observation in the same invocation.
 	if wire.Operation != "recheck" && permit.Validate(ctx, request) != nil {
 		invalidateBorrowedGuidedHelper(helper)
 		return recoverytarget.Response{}, GuidedDeliveryFailure{Code: "unavailable"}
+	}
+	if opening, _ := ctx.Value(guidedOpeningKey{}).(*guidedOpening); opening != nil {
+		// Drop the sealed observation before sending any command. In particular,
+		// the launch session can outlive a large source catalog by many minutes.
+		opening.observed = observedRecoveryAuthority{}
+		ctx = context.WithValue(ctx, guidedOpeningKey{}, (*guidedOpening)(nil))
 	}
 	commandCtx, cancel := context.WithTimeout(ctx, guidedCommandTimeout)
 	defer cancel()
@@ -231,9 +251,18 @@ func guidedRun(ctx context.Context, helper guidedHelper, permit GuidedDeliveryPe
 		if wire.Operation == "recheck" {
 			ctx = context.WithValue(ctx, guidedCheckingPermitKey{}, true)
 		}
+		if finalCheck != nil {
+			ctx = context.WithValue(ctx, guidedPermitEvidenceKey{}, new(observedRecoveryAuthority))
+		}
 		if err := permit.Validate(ctx, request); err != nil {
 			validationErr = err
 			return err
+		}
+		if finalCheck != nil {
+			if err := finalCheck(ctx); err != nil {
+				validationErr = err
+				return err
+			}
 		}
 		guidedOperation(ctx, operation, operation == "check")
 		return nil
@@ -256,7 +285,7 @@ func guidedRun(ctx context.Context, helper guidedHelper, permit GuidedDeliveryPe
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
 	var extra any
-	if len(data) > recoveryhelpertransport.MaxResponseBytes || decoder.Decode(&response) != nil || decoder.Decode(&extra) != io.EOF || response.Version != recoverytarget.SchemaVersion {
+	if len(data) > recoveryhelpertransport.MaxResponseBytes || decoder.Decode(&response) != nil || decoder.Decode(&extra) != io.EOF || response.Version != recoverytarget.SchemaVersion || (response.PGNetwork != nil && wire.Operation != "pg_network") {
 		invalidateBorrowedGuidedHelper(helper)
 		return recoverytarget.Response{}, ErrGuidedDeliveryUnknown
 	}
@@ -296,12 +325,13 @@ func (transport *guidedTransport) Inspect(ctx context.Context, permit GuidedDeli
 	}
 	ctx, cancel := context.WithTimeout(ctx, guidedCommandTimeout)
 	defer cancel()
-	helper, err := guidedOpen(ctx, transport, permit, request, frame, wire.Operation)
+	openingCtx := guidedOpeningContext(ctx)
+	helper, err := guidedOpen(openingCtx, transport, permit, request, frame, wire.Operation)
 	if err != nil {
 		return GuidedDeliveryInspection{}, err
 	}
 	defer guidedClose(helper, &resultErr)
-	response, err := guidedRun(ctx, helper, permit, request, frame, wire)
+	response, err := guidedRun(openingCtx, helper, permit, request, frame, wire)
 	if err != nil {
 		return GuidedDeliveryInspection{}, err
 	}
@@ -332,12 +362,13 @@ func (transport *guidedTransport) Prepare(ctx context.Context, permit GuidedDeli
 	}
 	ctx, cancel := context.WithTimeout(ctx, guidedCommandTimeout)
 	defer cancel()
-	helper, err := guidedOpen(ctx, transport, permit, request, frame, wire.Operation)
+	openingCtx := guidedOpeningContext(ctx)
+	helper, err := guidedOpen(openingCtx, transport, permit, request, frame, wire.Operation)
 	if err != nil {
 		return GuidedPayloadReceipt{}, err
 	}
 	defer guidedClose(helper, &resultErr)
-	response, err := guidedRun(ctx, helper, permit, request, frame, wire)
+	response, err := guidedRun(openingCtx, helper, permit, request, frame, wire)
 	if err != nil {
 		return GuidedPayloadReceipt{}, err
 	}
@@ -353,6 +384,9 @@ func (transport *guidedTransport) Prepare(ctx context.Context, permit GuidedDeli
 func (transport *guidedTransport) Publish(ctx context.Context, permit GuidedDeliveryPermit, request GuidedDeliveryRequest, inspection GuidedDeliveryInspection, payload GuidedPayloadReceipt, items []recoverytarget.Item) (result GuidedPublicationReceipt, resultErr error) {
 	wire := guidedFrame(request, "publish")
 	wire.Expected, wire.ExpectedWorkspaceMarkerSHA256, wire.ExpectedPayloadIdentity, wire.Items = &inspection.Identity, payload.MarkerSHA256, &payload.Identity, items
+	if err := recoverytarget.PrepareConfigPublication(&wire); err != nil {
+		return GuidedPublicationReceipt{}, err
+	}
 	frame, err := guidedPrepareFrame(wire)
 	if err != nil {
 		return GuidedPublicationReceipt{}, err
@@ -363,12 +397,13 @@ func (transport *guidedTransport) Publish(ctx context.Context, permit GuidedDeli
 	}
 	ctx, cancel := context.WithTimeout(ctx, guidedCommandTimeout)
 	defer cancel()
-	helper, err := guidedOpen(ctx, transport, permit, request, frame, wire.Operation)
+	openingCtx := guidedOpeningContext(ctx)
+	helper, err := guidedOpen(openingCtx, transport, permit, request, frame, wire.Operation)
 	if err != nil {
 		return GuidedPublicationReceipt{}, err
 	}
 	defer guidedClose(helper, &resultErr)
-	response, err := guidedRun(ctx, helper, permit, request, frame, wire)
+	response, err := guidedRun(openingCtx, helper, permit, request, frame, wire)
 	if err != nil {
 		return GuidedPublicationReceipt{}, err
 	}
@@ -376,7 +411,7 @@ func (transport *guidedTransport) Publish(ctx context.Context, permit GuidedDeli
 		response.ItemCount != count || response.LogicalBytes != size || response.Identity != nil || response.AvailableBytes != nil || response.PayloadIdentity != nil || response.Launch != nil {
 		return GuidedPublicationReceipt{}, ErrGuidedDeliveryUnknown
 	}
-	return GuidedPublicationReceipt{Identity: *response.PublishedIdentity, ItemCount: count, LogicalBytes: size}, nil
+	return GuidedPublicationReceipt{Identity: *response.PublishedIdentity, ItemCount: count, LogicalBytes: size, FidelityLimited: &response.FidelityLimited}, nil
 }
 
 func guidedLaunchServiceValid(service string) bool {
@@ -393,6 +428,24 @@ func guidedLaunchServiceValid(service string) bool {
 		return false
 	}
 	return true
+}
+
+// Only the dispatch that received the refusal may settle its pending effect.
+// A failed local receipt commit requires a locked read before classification.
+type guidedEffectFailure struct {
+	effect    GuidedLaunchEffect
+	cause     error
+	recording bool
+}
+
+func (f *guidedEffectFailure) Error() string { return f.cause.Error() }
+func (f *guidedEffectFailure) Unwrap() error { return f.cause }
+
+func guidedDispatchFailure(effect GuidedLaunchEffect, err error) error {
+	if _, unknown := guidedFailureCode(err); unknown {
+		return ErrGuidedDeliveryUnknown
+	}
+	return &guidedEffectFailure{effect: effect, cause: err}
 }
 
 func guidedLaunchResult(response recoverytarget.Response) (*recoverytarget.LaunchResult, error) {
@@ -433,27 +486,100 @@ func (transport *guidedTransport) Launch(ctx context.Context, permit GuidedDeliv
 	if err != nil || count != publication.ItemCount || size != publication.LogicalBytes {
 		return GuidedLaunchOutcome{}, GuidedDeliveryFailure{Code: "invalid_request"}
 	}
+	launchItems, err := recoverytarget.PrepareConfigLaunch(items)
+	if err != nil {
+		return GuidedLaunchOutcome{}, GuidedDeliveryFailure{Code: "source_drift"}
+	}
 	wire := guidedFrame(request, "launch")
-	wire.Expected, wire.ExpectedPublishedIdentity, wire.Items = &inspection.Identity, &publication.Identity, items
+	wire.Expected, wire.ExpectedPublishedIdentity, wire.Items = &inspection.Identity, &publication.Identity, launchItems
 	wire.Launch = &recoverytarget.LaunchCommand{Action: "describe", ManifestSHA256: request.LaunchManifestDigest}
+	if split := callbacks.split; split != nil {
+		if request != split.x || request.Management != "compose" || !split.target.validPair() || !sameSplitImports(callbacks.pgImports, split.target.Imports) {
+			return GuidedLaunchOutcome{}, ErrRecoveryWorkerFenceLost
+		}
+		wire.Launch.PGSplit = split.target.pgNetwork()
+	} else if request.DatabaseNodeID != 0 {
+		return GuidedLaunchOutcome{}, ErrRecoveryWorkerFenceLost
+	}
+	clusterOnly := request.Management == "postgres_cluster"
+	if clusterOnly {
+		imports := callbacks.pgImports
+		if len(imports) != 1 || imports[0].Scope != "cluster" || imports[0].SHA256 != request.LaunchManifestDigest || imports[0].Service != "" || imports[0].Database != "" {
+			return GuidedLaunchOutcome{}, GuidedDeliveryFailure{Code: "invalid_request"}
+		}
+		wire.Launch.Action, wire.Launch.PGImports = "pg_import", imports
+	}
 	frame, err := guidedPrepareFrame(wire)
 	if err != nil {
 		return GuidedLaunchOutcome{}, err
 	}
 	ctx, cancel := context.WithTimeout(ctx, guidedSessionTimeout)
 	defer cancel()
-	helper, err := guidedOpen(ctx, transport, permit, request, frame, wire.Operation)
+	openingCtx := guidedOpeningContext(ctx)
+	helper, err := guidedOpen(openingCtx, transport, permit, request, frame, wire.Operation)
 	if err != nil {
 		return GuidedLaunchOutcome{}, err
 	}
 	defer guidedClose(helper, &resultErr)
 	dispatch := func(frame recoveryhelpertransport.Frame, command recoverytarget.LaunchCommand) (*recoverytarget.LaunchResult, error) {
 		wire.Launch = &command
-		response, err := guidedRun(ctx, helper, permit, request, frame, wire)
+		var finalCheck func(context.Context) error
+		if split := callbacks.split; split != nil && command.Action == "compose_up" {
+			finalCheck = func(ctx context.Context) error { return split.verifyTargets(ctx, publication, command.PGContainers) }
+		}
+		runCtx := ctx
+		// Only describe immediately follows opening. Other frames follow an
+		// effect transaction (including the legacy cluster-only import).
+		if command.Action == "describe" {
+			runCtx = openingCtx
+		}
+		response, err := guidedRunBeforeStart(runCtx, helper, permit, request, frame, wire, finalCheck)
 		if err != nil {
+			if response.Launch != nil || response.Identity != nil || response.AvailableBytes != nil || response.PayloadIdentity != nil || response.PublishedIdentity != nil || response.ItemCount != 0 || response.LogicalBytes != 0 || response.FidelityLimited {
+				return nil, ErrGuidedDeliveryUnknown
+			}
 			return nil, err
 		}
-		return guidedLaunchResult(response)
+		if response.Launch != nil && response.Launch.PGIdentities != nil && (command.Action != "pg_verify" || response.Launch.Status != recoverydocker.OK) {
+			return nil, ErrGuidedDeliveryUnknown
+		}
+		if command.Action != "pg_import" && response.Launch != nil && (response.Launch.PGImported != nil || response.Launch.PGContainers != nil) {
+			return nil, ErrGuidedDeliveryUnknown
+		}
+		result, err := guidedLaunchResult(response)
+		// Only an unambiguous negative response proves no import/start.
+		// Never erase the dispatch on a contradictory partial receipt.
+		if r := response.Launch; err != nil && r != nil && (r.PGImported != nil || r.PGContainers != nil || r.ObjectID != "" || r.Ready || r.ProjectName != "" || r.ServicesEvidence != nil || r.Services != nil || r.BindIdentities != nil || r.ServiceMetadata != nil || r.ProbePort != nil) {
+			return nil, ErrGuidedDeliveryUnknown
+		}
+		if response.Launch != nil && response.Launch.PGRoleBlocked {
+			if response.Launch.Status != recoverydocker.Rejected || len(command.PGImports) == 0 || !errors.Is(err, GuidedDeliveryFailure{Code: "launch_failed"}) || response.Launch.PGImported != nil || response.Launch.PGContainers != nil {
+				return nil, ErrGuidedDeliveryUnknown
+			}
+			return nil, ErrGuidedPGRoleBlocked
+		}
+		return result, err
+	}
+	importDatabase := func(frame recoveryhelpertransport.Frame, pg recoverytarget.LaunchCommand) ([]string, error) {
+		entry := guidedImportEffect(request.IntentDigest, pg.PGImports)
+		if err := callbacks.BeginEffect(ctx, entry); err != nil {
+			return nil, err
+		}
+		result, err := dispatch(frame, pg)
+		if err != nil {
+			return nil, guidedDispatchFailure(entry, err)
+		}
+		if result.Status != recoverydocker.OK || result.ObjectID != "" || result.Ready || result.ProjectName != "" || result.BindIdentities != nil || result.ServiceMetadata != nil || result.ProbePort != nil || len(result.ServicesEvidence) != 0 || len(result.Services) != 0 || !matchesGuidedImports(pg.PGImports, result.PGImported) || !validGuidedContainers(result.PGContainers, len(pg.PGImports)) {
+			return nil, ErrGuidedDeliveryUnknown
+		}
+		if err := callbacks.RecordReceipt(ctx, GuidedLaunchEffectReceipt{Effect: entry, PGImported: result.PGImported, PGContainers: result.PGContainers}); err != nil {
+			return nil, &guidedEffectFailure{effect: entry, cause: ErrGuidedDeliveryUnknown, recording: true}
+		}
+		return result.PGContainers, nil
+	}
+	if clusterOnly {
+		_, err := importDatabase(frame, *wire.Launch)
+		return GuidedLaunchOutcome{}, err
 	}
 	description, err := dispatch(frame, *wire.Launch)
 	if err != nil {
@@ -537,8 +663,35 @@ func (transport *guidedTransport) Launch(ctx context.Context, permit GuidedDeliv
 	images := make(map[string]string, len(description.Services))
 	containers := make(map[string]string, len(description.Services))
 	networks := make(map[string]string, len(description.Services))
+	var bridges map[string]string
 	if request.Management == "compose" {
 		command := base("compose_up", "")
+		if split := callbacks.split; split != nil {
+			if err := split.verifyTargets(ctx, publication, nil); err != nil {
+				return GuidedLaunchOutcome{}, GuidedDeliveryFailure{Code: "unavailable"}
+			}
+			pg, err := split.importDatabase(ctx, transport, callbacks)
+			if err != nil {
+				return GuidedLaunchOutcome{}, err
+			}
+			command, err = split.verifyBeforeStart(ctx, pg, publication, wire, dispatch)
+			if err != nil {
+				return GuidedLaunchOutcome{}, err
+			}
+		} else if imports := callbacks.pgImports; len(imports) != 0 {
+			pg := base("pg_import", "")
+			pg.PGImports = imports
+			wire.Launch = &pg
+			frame, err := guidedPrepareFrame(wire)
+			if err != nil {
+				return GuidedLaunchOutcome{}, err
+			}
+			command.PGContainers, err = importDatabase(frame, pg)
+			if err != nil {
+				return GuidedLaunchOutcome{}, err
+			}
+			command.PGImports = imports
+		}
 		wire.Launch = &command
 		frame, err := guidedPrepareFrame(wire)
 		if err != nil {
@@ -550,10 +703,19 @@ func (transport *guidedTransport) Launch(ctx context.Context, permit GuidedDeliv
 		}
 		result, err := dispatch(frame, command)
 		if err != nil {
-			return GuidedLaunchOutcome{}, err
+			return GuidedLaunchOutcome{}, guidedDispatchFailure(entry, err)
 		}
 		receipt := GuidedLaunchEffectReceipt{Effect: entry, ProjectName: result.ProjectName, ServicesEvidence: result.ServicesEvidence}
+		if callbacks.split != nil {
+			receipt.SplitNetwork = callbacks.split.target.X.Network.ID
+			if !callbacks.split.target.matchesApplicationPorts(receipt.ServicesEvidence) {
+				return GuidedLaunchOutcome{}, ErrGuidedDeliveryUnknown
+			}
+		}
 		if result.Status != recoverydocker.OK || result.ObjectID != "" || result.Ready || result.BindIdentities != nil || result.ProbePort != nil || result.ServiceMetadata != nil || len(result.Services) != 0 || !validGuidedComposeReceipt(receipt, request.JobID) || len(receipt.ServicesEvidence) != len(description.Services) {
+			return GuidedLaunchOutcome{}, ErrGuidedDeliveryUnknown
+		}
+		if callbacks.split == nil && !guidedContainsDatabase(receipt, command.PGContainers) {
 			return GuidedLaunchOutcome{}, ErrGuidedDeliveryUnknown
 		}
 		for _, service := range receipt.ServicesEvidence {
@@ -561,6 +723,12 @@ func (transport *guidedTransport) Launch(ctx context.Context, permit GuidedDeliv
 				return GuidedLaunchOutcome{}, ErrGuidedDeliveryUnknown
 			}
 			images[service.Service], networks[service.Service], containers[service.Service] = service.ImageID, service.NetworkID, service.ContainerID
+			if service.BridgeID != "" {
+				if bridges == nil {
+					bridges = make(map[string]string)
+				}
+				bridges[service.Service] = service.BridgeID
+			}
 			ports[service.Service] = service.ProbePort
 			if service.Metadata != nil {
 				values := append([]recoverytarget.LaunchPort{}, service.Metadata.Ports...)
@@ -623,6 +791,7 @@ func (transport *guidedTransport) Launch(ctx context.Context, permit GuidedDeliv
 	for _, service := range description.Services {
 		command := base("recheck", service)
 		command.ImageID, command.NetworkID, command.ContainerID = images[service], networks[service], containers[service]
+		command.BridgeID = bridges[service]
 		command.ProbePort = ports[service]
 		command.Ports = servicePorts[service]
 		delay := guidedReadinessInitialDelay

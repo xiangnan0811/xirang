@@ -341,6 +341,23 @@ func (service *PublicationService) prepareManagedRsyncEvidence(ctx context.Conte
 		_ = token.Close()
 		return nil, err
 	}
+	if isComposedTask(runtime.task) {
+		cfg, decodeErr := backupsource.Decode(runtime.task.BackupSourcesJSON)
+		if decodeErr != nil {
+			_ = token.Close()
+			return nil, fmt.Errorf("%w: invalid composed sources", backupasset.ErrInvalidState)
+		}
+		if cfg.Version == 2 {
+			local, locationErr := composedSourceLocations(service.db.WithContext(ctx), runtime.task)
+			if locationErr == nil {
+				locationErr = validateComposedLocalSourceSeparation(ctx, runtime.task, runtime.binding.ManagedRootLocator, local)
+			}
+			if locationErr != nil {
+				_ = token.Close()
+				return nil, locationErr
+			}
+		}
+	}
 	leaseConfig, err := service.foundation.LeaseConfig()
 	if err != nil {
 		_ = token.Close()

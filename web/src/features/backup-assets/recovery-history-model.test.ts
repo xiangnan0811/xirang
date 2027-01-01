@@ -2,13 +2,19 @@ import { describe, expect, it } from "vitest";
 
 import type { GuidedHistoryItem } from "@/lib/api/guided-recovery-history-api";
 import { parseBackupAssetsRoute } from "./backup-assets-route-state";
-import { localDayBound, recoveryHistoryDetailHref, recoveryHistoryStatus } from "./recovery-history-model";
+import {
+  localDayBound,
+  recoveryHistoryDetailHref,
+  recoveryHistoryHasReadiness,
+  recoveryHistoryStatus,
+} from "./recovery-history-model";
 
 const base: GuidedHistoryItem = {
   jobId: "6".repeat(32), planId: "1".repeat(32), recoveryPointId: "3".repeat(32), targetNodeId: 9,
-  state: "running", phase: "awaiting_files", createdAt: 0, updatedAt: 0, estimatedBytes: 0, totalItems: 7,
-  completedItems: 3, bytesWritten: 0, filesPublished: false, startRequested: true, destination: "kuma",
-  absoluteDestination: null, taskId: null, taskName: null, nodeName: null, failureCode: null, guidedReadiness: null,
+  databaseTargetNodeId: null, state: "running", phase: "awaiting_files", createdAt: 0, updatedAt: 0,
+  estimatedBytes: 0, totalItems: 7, completedItems: 3, bytesWritten: 0, filesPublished: false, startRequested: true,
+  destination: "kuma", absoluteDestination: null, taskId: null, taskName: null, nodeName: null,
+  databaseNodeName: null, failureCode: null, guidedReadiness: null,
 };
 
 describe("recoveryHistoryStatus", () => {
@@ -60,11 +66,44 @@ describe("recoveryHistoryStatus", () => {
       .toEqual({ key: "deliveredUnknown", tone: "warning", inProgress: false });
   });
 
-  it("withdraws an earlier success when the latest check is not ready", () => {
+  it("withdraws an earlier success when the latest check is not ready or unknown", () => {
     expect(recoveryHistoryStatus({
       ...base, state: "succeeded", phase: "succeeded", filesPublished: true,
       guidedReadiness: { status: "not_ready", checkedAt: 1 },
     })).toEqual({ key: "readinessFailed", tone: "warning", inProgress: false });
+    expect(recoveryHistoryStatus({
+      ...base, state: "succeeded", phase: "succeeded", filesPublished: true,
+      guidedReadiness: { status: "unknown", checkedAt: 2 },
+    })).toEqual({ key: "deliveredUnknown", tone: "warning", inProgress: false });
+  });
+
+  it("lets a later ready check supersede an unavailable failure after checking", () => {
+    expect(recoveryHistoryStatus({
+      ...base, state: "needs_attention", phase: "failed", filesPublished: true,
+      failureCode: "unavailable", guidedReadiness: { status: "ready", checkedAt: 1 },
+    })).toEqual({ key: "ready", tone: "success", inProgress: false });
+  });
+
+  it("does not apply a readiness check to canceled, running or files-only jobs", () => {
+    const canceled: GuidedHistoryItem = {
+      ...base, state: "canceled", phase: "failed", filesPublished: true,
+      guidedReadiness: { status: "ready", checkedAt: 1 },
+    };
+    expect(recoveryHistoryHasReadiness(canceled)).toBe(false);
+    expect(recoveryHistoryStatus(canceled)).toEqual({ key: "appFailed", tone: "warning", inProgress: false });
+
+    const filesOnly: GuidedHistoryItem = {
+      ...base, state: "succeeded", phase: "succeeded", filesPublished: true, startRequested: false,
+      guidedReadiness: { status: "ready", checkedAt: 1 },
+    };
+    expect(recoveryHistoryHasReadiness(filesOnly)).toBe(false);
+    expect(recoveryHistoryStatus(filesOnly)).toEqual({ key: "delivered", tone: "success", inProgress: false });
+
+    const running: GuidedHistoryItem = {
+      ...base, state: "running", phase: "checking", filesPublished: true,
+      guidedReadiness: { status: "ready", checkedAt: 1 },
+    };
+    expect(recoveryHistoryHasReadiness(running)).toBe(false);
   });
 
   it("does not let an unrecognized failure code borrow a label", () => {

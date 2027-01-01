@@ -15,8 +15,10 @@ import (
 // GuidedPreviewInput is private runtime-to-Recovery data compiled from the
 // authorized source. It must never be projected into an API response.
 type GuidedPreviewInput struct {
-	Images []string
-	Ports  []GuidedPreviewPort
+	Bundled   int
+	Platforms []string
+	Images    []string
+	Ports     []GuidedPreviewPort
 }
 
 type GuidedPreviewPort struct {
@@ -32,8 +34,13 @@ const guidedPreviewScript = `set -u
 cd / || exit 1
 compose=n
 unknown=0
+# Minimal hosts can lack coreutils timeout. The SSH observer always enforces
+# its overall deadline. Keep the shorter per-command limit when available.
+probe() {
+  if command -v timeout >/dev/null 2>&1; then timeout "$@"; else shift; "$@"; fi
+}
 check_version() {
-  output=$({ timeout 5 "$@" 2>&1; printf '\n__exit:%s\n' "$?"; } | head -c 1024)
+  output=$({ probe 5 "$@" 2>&1; printf '\n__exit:%s\n' "$?"; } | head -c 1024)
   case "$output" in *__exit:0) result=0; output=${output%__exit:0};; *__exit:*) result=1;; *) unknown=1; return;; esac
   if [ "$result" -eq 0 ]; then
     v=${output#v}; major=${v%%.*}; rest=${v#*.}; minor=${rest%%.*}; patch=${rest#*.}
@@ -44,6 +51,9 @@ check_version() {
     case "$output" in *"'compose' is not a docker command"*) :;; *) unknown=1;; esac
   fi
 }
+if [ "$1" = database ]; then
+  shift
+else
 if command -v docker >/dev/null 2>&1; then check_version docker --config /dev/null compose version --short; fi
 for plugin in /usr/local/lib/docker/cli-plugins/docker-compose /usr/local/libexec/docker/cli-plugins/docker-compose /usr/lib/docker/cli-plugins/docker-compose /usr/libexec/docker/cli-plugins/docker-compose; do
   if [ "$compose" != y ] && [ -x "$plugin" ]; then check_version "$plugin" version --short; fi
@@ -57,14 +67,19 @@ if [ "$compose" != y ]; then
   fi
 fi
 if [ "$compose" != y ] && [ "$unknown" = 1 ]; then compose=u; fi
+fi
 images=y
 count=$1; shift
 while [ "$count" -gt 0 ]; do
   image=$1; shift; count=$((count-1))
   if ! command -v docker >/dev/null 2>&1; then images=u; continue; fi
-  output=$({ timeout 4 docker --config /dev/null image inspect --format '{{.Id}}' -- "$image" 2>&1; printf '\n__exit:%s\n' "$?"; } | head -c 1024)
+  output=$({ probe 4 docker --config /dev/null image inspect --format '{{.Id}}' -- "$image" 2>&1; printf '\n__exit:%s\n' "$?"; } | head -c 1024)
   case "$output" in
-    *'__exit:0'*) :;;
+    *'__exit:0'*)
+      case "$image" in sha256:*)
+        actual=$(printf '%s\n' "$output" | head -n 1)
+        if [ "$actual" != "$image" ]; then images=n; fi;;
+      esac;;
     *'No such image:'*'__exit:1'*) images=n;;
     *) [ "$images" = n ] || images=u;;
   esac
@@ -74,7 +89,7 @@ count=$1; shift
 dockerports='__unknown'
 if [ "$count" -gt 0 ] && command -v docker >/dev/null 2>&1; then
   dockerports=$(
-    ids=$({ timeout 4 docker --config /dev/null container ls -q --no-trunc 2>/dev/null; printf '\n__exit:%s\n' "$?"; } | head -c 16384)
+    ids=$({ probe 4 docker --config /dev/null container ls -q --no-trunc 2>/dev/null; printf '\n__exit:%s\n' "$?"; } | head -c 16384)
     case "$ids" in *__exit:0) ids=${ids%__exit:0};; *) printf '__unknown\n'; exit;; esac
     set -f
     set -- $ids
@@ -84,7 +99,7 @@ if [ "$count" -gt 0 ] && command -v docker >/dev/null 2>&1; then
       if [ "${#id}" -ne 64 ]; then printf '__unknown\n'; exit; fi
     done
     if [ "$#" -eq 0 ]; then printf '__known\n'; exit; fi
-    bindings=$({ timeout 5 docker --config /dev/null container inspect --format '{{range $p, $bs := .NetworkSettings.Ports}}{{range $bs}}{{printf "%s|%s|%s\n" $p .HostIp .HostPort}}{{end}}{{end}}' -- "$@" 2>/dev/null; printf '\n__exit:%s\n' "$?"; } | head -c 16384)
+    bindings=$({ probe 5 docker --config /dev/null container inspect --format '{{range $p, $bs := .NetworkSettings.Ports}}{{range $bs}}{{printf "%s|%s|%s\n" $p .HostIp .HostPort}}{{end}}{{end}}' -- "$@" 2>/dev/null; printf '\n__exit:%s\n' "$?"; } | head -c 16384)
     case "$bindings" in *__exit:0) bindings=${bindings%__exit:0};; *) printf '__unknown\n'; exit;; esac
     printf '__known\n%s\n' "$bindings"
   )
@@ -109,7 +124,7 @@ while [ "$count" -gt 0 ]; do
   case "$dockerverdict" in n) ports=n;; y) :;; *) [ "$ports" = n ] || ports=u;; esac
   if ! command -v ss >/dev/null 2>&1; then [ "$ports" = n ] || ports=u; continue; fi
   flag=-t; [ "$proto" = udp ] && flag=-u
-  sockets=$({ timeout 4 ss -H -a -n "$flag" "sport = :$port" 2>/dev/null; printf '\n__exit:%s\n' "$?"; } | head -c 16384)
+  sockets=$({ probe 4 ss -H -a -n "$flag" "sport = :$port" 2>/dev/null; printf '\n__exit:%s\n' "$?"; } | head -c 16384)
   case "$sockets" in *__exit:0) sockets=${sockets%__exit:0};; *) [ "$ports" = n ] || ports=u; continue;; esac
   verdict=$(printf '%s\n' "$sockets" | awk -v host="$host" -v proto="$proto" '
     function family(s) { if (index(s, ":")) return 6; return 4 }
@@ -127,9 +142,19 @@ while [ "$count" -gt 0 ]; do
   case "$verdict" in n) ports=n;; y) :;; *) [ "$ports" = n ] || ports=u;; esac
 done
 printf 'COMPOSE %s\nIMAGES %s\nPORTS %s\n' "$compose" "$images" "$ports"
+if [ "$#" -gt 0 ]; then
+  case "$(uname -m)" in x86_64) arch=linux/amd64;; arm64|aarch64) arch=linux/arm64;; *) arch=unknown;; esac
+  compatible=y
+  for platform do if [ "$platform" != "$arch" ]; then compatible=n; fi; done
+  printf 'PLATFORM %s\n' "$compatible"
+fi
 `
 
 func guidedPreviewCommand(input *GuidedPreviewInput) (string, error) {
+	return guidedImageProbeCommand(input, false)
+}
+
+func guidedImageProbeCommand(input *GuidedPreviewInput, database bool) (string, error) {
 	if input == nil || input.Images == nil || input.Ports == nil || len(input.Images) > 128 || len(input.Ports) > 256 {
 		return "", ErrRecoveryAPIConflict
 	}
@@ -137,6 +162,9 @@ func guidedPreviewCommand(input *GuidedPreviewInput) (string, error) {
 	command.WriteString("env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/nonexistent LC_ALL=C DOCKER_CONFIG=/dev/null DOCKER_HOST=unix:///var/run/docker.sock COMPOSE_DISABLE_ENV_FILE=1 sh -c ")
 	command.WriteString(guidedShellQuote(guidedPreviewScript))
 	command.WriteString(" sh ")
+	if database {
+		command.WriteString("database ")
+	}
 	command.WriteString(strconv.Itoa(len(input.Images)))
 	for _, image := range input.Images {
 		if !recoverydocker.ValidImageReference(image) {
@@ -161,6 +189,16 @@ func guidedPreviewCommand(input *GuidedPreviewInput) (string, error) {
 		command.WriteString(strconv.Itoa(int(port.HostPort)))
 		command.WriteByte(' ')
 		command.WriteString(port.Protocol)
+	}
+	if len(input.Platforms) > len(input.Images) || input.Bundled < 0 || input.Bundled > len(input.Images) {
+		return "", ErrRecoveryAPIConflict
+	}
+	for _, platform := range input.Platforms {
+		if platform != "linux/amd64" && platform != "linux/arm64" {
+			return "", ErrRecoveryAPIConflict
+		}
+		command.WriteByte(' ')
+		command.WriteString(platform)
 	}
 	return command.String(), nil
 }
@@ -225,7 +263,7 @@ func parseGuidedPreviewOutput(output string) (bool, *bool, *bool, error) {
 	return *compose, images, ports, nil
 }
 
-func runGuidedPreviewSSH(ctx context.Context, client *ssh.Client, command string, beforeStart func(context.Context) error) (bool, *bool, *bool, error) {
+func runGuidedPreviewSSH(ctx context.Context, client *ssh.Client, command string, compatible **bool, beforeStart func(context.Context) error) (bool, *bool, *bool, error) {
 	if client == nil || beforeStart == nil || command == "" {
 		return false, nil, nil, ErrRecoveryAPIUnavailable
 	}
@@ -259,5 +297,20 @@ func runGuidedPreviewSSH(ctx context.Context, client *ssh.Client, command string
 			return false, nil, nil, ErrRecoveryAPIUnavailable
 		}
 	}
-	return parseGuidedPreviewOutput(output.String())
+	return parseGuidedPlatformOutput(output.String(), compatible)
+}
+
+func parseGuidedPlatformOutput(text string, compatible **bool) (bool, *bool, *bool, error) {
+	base, status, found := strings.Cut(text, "\nPLATFORM ")
+	if found {
+		switch strings.TrimSpace(status) {
+		case "y":
+			*compatible = new(true)
+		case "n":
+			*compatible = new(false)
+		default:
+			return false, nil, nil, ErrRecoveryAPIUnavailable
+		}
+	}
+	return parseGuidedPreviewOutput(base)
 }
