@@ -4,9 +4,9 @@
 +Xirang local dependency modification, revision 3
 +Migration advisory: GHSA-g3hv-75wg-m249
 +Matcher update advisories: GHSA-cf2h-pxjq-68xw, GHSA-c859-jr93-m5j4, GHSA-p9q2-3w37-w9wr
-+Upstream package: @typescript-eslint/typescript-estree@8.74.0
-+Upstream URL: https://registry.npmjs.org/@typescript-eslint/typescript-estree/-/typescript-estree-8.74.0.tgz
-+Upstream integrity: sha512-wL348k6l92DNG+kPP5rVpKwNBoz7a3xRZy3TPKc1uymQttd7u7gcMv3eENmcuh4CjC4mO3FTM0DYstFXMyDLuw==
++Upstream package: @typescript-eslint/typescript-estree@8.79.0
++Upstream URL: https://registry.npmjs.org/@typescript-eslint/typescript-estree/-/typescript-estree-8.79.0.tgz
++Upstream integrity: sha512-JYzf/Ahk387oBvDUlFSbHJP7b8C9aeEjWt1jRdKO9j9/mN9pb3A/TlhsKbjLKuYj+zWYDU57dXkSurNBamErkA==
 +Upstream license: MIT (original license and notice files retained)
 +Source inventory and requester list: web/dependency-patches/sources.json
 +Modified or added files relative to the package root:
@@ -20,23 +20,23 @@
 --- package/package.json
 +++ package/package.json
 @@ -48,7 +48,7 @@
-     "@typescript-eslint/types": "8.74.0",
-     "@typescript-eslint/visitor-keys": "8.74.0",
+     "@typescript-eslint/types": "8.79.0",
+     "@typescript-eslint/visitor-keys": "8.79.0",
      "debug": "^4.4.3",
 -    "minimatch": "^11.0.1",
 +    "minimatch": "11.0.31",
      "semver": "^7.7.3",
      "tinyglobby": "^0.2.15",
      "ts-api-utils": "^2.5.0"
-@@ -98,5 +98,10 @@
-     "typecheck": "pnpm -w exec nx typecheck",
+@@ -104,5 +104,10 @@
      "typecheck:tsc6": "pnpm -w exec nx typecheck:tsc6",
+     "typecheck:tsrs": "pnpm -w exec nx typecheck:tsrs",
      "attw-check": "pnpm -w exec nx attw-check"
 +  },
 +  "x-xirang-patch": {
 +    "revision": 3,
 +    "advisory": "GHSA-g3hv-75wg-m249",
-+    "upstreamVersion": "8.74.0"
++    "upstreamVersion": "8.79.0"
    }
 -}
 \ No newline at end of file

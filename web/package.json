@@ -60,7 +60,7 @@
     "@types/node": "^25.9.13",
     "@types/react": "^18.3.18",
     "@types/react-dom": "^18.3.5",
-    "@typescript-eslint/typescript-estree": "file:dependency-patches/typescript-eslint-typescript-estree-8.74.0-xirang-minimatch11-r3.tgz",
+    "@typescript-eslint/typescript-estree": "file:dependency-patches/typescript-eslint-typescript-estree-8.79.0-xirang-minimatch11-r3.tgz",
     "@vitejs/plugin-react": "^5.2.0",
     "@vitest/coverage-v8": "^4.1.11",
     "axe-core": "^4.14.1",
