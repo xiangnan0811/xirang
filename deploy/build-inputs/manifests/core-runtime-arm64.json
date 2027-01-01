@@ -300,11 +300,11 @@
     },
     {
       "arch": "aarch64",
-      "file": "sqlite-3.54.1-r1.apk",
+      "file": "sqlite-3.54.1-r2.apk",
       "name": "sqlite",
-      "sha256": "6538bee98717bad8fbae0b204fef6cf72a8c6597fc8540ad338447433c76d60c",
-      "size": 1089125,
-      "version": "3.54.1-r1"
+      "sha256": "260117d354e234ce4267f64d3ec8f31cbd68be9ff6125e3f429d21e100f477bf",
+      "size": 1089375,
+      "version": "3.54.1-r2"
     },
     {
       "arch": "aarch64",
@@ -1152,7 +1152,7 @@
     {
       "arch": "aarch64",
       "name": "sqlite",
-      "version": "3.54.1-r1"
+      "version": "3.54.1-r2"
     },
     {
       "arch": "aarch64",
@@ -1219,7 +1219,7 @@
     "pcre2=10.49-r0",
     "postgresql18-client=18.7-r0",
     "rsync=3.5.2-r1",
-    "sqlite=3.54.1-r1",
+    "sqlite=3.54.1-r2",
     "ssl_client=1.37.0-r34",
     "tiff=4.7.2-r0",
     "tzdata=2026f-r0",

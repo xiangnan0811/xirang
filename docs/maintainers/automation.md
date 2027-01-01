@@ -1034,16 +1034,17 @@ python3 scripts/build-inputs.py preflight --baseline deploy/build-inputs \
 
 #### 双架构开发输入基线
 
-[采集运行 50651712030](https://github.com/xiangnan0811/xirang/actions/runs/50651712030/attempts/1)
-的配方提交为 `2cb593022866a2bf4e4851a48c5c23cbfe23035b`，已验证的 lock SHA-256 为
-`68e0c8701c7a037de059a43c24453e4f740581e4f868ecf92d9bc207198288b9`。
-相对[上一基线](https://github.com/xiangnan0811/xirang/actions/runs/50623193803/attempts/1)，
-四个基础镜像和八份安装清单保持不变。仅 arm64 的 `cgo-builder` 和 `supercronic-builder`
-将 `busybox`、`busybox-binsh` 和 `ssl_client` 从 `1.37.0-r32` 升至 `1.37.0-r35`。
+[采集运行 53086236371](https://github.com/xiangnan0811/xirang/actions/runs/53086236371/attempts/1)
+的配方提交为 `a0b0301475629f3fd64165d838008d6238173fb3`，已验证的 lock SHA-256 为
+`01de68a027932dea68af19f1909645d9ed4d09b1ceef0b0857a47ec9c8ca174f`。
+相对[上一基线](https://github.com/xiangnan0811/xirang/actions/runs/50651712030/attempts/1)，
+两个架构的 `core-runtime` 将 `sqlite` 从 `3.54.1-r1` 升至 `3.54.1-r2`，
+`worker-runtime` 和 `clamav-builder` 同步更新 `sqlite-libs`。Core 通过内置 Worker
+安装事务取得新版运行库。四个基础镜像和其余 APK 保持不变。五个角色的归档引用均已更新，
+其中 `cgo-builder` 和 `supercronic-builder` 的四份安装清单与上一基线一致。
 
-两个架构的 Alpine 3.24 构建角色现共用 `1.37.0-r35`，Alpine 3.23 的三个角色仍用
-`1.37.0-r34`，SQLite 或其运行库为 `3.54.1-r1`，Worker 的 `cups-libs` 为 `2.4.21-r0`。
-所有直接依赖版本一致，配方恢复为 schema 1，两个平台仍各自保留完整清单和摘要。
+两个架构的 Alpine 3.24 构建角色共用 BusyBox `1.37.0-r35`，Alpine 3.23 的三个角色仍用
+`1.37.0-r34`，Worker 的 `cups-libs` 为 `2.4.21-r0`。直接依赖版本一致，配方沿用 schema 1。
 十份安装后扫描均严格通过，锁不含 `development_only`。发行仍须核对四份成品镜像严格证明。
 
 #### 原生采集与证明

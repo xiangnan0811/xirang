@@ -660,11 +660,11 @@
     },
     {
       "arch": "aarch64",
-      "file": "sqlite-libs-3.54.1-r1.apk",
+      "file": "sqlite-libs-3.54.1-r2.apk",
       "name": "sqlite-libs",
-      "sha256": "217638b6da77881b75870a2358d49d0ec1f328989e8577416861a8309b84c06f",
-      "size": 866474,
-      "version": "3.54.1-r1"
+      "sha256": "5e903b7f36be2bf2b367c8378e81a0e8607c1fb665e20790ad7b5cf316b3394b",
+      "size": 866946,
+      "version": "3.54.1-r2"
     },
     {
       "arch": "aarch64",
@@ -1276,7 +1276,7 @@
     {
       "arch": "aarch64",
       "name": "sqlite-libs",
-      "version": "3.54.1-r1"
+      "version": "3.54.1-r2"
     },
     {
       "arch": "aarch64",
