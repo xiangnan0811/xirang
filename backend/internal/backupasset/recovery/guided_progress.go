@@ -29,22 +29,23 @@ type GuidedProgressEvent struct {
 
 // GuidedProgress is observational only; durable job and delivery outcomes remain authoritative.
 type GuidedProgress struct {
-	AttemptID        string                `json:"attempt_id,omitempty"`
-	Stage            string                `json:"stage"`
-	StartedAt        time.Time             `json:"started_at"`
-	DeadlineAt       time.Time             `json:"deadline_at"`
-	UpdatedAt        time.Time             `json:"updated_at"`
-	ItemIndex        *int                  `json:"item_index,omitempty"`
-	ItemBytes        *int64                `json:"item_bytes,omitempty"`
-	TransferredBytes *int64                `json:"transferred_bytes,omitempty"`
-	BytesPerSecond   *int64                `json:"bytes_per_second,omitempty"`
-	SSHConnectMS     *int64                `json:"ssh_connect_ms,omitempty"`
-	NetworkIssue     string                `json:"network_issue,omitempty"`
-	HeartbeatAt      *time.Time            `json:"heartbeat_at,omitempty"`
-	VerifiedBytes    *int64                `json:"verified_bytes,omitempty"`
-	Operation        string                `json:"operation,omitempty"`
-	Checks           *int                  `json:"checks,omitempty"`
-	Events           []GuidedProgressEvent `json:"events,omitempty"`
+	TransferConfirmedBytes *int64                `json:"transfer_confirmed_bytes,omitempty"`
+	AttemptID              string                `json:"attempt_id,omitempty"`
+	Stage                  string                `json:"stage"`
+	StartedAt              time.Time             `json:"started_at"`
+	DeadlineAt             time.Time             `json:"deadline_at"`
+	UpdatedAt              time.Time             `json:"updated_at"`
+	ItemIndex              *int                  `json:"item_index,omitempty"`
+	ItemBytes              *int64                `json:"item_bytes,omitempty"`
+	TransferredBytes       *int64                `json:"transferred_bytes,omitempty"`
+	BytesPerSecond         *int64                `json:"bytes_per_second,omitempty"`
+	SSHConnectMS           *int64                `json:"ssh_connect_ms,omitempty"`
+	NetworkIssue           string                `json:"network_issue,omitempty"`
+	HeartbeatAt            *time.Time            `json:"heartbeat_at,omitempty"`
+	VerifiedBytes          *int64                `json:"verified_bytes,omitempty"`
+	Operation              string                `json:"operation,omitempty"`
+	Checks                 *int                  `json:"checks,omitempty"`
+	Events                 []GuidedProgressEvent `json:"events,omitempty"`
 }
 
 type guidedProgressContextKey struct{}
@@ -151,6 +152,10 @@ func (tracker *guidedProgressTracker) snapshot() *GuidedProgress {
 	if value.ItemIndex != nil {
 		n := *value.ItemIndex
 		value.ItemIndex = &n
+	}
+	if value.TransferConfirmedBytes != nil {
+		n := *value.TransferConfirmedBytes
+		value.TransferConfirmedBytes = &n
 	}
 	if value.ItemBytes != nil {
 		n := *value.ItemBytes
@@ -285,14 +290,28 @@ func (tracker *guidedProgressTracker) setStageLocked(stage string) {
 }
 
 func guidedItem(ctx context.Context, index int, size int64) {
+	if index < 1 || size < 0 {
+		return
+	}
+	guidedTransferItem(ctx, index, size, nil)
+}
+
+// The confirmed base and current file must come from one snapshot. An index
+// of zero clears the in-flight counters when the file receipt is committed.
+func guidedTransferItem(ctx context.Context, index int, size int64, confirmed *int64) {
 	tracker := guidedTracker(ctx)
-	if tracker == nil || index < 1 || size < 0 {
+	if tracker == nil {
 		return
 	}
 	tracker.mu.Lock()
 	tracker.setStageLocked("preparing")
 	tracker.value.Operation = ""
-	tracker.value.ItemIndex, tracker.value.ItemBytes = &index, &size
+	tracker.value.TransferConfirmedBytes = confirmed
+	if index == 0 {
+		tracker.value.ItemIndex, tracker.value.ItemBytes = nil, nil
+	} else {
+		tracker.value.ItemIndex, tracker.value.ItemBytes = &index, &size
+	}
 	tracker.value.TransferredBytes, tracker.value.BytesPerSecond, tracker.value.VerifiedBytes = nil, nil, nil
 	tracker.uploadStart = time.Time{}
 	tracker.mu.Unlock()
@@ -545,6 +564,7 @@ func GuidedReceiptProgress(delivery model.BackupAssetRecoveryDelivery) *GuidedPr
 func validGuidedReceiptProgress(p *GuidedProgress) bool {
 	if p == nil || !validGuidedProgressStage(p.Stage) || p.StartedAt.IsZero() || p.DeadlineAt.IsZero() || p.UpdatedAt.IsZero() ||
 		(p.AttemptID != "" && backupasset.ValidateOpaqueID(p.AttemptID) != nil) ||
+		(p.TransferConfirmedBytes != nil && (*p.TransferConfirmedBytes < 0 || *p.TransferConfirmedBytes > recoveryAPIMaxSafeInteger)) ||
 		(p.ItemIndex != nil && *p.ItemIndex < 1) || (p.ItemBytes != nil && *p.ItemBytes < 0) ||
 		(p.TransferredBytes != nil && *p.TransferredBytes < 0) || (p.BytesPerSecond != nil && *p.BytesPerSecond < 0) ||
 		(p.SSHConnectMS != nil && *p.SSHConnectMS < 0) || (p.VerifiedBytes != nil && *p.VerifiedBytes < 0) ||

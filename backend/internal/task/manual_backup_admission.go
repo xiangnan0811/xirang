@@ -25,6 +25,7 @@ var (
 type manualBackupAdmission struct {
 	userID                 uint
 	role                   string
+	protected              bool
 	expectedLinkedRevision string
 	expectedRevision       string
 	expectedPolicyRevision string
@@ -57,18 +58,16 @@ func authorizeManualBackupTx(tx *gorm.DB, task model.Task, admission manualBacku
 		}
 	}
 	if admission.role == "operator" {
-		var owner struct {
-			NodeID uint
-			UserID uint
+		allowed, err := model.TaskNodesOwned(tx, task, admission.userID, true)
+		if err != nil {
+			return fmt.Errorf("%w: query owner: %w", ErrManualBackupAdmissionUnavailable, err)
 		}
-		result := tx.Table("node_owners").Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).
-			Where("node_id = ? AND user_id = ?", task.NodeID, admission.userID).Limit(1).Find(&owner)
-		if result.Error != nil {
-			return fmt.Errorf("%w: query owner: %w", ErrManualBackupAdmissionUnavailable, result.Error)
-		}
-		if result.RowsAffected != 1 {
+		if !allowed {
 			return ErrManualBackupForbidden
 		}
+	}
+	if admission.protected {
+		return nil
 	}
 	if task.DependsOnTaskID != nil && *task.DependsOnTaskID != 0 {
 		return ErrManualBackupStepUpRequired

@@ -30,6 +30,7 @@ func TestComposedManagedPublicationPinsPointAndTaskKind(t *testing.T) {
 		t.Fatal(err)
 	}
 	fixture.task.ExecutorType = backupsource.ExecutorType
+	fixture.task.BackupSourcesJSON = `{"version":1,"sources":[{"id":"files","kind":"files","path":"/srv/data","output":"files"}]}`
 	fixture.task.RsyncTarget = fixture.binding.ManagedRootLocator
 	if err := fixture.db.Omit("Node").Save(&fixture.task).Error; err != nil {
 		t.Fatal(err)

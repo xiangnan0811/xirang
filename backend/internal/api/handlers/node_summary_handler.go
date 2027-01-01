@@ -50,7 +50,18 @@ func (h *NodeSummaryHandler) Get(c *gin.Context) {
 	db := h.db.WithContext(c.Request.Context())
 	alertQuery := db.Model(&model.Alert{}).Where("node_id = ? AND status = ?", nodeID, "open")
 	if middleware.CurrentRole(c) == "operator" {
+		ownedIDs, _, err := ownershipNodeFilter(c, db)
+		if err != nil {
+			respondInternalError(c, err)
+			return
+		}
 		alertQuery = middleware.DrillAlertVisibility(alertQuery, "alerts", middleware.CurrentUserID(c))
+		alertQuery, err = scopeSourceHistory(db, alertQuery, "alerts.task_id", "alerts.task_run_id", ownedIDs)
+		if err != nil {
+			respondInternalError(c, err)
+			return
+		}
+		alertQuery = scopeRetainedAlertSources(alertQuery, "alerts.id", ownedIDs)
 	}
 	if err := alertQuery.Count(&response.OpenAlerts).Error; err != nil {
 		respondInternalError(c, err)
@@ -59,7 +70,17 @@ func (h *NodeSummaryHandler) Get(c *gin.Context) {
 	runQuery := db.Table("task_runs").Where("node_id_snapshot = ? AND node_id_snapshot > ? AND status = ?",
 		nodeID, model.TaskRunNodeIDLegacyUnknown, model.TaskRunStatusRunning)
 	if middleware.CurrentRole(c) == "operator" {
+		ownedIDs, _, err := ownershipNodeFilter(c, db)
+		if err != nil {
+			respondInternalError(c, err)
+			return
+		}
 		runQuery = middleware.DrillRunVisibility(runQuery, "task_runs", middleware.CurrentUserID(c))
+		runQuery, err = scopeSnapshotHistory(db, runQuery, "task_runs.task_id", "task_runs.id", ownedIDs)
+		if err != nil {
+			respondInternalError(c, err)
+			return
+		}
 	}
 	if err := runQuery.Count(&response.RunningTasks).Error; err != nil {
 		respondInternalError(c, err)

@@ -124,7 +124,13 @@ func (h *BackupHealthHandler) Get(c *gin.Context) {
 	for _, node := range nodes {
 		nodeIDs = append(nodeIDs, node.ID)
 	}
-	latestFacts, err := backuphealth.LatestVerifiedForNodes(ctx, h.db, nodeIDs)
+	var latestFacts map[uint]model.BackupCompletion
+	var err error
+	if needFilter {
+		latestFacts, err = latestVisibleCompletions(h.db.WithContext(ctx), nodeIDs, ownedIDs)
+	} else {
+		latestFacts, err = backuphealth.LatestVerifiedForNodes(ctx, h.db, nodeIDs)
+	}
 	if err != nil {
 		respondInternalError(c, err)
 		return
@@ -176,8 +182,17 @@ func (h *BackupHealthHandler) Get(c *gin.Context) {
 	degradedArgs := []any{true, false}
 	if needFilter {
 		degradedSQL = `WITH owned_nodes AS (SELECT node_id FROM node_owners WHERE user_id = ?) ` + degradedSQL
-		degradedSQL += ` AND tr.node_id_snapshot IN (SELECT node_id FROM owned_nodes) AND EXISTS (SELECT 1 FROM policy_nodes pn WHERE pn.policy_id = p.id AND pn.node_id IN (SELECT node_id FROM owned_nodes))`
+		// A legacy run remains attributed to the node captured at execution.
+		// V2 runs additionally require the current primary and both source sets.
+		degradedSQL += ` AND tr.node_id_snapshot IN (SELECT node_id FROM owned_nodes)
+			AND (t.node_id IN (SELECT node_id FROM owned_nodes) OR
+				(NOT EXISTS (SELECT 1 FROM task_backup_source_nodes s WHERE s.task_id = t.id)
+				AND NOT EXISTS (SELECT 1 FROM task_run_source_nodes s WHERE s.run_id = tr.id)))
+			AND EXISTS (SELECT 1 FROM policy_nodes pn WHERE pn.policy_id = p.id AND pn.node_id IN (SELECT node_id FROM owned_nodes))`
+		condition, scopeArgs := model.TaskSourceOwnership("tr.task_id", "tr.id", middleware.CurrentUserID(c))
+		degradedSQL += " AND " + condition
 		degradedArgs = append([]any{middleware.CurrentUserID(c)}, degradedArgs...)
+		degradedArgs = append(degradedArgs, scopeArgs...)
 	}
 	degradedSQL += `
 		ORDER BY t.policy_id, tr.created_at DESC, tr.id DESC`
@@ -268,8 +283,12 @@ func (h *BackupHealthHandler) Get(c *gin.Context) {
 			WHERE tr.created_at >= ? AND tr.created_at < ? AND %s`,
 		caseExpr, backuphealth.ClassifiedAttemptPredicate("tr"))
 	if needFilter {
-		trendSQL += ` AND tr.node_id_snapshot IN ?`
-		args = append(args, ownedIDs)
+		userID := middleware.CurrentUserID(c)
+		condition, scopeArgs := model.TaskSourceOwnership("tr.task_id", "tr.id", userID)
+		trendSQL += ` AND tr.node_id_snapshot IN (SELECT node_id FROM node_owners WHERE user_id = ?)
+			AND NOT EXISTS (SELECT 1 FROM tasks st WHERE st.id = tr.task_id AND st.node_id NOT IN (SELECT node_id FROM node_owners WHERE user_id = ?)) AND ` + condition
+		args = append(args, userID, userID)
+		args = append(args, scopeArgs...)
 	}
 	trendSQL += `
 		) AS classified
@@ -311,9 +330,11 @@ func (h *BackupHealthHandler) Get(c *gin.Context) {
 		WHERE tr.started_at IS NOT NULL AND ` + backuphealth.ClassifiedAttemptPredicate("tr")
 	var recentArgs []any
 	if needFilter {
+		userID := middleware.CurrentUserID(c)
+		condition, scopeArgs := model.TaskSourceOwnership("tr.task_id", "tr.id", userID)
 		recentSQL = `WITH owned_nodes AS (SELECT node_id FROM node_owners WHERE user_id = ?) ` + recentSQL
-		recentSQL += ` AND tr.node_id_snapshot IN (SELECT node_id FROM owned_nodes) AND t.node_id IN (SELECT node_id FROM owned_nodes)`
-		recentArgs = append(recentArgs, middleware.CurrentUserID(c))
+		recentSQL += ` AND tr.node_id_snapshot IN (SELECT node_id FROM owned_nodes) AND t.node_id IN (SELECT node_id FROM owned_nodes) AND ` + condition
+		recentArgs = append([]any{userID}, scopeArgs...)
 	}
 	recentSQL += ` ORDER BY tr.started_at DESC, tr.id DESC LIMIT 8`
 	if err := h.db.WithContext(ctx).Raw(recentSQL, recentArgs...).Scan(&recentRuns).Error; err != nil {

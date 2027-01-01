@@ -408,6 +408,7 @@ func openManagerTestDB(t *testing.T) *gorm.DB {
 	if err := db.AutoMigrate(&model.TaskTrafficSample{}); err != nil {
 		t.Fatalf("初始化采样表失败: %v", err)
 	}
+	createRetentionSourceTables(t, db)
 	if err := db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_task_runs_resource_active_unique
 		ON task_runs(resource_key)
 		WHERE resource_key <> '' AND backup_generation_state IN ('writing', 'unknown')`).Error; err != nil {
@@ -437,6 +438,7 @@ func openConcurrentManagerTestDB(t *testing.T) *gorm.DB {
 	if err := db.AutoMigrate(&model.SSHKey{}, &model.Node{}, &model.Policy{}, &model.Task{}, &model.TaskRun{}, &model.TaskCronOccurrence{}, &model.BackupCompletion{}, &model.TaskRunEffect{}, &model.RestoreDrillEvidence{}, &model.CredentialAuditEvent{}, &model.TaskLog{}, &model.Alert{}, &model.Integration{}, &model.RecoveryPoint{}, &model.TaskTrafficSample{}, &model.BatchCommand{}, &model.BatchCommandDispatch{}, &model.BatchCommandRunEvidence{}); err != nil {
 		t.Fatalf("初始化并发测试数据表失败: %v", err)
 	}
+	createRetentionSourceTables(t, db)
 	if err := db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_task_runs_resource_active_unique
 		ON task_runs(resource_key)
 		WHERE resource_key <> '' AND backup_generation_state IN ('writing', 'unknown')`).Error; err != nil {

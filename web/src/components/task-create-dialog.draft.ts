@@ -50,6 +50,7 @@ export type TaskDraft = {
   rcloneTransfers: string;
   postgresSource: ComposedSourceDraft;
   sqliteSource: ComposedSourceDraft;
+  composedSourcesVersion: 1 | 2;
   composedSources: ComposedSourceDraft[];
   scheduleMode: ScheduleMode;
   cronSpec: string;
@@ -74,6 +75,7 @@ export const defaultTaskDraft: TaskDraft = {
   rcloneTransfers: "",
   postgresSource: newSourceDraft("postgres", []),
   sqliteSource: newSourceDraft("sqlite", []),
+  composedSourcesVersion: 1,
   composedSources: [],
   scheduleMode: "manual",
   cronSpec: "",
@@ -170,25 +172,31 @@ function sameSchedule(left: TaskDraft, right: TaskDraft): boolean {
 /** Fields that only mean something together; a merge takes one side's whole group. */
 const OBJECT_FIELDS = ["backupObject", "filesMethod", "databaseKind"] as const;
 const SCHEDULE_FIELDS = ["scheduleMode", "cronSpec", "dependsOnTaskId"] as const;
+const COMPOSED_FIELDS = ["composedSourcesVersion", "composedSources"] as const;
 
 export function mergeTaskDraftThreeWay(
   currentDraft: TaskDraft,
   previousBaseline: TaskDraft,
   latestDraft: TaskDraft,
 ): { mergedDraft: TaskDraft; scheduleConflict: boolean } {
-  const grouped: ReadonlySet<string> = new Set([...OBJECT_FIELDS, ...SCHEDULE_FIELDS]);
+  const grouped: ReadonlySet<string> = new Set([...OBJECT_FIELDS, ...SCHEDULE_FIELDS, ...COMPOSED_FIELDS]);
   const merged: TaskDraft = { ...latestDraft };
   const take = <K extends keyof TaskDraft>(key: K) => { merged[key] = currentDraft[key]; };
 
   for (const key of Object.keys(latestDraft) as Array<keyof TaskDraft>) {
     if (grouped.has(key)) continue;
-    const edited = key === "composedSources"
-      ? !sameComposedDrafts(currentDraft.composedSources, previousBaseline.composedSources)
-      : key === "postgresSource" || key === "sqliteSource"
-        ? !sameComposedDrafts([currentDraft[key]], [previousBaseline[key]])
-        : currentDraft[key] !== previousBaseline[key];
+    const edited = key === "postgresSource" || key === "sqliteSource"
+      ? !sameComposedDrafts([currentDraft[key]], [previousBaseline[key]])
+      : currentDraft[key] !== previousBaseline[key];
     if (edited) take(key);
   }
+  const composedEdited = currentDraft.composedSourcesVersion !== previousBaseline.composedSourcesVersion
+    || !sameComposedDrafts(
+      currentDraft.composedSources,
+      previousBaseline.composedSources,
+      currentDraft.composedSourcesVersion,
+    );
+  if (composedEdited) COMPOSED_FIELDS.forEach(take);
   if (OBJECT_FIELDS.some((key) => currentDraft[key] !== previousBaseline[key])) OBJECT_FIELDS.forEach(take);
 
   const localEditedSchedule = !sameSchedule(currentDraft, previousBaseline);
@@ -255,6 +263,7 @@ export function taskRecordToDraft(task: TaskRecord): TaskDraft {
     resticRepositoryVersion: restic.repositoryVersion,
     rcloneBandwidthLimit: rclone.bandwidthLimit,
     rcloneTransfers: rclone.transfers,
+    composedSourcesVersion: executor === "composed" && task.backupSources?.version === 2 ? 2 : 1,
     composedSources: executor === "composed" ? sourcesToDrafts(task.backupSources) : [],
     scheduleMode: task.dependsOnTaskId ? "after" : task.cronSpec?.trim() ? "scheduled" : "manual",
     cronSpec: task.cronSpec ?? "",
@@ -348,7 +357,9 @@ export function buildCreateInput(draft: TaskDraft, nodeId: number): NewTaskInput
     rsyncSource: draft.backupObject === "files" ? draft.rsyncSource.trim() || undefined : undefined,
     rsyncTarget: executorType === "rclone" ? draft.rcloneTarget.trim() || undefined : undefined,
     executorConfig,
-    backupSources: executorType === "composed" ? draftsToConfig(draftSources(draft)) : undefined,
+    backupSources: executorType === "composed"
+      ? draftsToConfig(draftSources(draft), draft.backupObject === "database" ? 1 : draft.composedSourcesVersion)
+      : undefined,
     ...draftSchedule(draft),
   };
 }
@@ -435,9 +446,10 @@ export function buildUpdateInput(
   if (
     executorType === "composed"
     && composedSourcesEditable
-    && !sameComposedDrafts(draft.composedSources, baseline.composedSources)
+    && (draft.composedSourcesVersion !== baseline.composedSourcesVersion
+      || !sameComposedDrafts(draft.composedSources, baseline.composedSources, draft.composedSourcesVersion))
   ) {
-    input.backupSources = draftsToConfig(draft.composedSources);
+    input.backupSources = draftsToConfig(draft.composedSources, draft.composedSourcesVersion);
   }
 
   return input;

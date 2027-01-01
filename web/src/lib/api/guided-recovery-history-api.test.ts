@@ -55,7 +55,26 @@ describe("guided recovery history wire", () => {
     expect(product.status).toBe("available");
     if (product.status !== "available") return;
     expect(product.value.nextCursor).toBeNull();
-    expect(product.value.items[0]).toMatchObject({ taskId: null, taskName: null, nodeName: null, failureCode: null });
+    expect(product.value.items[0]).toMatchObject({
+      taskId: null, taskName: null, nodeName: null,
+      databaseTargetNodeId: null, databaseNodeName: null, failureCode: null,
+    });
+  });
+
+  it("maps split target node fields with both name and ID-only fallback", () => {
+    const secondJobId = "7".repeat(32);
+    const product = mapGuidedHistoryPage(rawPage([
+      rawItem({ database_target_node_id: 12, database_node_name: "pg-west" }),
+      rawItem({ job_id: secondJobId, database_target_node_id: 15 }),
+    ]));
+    expect(product.status).toBe("available");
+    if (product.status !== "available") return;
+    expect(product.value.items[0]).toMatchObject({
+      targetNodeId: 9, nodeName: "nas-east", databaseTargetNodeId: 12, databaseNodeName: "pg-west",
+    });
+    expect(product.value.items[1]).toMatchObject({
+      targetNodeId: 9, nodeName: "nas-east", databaseTargetNodeId: 15, databaseNodeName: null,
+    });
   });
 
   it("maps the latest readiness check beside the recorded failure", () => {
@@ -82,6 +101,15 @@ describe("guided recovery history wire", () => {
     ["a control character in a label", { node_name: "nas\u0007" }],
     ["a malformed failure code", { failure_code: "Timeout!" }],
     ["a non-positive node", { target_node_id: 0 }],
+    ["a database target equal to the app target", { database_target_node_id: 9, database_node_name: "nas-east" }],
+    ["a database node name without an id", { database_node_name: "pg-west" }],
+    ["a database node name with a null id", { database_target_node_id: null, database_node_name: "pg-west" }],
+    ["a non-positive database node id", { database_target_node_id: 0 }],
+    ["a negative database node id", { database_target_node_id: -3 }],
+    ["a string database node id", { database_target_node_id: "12" }],
+    ["a fractional database node id", { database_target_node_id: 12.5 }],
+    ["an empty database node name", { database_target_node_id: 12, database_node_name: "" }],
+    ["a control character in database node name", { database_target_node_id: 12, database_node_name: "pg\u0007west" }],
     ["an unknown readiness status", { guided_readiness: { status: "healthy", checked_at: "2026-12-12T15:50:50Z" } }],
     ["a readiness check before the restore", { guided_readiness: { status: "ready", checked_at: "2026-12-12T15:00:00Z" } }],
     ["a readiness check of undelivered files", {
@@ -96,6 +124,32 @@ describe("guided recovery history wire", () => {
     expect(mapGuidedHistoryPage({ ...rawPage([]), schema_version: 2 }).status).toBe("unavailable");
     expect(mapGuidedHistoryPage(rawPage([], { next_cursor: "a b" })).status).toBe("unavailable");
     expect(mapGuidedHistoryPage(rawPage([], { active_count: -1 })).status).toBe("unavailable");
+  });
+
+  it("loads archived nodes, preserves duplicate names ordered by id and drops malformed rows", async () => {
+    const calls: string[] = [];
+    const api = createGuidedRecoveryHistoryApi(async (path) => {
+      calls.push(path);
+      return [
+        { id: 12, name: "shared", archived: true },
+        { id: 9, name: "shared", archived: false },
+        { id: 9, name: "shared", archived: true },
+        { id: 3, name: "alpha" },
+        { id: 0, name: "bad-id" },
+        { id: 4, name: "bad\u0000name" },
+        { id: 5, name: "bad-archived", archived: "yes" },
+      ];
+    });
+    const nodes = await api.listNodes("session-token");
+    expect(calls).toEqual(["/nodes?include_archived=true"]);
+    expect(nodes).toEqual([
+      { id: 3, name: "alpha" },
+      { id: 9, name: "shared" },
+      { id: 12, name: "shared", archived: true },
+    ]);
+
+    const broken = createGuidedRecoveryHistoryApi(async () => ({ items: [] }));
+    await expect(broken.listNodes("session-token")).rejects.toThrow("invalid nodes response");
   });
 
   it("encodes every filter, sends UTC instants and repeats the identical query with the cursor", async () => {

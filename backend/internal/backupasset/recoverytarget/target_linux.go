@@ -35,6 +35,9 @@ func execute(req Request, op operations) Response {
 	if !ValidateRequest(req) {
 		return response(InvalidRequest)
 	}
+	if req.Operation == "pg_network" {
+		return inspectPGNetwork(req)
+	}
 	rootFD, err := openRoot(req.Root)
 	if err != nil {
 		return response(Unavailable)
@@ -57,7 +60,7 @@ func execute(req Request, op operations) Response {
 	if req.DirectParent != nil && (rootID != *req.DirectParent || parentID != *req.DirectParent) {
 		return response(Unavailable)
 	}
-	if req.Operation != "inspect" && req.Operation != "create_workspace" && *req.Expected != ids {
+	if req.Operation != "inspect" && req.Operation != "create_workspace" && req.Operation != "cleanup_workspace" && *req.Expected != ids {
 		return response(Unavailable)
 	}
 	if !pathsMatch(req, rootFD, parentFD, ids) {
@@ -65,6 +68,9 @@ func execute(req Request, op operations) Response {
 	}
 	if req.Operation == "create_workspace" {
 		return createDirectWorkspace(req, op, rootFD, parentFD, ids)
+	}
+	if req.Operation == "cleanup_workspace" {
+		return cleanupWorkspace(req, op, rootFD, parentFD, ids)
 	}
 	if req.Operation == "launch" {
 		return launch(req, rootFD, parentFD, ids, op.openEngine)
@@ -220,6 +226,9 @@ func publish(req Request, op operations, rootFD, parentFD int, ids IdentitySet) 
 		return response(SourceDrift)
 	}
 
+	if !createWholeTreeDirectories(payloadFD, req.Items, op) {
+		return response(SourceDrift)
+	}
 	inventory := make(map[string]Item, len(req.Items))
 	for _, item := range req.Items {
 		inventory[item.Path] = item
@@ -232,6 +241,15 @@ func publish(req Request, op operations, rootFD, parentFD int, ids IdentitySet) 
 	// the top-level payload; directory metadata detects added/removed entries.
 	if !collector.revalidate(payloadFD) {
 		return response(SourceDrift)
+	}
+	// The publication receipt is compared with the frozen transfer manifest.
+	// Only launch evidence uses the size and digest of unsealed contents.
+	verifiedBytes := collector.logicalBytes
+	if outcome := collector.applyConfigs(payloadFD, req); outcome != "" {
+		return response(outcome)
+	}
+	if outcome := collector.applyFidelity(payloadFD); outcome != "" {
+		return response(outcome)
 	}
 	if !w.stable(req, rootFD, parentFD, ids) || !ownedDirectory(payloadFD) || !childMatches(w.jobFD, "payload", payloadID) {
 		return response(Unavailable)
@@ -255,7 +273,8 @@ func publish(req Request, op operations, rootFD, parentFD int, ids IdentitySet) 
 	result := response(Published)
 	result.PublishedIdentity = &payloadID
 	result.ItemCount = uint64(len(collector.observed))
-	result.LogicalBytes = collector.logicalBytes
+	result.LogicalBytes = verifiedBytes
+	result.FidelityLimited = collector.fidelityLimited
 	return result
 }
 
@@ -269,13 +288,14 @@ func childMatches(parent int, name string, expected Identity) bool {
 }
 
 type treeCollector struct {
-	items        map[string]Item
-	observed     map[string]unix.Stat_t
-	logicalBytes uint64
-	sync         func(int) error
-	buffer       []byte
-	dirBuffer    []byte
-	failure      Outcome
+	items           map[string]Item
+	observed        map[string]unix.Stat_t
+	logicalBytes    uint64
+	fidelityLimited bool
+	sync            func(int) error
+	buffer          []byte
+	dirBuffer       []byte
+	failure         Outcome
 }
 
 func sameStat(a, b unix.Stat_t) bool {

@@ -103,7 +103,7 @@ describe("SLOPanel", () => {
       expect(sloTable().getByText("prod availability")).toBeInTheDocument();
     });
     expect(sloCards().getByText("prod availability")).toBeInTheDocument();
-    expect(getSLOComplianceMock).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(getSLOComplianceMock).toHaveBeenCalledTimes(1));
     expect(screen.queryByRole("heading", { level: 1 })).not.toBeInTheDocument();
   });
 

@@ -7240,7 +7240,7 @@ const docTemplate = `{
                         "Bearer": []
                     }
                 ],
-                "description": "批量删除多个节点及其策略关联、任务、告警；有启用的演练引用时拒绝整批删除。",
+                "description": "批量删除多个节点及其策略关联、任务、告警；存在任务来源或其他备份、恢复依赖时拒绝整批删除。",
                 "consumes": [
                     "application/json"
                 ],
@@ -7433,7 +7433,7 @@ const docTemplate = `{
                         "Bearer": []
                     }
                 ],
-                "description": "删除指定节点及其策略关联、任务、告警；有启用的演练引用时拒绝删除。",
+                "description": "删除指定节点及其策略关联、任务、告警；存在任务来源或其他备份、恢复依赖时拒绝删除。",
                 "produces": [
                     "application/json"
                 ],
@@ -9082,6 +9082,86 @@ const docTemplate = `{
                 }
             }
         },
+        "/recovery-batches/preflight": {
+            "post": {
+                "security": [
+                    {
+                        "Bearer": []
+                    }
+                ],
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "backup-assets-recovery"
+                ],
+                "summary": "联合检查多个已预检的恢复计划",
+                "parameters": [
+                    {
+                        "description": "逐任务计划",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/xirang_backend_internal_backupasset_runtime.RecoveryBatchRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "allOf": [
+                                {
+                                    "$ref": "#/definitions/internal_api_handlers.Response"
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "data": {
+                                            "$ref": "#/definitions/xirang_backend_internal_backupasset_runtime.RecoveryBatchView"
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    },
+                    "413": {
+                        "description": "Request Entity Too Large",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    },
+                    "503": {
+                        "description": "Service Unavailable",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    }
+                }
+            }
+        },
         "/recovery-jobs": {
             "get": {
                 "security": [
@@ -9666,6 +9746,178 @@ const docTemplate = `{
                     },
                     "500": {
                         "description": "Internal Server Error",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    },
+                    "503": {
+                        "description": "Service Unavailable",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    }
+                }
+            }
+        },
+        "/recovery-jobs/{id}/followup": {
+            "get": {
+                "security": [
+                    {
+                        "Bearer": []
+                    }
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "backup-assets-recovery"
+                ],
+                "summary": "查询本人恢复作业的后续备份回执",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "恢复作业",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "allOf": [
+                                {
+                                    "$ref": "#/definitions/internal_api_handlers.Response"
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "data": {
+                                            "$ref": "#/definitions/xirang_backend_internal_task.RecoveryFollowupView"
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    },
+                    "503": {
+                        "description": "Service Unavailable",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    }
+                }
+            },
+            "post": {
+                "security": [
+                    {
+                        "Bearer": []
+                    }
+                ],
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "backup-assets-recovery"
+                ],
+                "summary": "为已交付的恢复目录安排后续备份",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "恢复作业",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "description": "安排方式及原任务版本",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.recoveryFollowupRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "allOf": [
+                                {
+                                    "$ref": "#/definitions/internal_api_handlers.Response"
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "data": {
+                                            "$ref": "#/definitions/xirang_backend_internal_task.RecoveryFollowupView"
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    },
+                    "409": {
+                        "description": "Conflict",
+                        "schema": {
+                            "$ref": "#/definitions/internal_api_handlers.Response"
+                        }
+                    },
+                    "413": {
+                        "description": "Request Entity Too Large",
                         "schema": {
                             "$ref": "#/definitions/internal_api_handlers.Response"
                         }
@@ -16957,7 +17209,7 @@ const docTemplate = `{
                         "Bearer": []
                     }
                 ],
-                "description": "固定统计服务端 UTC 最近 24 小时内仍保留的失败 TaskRun，按 task_id 去重；admin/viewer 查看全局历史，operator 按运行时节点快照与当前 owned 节点相交，legacy_unknown 仅 admin/viewer 计入。清理或显式删除历史可能减少结果。",
+                "description": "固定统计服务端 UTC 最近 24 小时内仍保留的失败 TaskRun，按 task_id 去重；admin/viewer 查看全局历史，operator 按运行节点快照及现存任务和运行来源的节点权限过滤，legacy_unknown 仅 admin/viewer 计入。清理或显式删除历史可能减少结果。",
                 "produces": [
                     "application/json"
                 ],
@@ -20924,8 +21176,7 @@ const docTemplate = `{
                 },
                 "scan_interest_id": {
                     "description": "Optional completed PNG scan interest for thumbnail continuation; only valid with representation thumbnail. Must be a 32-character lowercase hexadecimal opaque ID; null is not accepted.",
-                    "type": "string",
-                    "pattern": "^[0-9a-f]{32}$"
+                    "type": "string"
                 },
                 "schema_version": {
                     "type": "integer",
@@ -22473,6 +22724,17 @@ const docTemplate = `{
                 }
             }
         },
+        "internal_api_handlers.guidedDatabaseTarget": {
+            "type": "object",
+            "properties": {
+                "absolute_destination": {
+                    "type": "string"
+                },
+                "target_node_id": {
+                    "type": "integer"
+                }
+            }
+        },
         "internal_api_handlers.guidedEmptyActionPayload": {
             "type": "object"
         },
@@ -22491,6 +22753,9 @@ const docTemplate = `{
                 },
                 "catalog_generation_id": {
                     "type": "string"
+                },
+                "database_target": {
+                    "$ref": "#/definitions/internal_api_handlers.guidedDatabaseTarget"
                 },
                 "entry_ids": {
                     "type": "array",
@@ -22548,7 +22813,8 @@ const docTemplate = `{
                 "method": {
                     "type": "string",
                     "enum": [
-                        "docker_compose"
+                        "docker_compose",
+                        "postgres_cluster"
                     ]
                 },
                 "schema_version": {
@@ -22677,6 +22943,13 @@ const docTemplate = `{
                 "start_after_restore"
             ],
             "properties": {
+                "database_scope": {
+                    "type": "string",
+                    "enum": [
+                        "database",
+                        "cluster"
+                    ]
+                },
                 "destination": {
                     "type": "string"
                 },
@@ -23661,6 +23934,31 @@ const docTemplate = `{
                     "items": {
                         "type": "string"
                     }
+                }
+            }
+        },
+        "internal_api_handlers.recoveryFollowupRequest": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": [
+                        "restore_only",
+                        "create",
+                        "migrate"
+                    ]
+                },
+                "expected_task_revision": {
+                    "type": "string"
+                },
+                "schema_version": {
+                    "type": "integer"
+                },
+                "scope": {
+                    "type": "string",
+                    "enum": [
+                        "directory_only"
+                    ]
                 }
             }
         },
@@ -28077,6 +28375,15 @@ const docTemplate = `{
         "xirang_backend_internal_backupasset_recovery.GuidedPreflightStatus": {
             "type": "object",
             "properties": {
+                "absolute_destination": {
+                    "type": "string"
+                },
+                "database_absolute_destination": {
+                    "type": "string"
+                },
+                "database_target_node_id": {
+                    "type": "integer"
+                },
                 "plan_id": {
                     "type": "string"
                 },
@@ -28141,6 +28448,9 @@ const docTemplate = `{
                 },
                 "started_at": {
                     "type": "string"
+                },
+                "transfer_confirmed_bytes": {
+                    "type": "integer"
                 },
                 "transferred_bytes": {
                     "type": "integer"
@@ -28318,6 +28628,9 @@ const docTemplate = `{
                 "outcome": {
                     "$ref": "#/definitions/xirang_backend_internal_backupasset_recovery.RecoveryJobItemOutcome"
                 },
+                "placement": {
+                    "type": "string"
+                },
                 "updated_at": {
                     "type": "string"
                 },
@@ -28345,6 +28658,12 @@ const docTemplate = `{
                     "type": "integer"
                 },
                 "total_items": {
+                    "type": "integer"
+                },
+                "transfer_confirmed_bytes": {
+                    "type": "integer"
+                },
+                "transfer_total_bytes": {
                     "type": "integer"
                 }
             }
@@ -28429,11 +28748,20 @@ const docTemplate = `{
         "xirang_backend_internal_backupasset_recovery.RecoveryPlanView": {
             "type": "object",
             "properties": {
+                "absolute_destination": {
+                    "type": "string"
+                },
                 "conflict_policy": {
                     "$ref": "#/definitions/xirang_backend_internal_backupasset_recovery.ConflictPolicy"
                 },
                 "created_at": {
                     "type": "string"
+                },
+                "database_absolute_destination": {
+                    "type": "string"
+                },
+                "database_target_node_id": {
+                    "type": "integer"
                 },
                 "delete_set_digest": {
                     "type": "string"
@@ -28528,8 +28856,17 @@ const docTemplate = `{
         "xirang_backend_internal_backupasset_recovery.RecoveryPreflightView": {
             "type": "object",
             "properties": {
+                "absolute_destination": {
+                    "type": "string"
+                },
                 "conflict_policy": {
                     "$ref": "#/definitions/xirang_backend_internal_backupasset_recovery.ConflictPolicy"
+                },
+                "database_absolute_destination": {
+                    "type": "string"
+                },
+                "database_target_node_id": {
+                    "type": "integer"
                 },
                 "delete_set_digest": {
                     "type": "string"
@@ -28825,6 +29162,26 @@ const docTemplate = `{
                 }
             }
         },
+        "xirang_backend_internal_backupasset_recoverylaunch.SplitPort": {
+            "type": "object",
+            "properties": {
+                "container_port": {
+                    "type": "integer"
+                },
+                "host_ip": {
+                    "type": "string"
+                },
+                "host_port": {
+                    "type": "integer"
+                },
+                "protocol": {
+                    "type": "string"
+                },
+                "service": {
+                    "type": "string"
+                }
+            }
+        },
         "xirang_backend_internal_backupasset_recoverylaunch.Status": {
             "type": "string",
             "enum": [
@@ -28861,6 +29218,9 @@ const docTemplate = `{
                 },
                 "parent_ref": {
                     "$ref": "#/definitions/xirang_backend_internal_backupasset.AssetRef"
+                },
+                "started_at": {
+                    "type": "string"
                 },
                 "verified": {
                     "type": "boolean"
@@ -29253,6 +29613,12 @@ const docTemplate = `{
                 "created_at": {
                     "type": "string"
                 },
+                "database_node_name": {
+                    "type": "string"
+                },
+                "database_target_node_id": {
+                    "type": "integer"
+                },
                 "destination": {
                     "type": "string"
                 },
@@ -29309,13 +29675,31 @@ const docTemplate = `{
         "xirang_backend_internal_backupasset_runtime.GuidedLaunchPreviewView": {
             "type": "object",
             "properties": {
+                "application_bridge_services": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "application_ports": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/xirang_backend_internal_backupasset_recoverylaunch.SplitPort"
+                    }
+                },
                 "available_bytes": {
                     "type": "integer"
                 },
                 "compose_available": {
                     "type": "boolean"
                 },
+                "images_bundled": {
+                    "type": "boolean"
+                },
                 "images_cached": {
+                    "type": "boolean"
+                },
+                "platform_compatible": {
                     "type": "boolean"
                 },
                 "ports_available": {
@@ -29355,11 +29739,44 @@ const docTemplate = `{
                 "app_started": {
                     "type": "boolean"
                 },
+                "business_status": {
+                    "type": "string"
+                },
+                "database_absolute_destination": {
+                    "type": "string"
+                },
+                "database_connection_verified": {
+                    "type": "boolean"
+                },
+                "database_container_ids": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "database_files_published": {
+                    "type": "boolean"
+                },
+                "database_phase": {
+                    "type": "string"
+                },
+                "database_reason": {
+                    "type": "string"
+                },
+                "database_status": {
+                    "type": "string"
+                },
+                "database_target_node_id": {
+                    "type": "integer"
+                },
                 "destination": {
                     "type": "string"
                 },
                 "failure_code": {
                     "type": "string"
+                },
+                "fidelity_limited": {
+                    "type": "boolean"
                 },
                 "files_published": {
                     "type": "boolean"
@@ -29701,6 +30118,103 @@ const docTemplate = `{
                     "type": "integer"
                 },
                 "quarantined": {
+                    "type": "integer"
+                }
+            }
+        },
+        "xirang_backend_internal_backupasset_runtime.RecoveryBatchIssue": {
+            "type": "object",
+            "properties": {
+                "code": {
+                    "type": "string"
+                },
+                "task_id": {
+                    "type": "integer"
+                }
+            }
+        },
+        "xirang_backend_internal_backupasset_runtime.RecoveryBatchItem": {
+            "type": "object",
+            "properties": {
+                "database_scope": {
+                    "type": "string"
+                },
+                "destination": {
+                    "type": "string"
+                },
+                "management": {
+                    "type": "string"
+                },
+                "plan_id": {
+                    "type": "string"
+                },
+                "preflight_id": {
+                    "type": "string"
+                },
+                "recovery_point_id": {
+                    "type": "string"
+                },
+                "start_after_restore": {
+                    "type": "boolean"
+                },
+                "task_id": {
+                    "type": "integer"
+                }
+            }
+        },
+        "xirang_backend_internal_backupasset_runtime.RecoveryBatchRequest": {
+            "type": "object",
+            "properties": {
+                "items": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/xirang_backend_internal_backupasset_runtime.RecoveryBatchItem"
+                    }
+                },
+                "schema_version": {
+                    "type": "integer"
+                }
+            }
+        },
+        "xirang_backend_internal_backupasset_runtime.RecoveryBatchResult": {
+            "type": "object",
+            "properties": {
+                "blocked": {
+                    "type": "boolean"
+                },
+                "database_target_node_id": {
+                    "type": "integer"
+                },
+                "issues": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/xirang_backend_internal_backupasset_runtime.RecoveryBatchIssue"
+                    }
+                },
+                "plan_id": {
+                    "type": "string"
+                },
+                "target_node_id": {
+                    "type": "integer"
+                },
+                "task_id": {
+                    "type": "integer"
+                },
+                "task_revision": {
+                    "type": "string"
+                }
+            }
+        },
+        "xirang_backend_internal_backupasset_runtime.RecoveryBatchView": {
+            "type": "object",
+            "properties": {
+                "items": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/xirang_backend_internal_backupasset_runtime.RecoveryBatchResult"
+                    }
+                },
+                "schema_version": {
                     "type": "integer"
                 }
             }
@@ -30139,11 +30653,23 @@ const docTemplate = `{
                 "kind": {
                     "type": "string"
                 },
+                "node_id": {
+                    "type": "integer"
+                },
                 "output": {
                     "type": "string"
                 },
                 "path": {
                     "type": "string"
+                },
+                "pause_targets": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "pause_writers": {
+                    "type": "boolean"
                 }
             }
         },
@@ -31078,11 +31604,98 @@ const docTemplate = `{
                 }
             }
         },
+        "xirang_backend_internal_task.RecoveryFollowupView": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string"
+                },
+                "replay": {
+                    "type": "boolean"
+                },
+                "schedule_pending": {
+                    "type": "boolean"
+                },
+                "schema_version": {
+                    "type": "integer"
+                },
+                "task_id": {
+                    "type": "integer"
+                }
+            }
+        },
+        "xirang_backend_internal_task_executor.ComposeDiscovery": {
+            "type": "object",
+            "properties": {
+                "config_files": {
+                    "type": "integer"
+                },
+                "config_status": {
+                    "type": "string"
+                },
+                "encryption_available": {
+                    "type": "boolean"
+                },
+                "image_bytes": {
+                    "type": "integer"
+                },
+                "image_bytes_scope": {
+                    "type": "string"
+                },
+                "image_status": {
+                    "type": "string"
+                },
+                "images": {
+                    "type": "integer"
+                },
+                "missing": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "named_volumes": {
+                    "type": "integer"
+                },
+                "pause_candidates": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/xirang_backend_internal_task_executor.ComposePauseCandidate"
+                    }
+                },
+                "projects": {
+                    "type": "integer"
+                },
+                "ready": {
+                    "type": "boolean"
+                },
+                "secret_files": {
+                    "type": "integer"
+                },
+                "services": {
+                    "type": "integer"
+                }
+            }
+        },
+        "xirang_backend_internal_task_executor.ComposePauseCandidate": {
+            "type": "object",
+            "properties": {
+                "service": {
+                    "type": "string"
+                },
+                "token": {
+                    "type": "string"
+                }
+            }
+        },
         "xirang_backend_internal_task_executor.ComposedSourceProbe": {
             "type": "object",
             "properties": {
                 "code": {
                     "type": "string"
+                },
+                "compose": {
+                    "$ref": "#/definitions/xirang_backend_internal_task_executor.ComposeDiscovery"
                 },
                 "id": {
                     "type": "string"

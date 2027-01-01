@@ -27,12 +27,20 @@ import (
 
 // GuidedLaunchPreview is a target observation; absent optional values are unknown.
 type GuidedLaunchPreview struct {
-	SchemaVersion    int      `json:"schema_version"`
-	ComposeAvailable bool     `json:"compose_available"`
-	PortsAvailable   *bool    `json:"ports_available,omitempty"`
-	ImagesCached     *bool    `json:"images_cached,omitempty"`
-	AvailableBytes   *uint64  `json:"available_bytes,omitempty"`
-	Services         []string `json:"services,omitempty"`
+	ApplicationBridgeServices *[]string                   `json:"application_bridge_services,omitempty"`
+	ApplicationPorts          *[]recoverylaunch.SplitPort `json:"application_ports,omitempty"`
+	ImagesBundled             *bool                       `json:"images_bundled,omitempty"`
+	PlatformCompatible        *bool                       `json:"platform_compatible,omitempty"`
+	SchemaVersion             int                         `json:"schema_version"`
+	ComposeAvailable          bool                        `json:"compose_available"`
+	PortsAvailable            *bool                       `json:"ports_available,omitempty"`
+	ImagesCached              *bool                       `json:"images_cached,omitempty"`
+	AvailableBytes            *uint64                     `json:"available_bytes,omitempty"`
+	BatchFilesystem           string                      `json:"-"`
+	BatchAvailable            uint64                      `json:"-"`
+	DatabaseFilesystem        string                      `json:"-"`
+	DatabaseAvailable         uint64                      `json:"-"`
+	Services                  []string                    `json:"services,omitempty"`
 }
 
 type GuidedCheck struct {
@@ -287,12 +295,16 @@ func guidedObservedServices(receipts guidedReceipts, jobID string) ([]recoveryta
 		if receipts.PendingEffect != nil || len(receipts.Effects) != 1 || !validGuidedComposeReceipt(receipts.Effects[0], jobID) {
 			return nil, ErrRecoveryAPIConflict
 		}
+		network := receipts.Effects[0].SplitNetwork
+		if receipts.Split == nil && network != "" || receipts.Split != nil && (!receipts.Split.Verified || network == "" || network != receipts.Split.NetworkID) {
+			return nil, ErrRecoveryAPIConflict
+		}
 		services := make([]recoverytarget.LaunchCommand, 0, len(receipts.Effects[0].ServicesEvidence))
 		for _, evidence := range receipts.Effects[0].ServicesEvidence {
 			if !started(evidence.Started) {
 				return nil, ErrRecoveryAPIConflict
 			}
-			services = append(services, recoverytarget.LaunchCommand{Action: "recheck", Service: evidence.Service, ImageID: evidence.ImageID, NetworkID: evidence.NetworkID, ContainerID: evidence.ContainerID, ProbePort: evidence.ProbePort, Ports: guidedRecordedPorts(evidence.Metadata)})
+			services = append(services, recoverytarget.LaunchCommand{Action: "recheck", Service: evidence.Service, ImageID: evidence.ImageID, NetworkID: evidence.NetworkID, BridgeID: evidence.BridgeID, ContainerID: evidence.ContainerID, ProbePort: evidence.ProbePort, Ports: guidedRecordedPorts(evidence.Metadata)})
 		}
 		return services, nil
 	}
@@ -641,8 +653,19 @@ func previewGuidedLaunchTarget(ctx context.Context, db *gorm.DB, target TargetPo
 	if err != nil {
 		return GuidedLaunchPreview{}, err
 	}
+	if initial.plan.DatabaseTargetNodeID != 0 {
+		if err := previewDatabaseImages(ctx, db, target, requester, initial, &result); err != nil {
+			return GuidedLaunchPreview{}, err
+		}
+	}
 	if err := guidedObservationRevalidate(ctx, db, target, requester, initial); err != nil {
 		return GuidedLaunchPreview{}, err
+	}
+	if len(preview.Images) > 0 {
+		result.ImagesBundled = new(preview.Bundled == len(preview.Images))
+	}
+	if len(preview.Platforms) > 0 && result.PlatformCompatible == nil {
+		return GuidedLaunchPreview{}, ErrRecoveryAPIUnavailable
 	}
 	if guidedPreviewPortConflict(preview.Ports) {
 		result.PortsAvailable = new(false)
@@ -663,29 +686,20 @@ func guidedPreviewObserveSSH(ctx context.Context, db *gorm.DB, target TargetPort
 		return GuidedLaunchPreview{}, ErrRecoveryAPIUnavailable
 	}
 	defer func() { _ = session.Close() }()
+	var result GuidedLaunchPreview
 	observeRoot := func(ctx context.Context) (uint64, error) {
 		if initial.binding.Direct {
-			identity, bytes, _, err := probeGuidedDirectSSH(ctx, session.sshClient, initial.binding.RootLocator, initial.binding.DirectLeaf, false)
+			identity, _, fsid, bytes, _, err := observeGuidedDirectPhysical(ctx, session.sshClient, session.client.StatVFS, initial.binding.RootLocator, initial.binding.DirectLeaf, false, nil)
 			expected := recoverytarget.Identity{Device: initial.binding.ParentDevice, Inode: initial.binding.ParentInode, MountID: initial.binding.ParentMountID}
 			if err != nil || identity != expected {
 				return 0, ErrRecoveryAPIConflict
 			}
-			return bytes, nil
+			return bytes, result.observeBatchCapacity(fsid, bytes, 0)
 		}
-		if err := guidedObservationPhysicalRoot(ctx, session, initial); err != nil {
-			return 0, err
-		}
-		vfs, err := session.client.StatVFS(initial.binding.RootLocator)
-		if err != nil || vfs == nil {
-			return 0, ErrRecoveryAPIUnavailable
-		}
-		bytes, ok := recoveryAvailableBytes(vfs.Bavail, vfs.Frsize)
-		if !ok {
-			return 0, ErrRecoveryAPIUnavailable
-		}
-		return uint64(bytes), nil
+		return result.observeRegisteredCapacity(ctx, session, initial)
 	}
-	compose, images, ports, err := runGuidedPreviewSSH(ctx, session.sshClient, command, func(ctx context.Context) error {
+	var compatible *bool
+	compose, images, ports, err := runGuidedPreviewSSH(ctx, session.sshClient, command, &compatible, func(ctx context.Context) error {
 		if _, err := observeRoot(ctx); err != nil {
 			return err
 		}
@@ -698,12 +712,51 @@ func guidedPreviewObserveSSH(ctx context.Context, db *gorm.DB, target TargetPort
 	if err != nil {
 		return GuidedLaunchPreview{}, err
 	}
-	return GuidedLaunchPreview{SchemaVersion: 1, ComposeAvailable: compose, AvailableBytes: &available, PortsAvailable: ports, ImagesCached: images}, nil
+	result.SchemaVersion, result.ComposeAvailable, result.AvailableBytes = 1, compose, &available
+	result.PortsAvailable, result.ImagesCached, result.PlatformCompatible = ports, images, compatible
+	return result, nil
+}
+
+func (p *GuidedLaunchPreview) observeRegisteredCapacity(ctx context.Context, session *recoveryTargetSession, snapshot guidedObservationSnapshot) (uint64, error) {
+	if err := guidedObservationPhysicalRoot(ctx, session, snapshot); err != nil {
+		return 0, err
+	}
+	vfs, err := session.client.StatVFS(snapshot.binding.RootLocator)
+	if err != nil || vfs == nil {
+		return 0, ErrRecoveryAPIUnavailable
+	}
+	revision, err := recoverySFTPFilesystemObservationRevision(vfs)
+	if err != nil || revision != snapshot.plan.FilesystemRevision {
+		return 0, ErrRecoveryAPIConflict
+	}
+	bytes, ok := recoveryAvailableBytes(vfs.Bavail, vfs.Frsize)
+	if !ok {
+		return 0, ErrRecoveryAPIUnavailable
+	}
+	return uint64(bytes), p.observeBatchCapacity(vfs.Fsid, uint64(bytes), snapshot.root.Policy.ReserveBytes)
+}
+
+func (p *GuidedLaunchPreview) observeBatchCapacity(fsid, free uint64, reserve int64) error {
+	key := batchFilesystem(fsid)
+	if key == "" || reserve < 0 || p.BatchFilesystem != "" && key != p.BatchFilesystem {
+		return ErrRecoveryAPIConflict
+	}
+	available := free - min(free, uint64(reserve))
+	if p.BatchFilesystem == "" || available < p.BatchAvailable {
+		p.BatchAvailable = available
+	}
+	p.BatchFilesystem = key
+	return nil
 }
 
 // RecheckGuidedRecovery observes exact started resources and only appends the
 // observation to the encrypted delivery receipt; it never changes job outcome.
 func RecheckGuidedRecovery(ctx context.Context, db *gorm.DB, target TargetPort, requester uint, jobID string) (GuidedCheck, error) {
+	if _, bounded := ctx.Deadline(); !bounded {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 2*time.Minute)
+		defer cancel()
+	}
 	initial, err := guidedObservationCapture(ctx, db, target, requester, "", jobID)
 	if err != nil {
 		return GuidedCheck{}, err
@@ -722,6 +775,23 @@ func RecheckGuidedRecovery(ctx context.Context, db *gorm.DB, target TargetPort, 
 		wire.DirectParent = &identity
 	}
 	status := "ready"
+	if initial.plan.DatabaseTargetNodeID != 0 {
+		s, err := readSplitTarget(ctx, db, initial.plan.ID, initial.plan.DatabaseTargetNodeID)
+		if err != nil || !s.readinessBound(initial) {
+			status = "unknown"
+		} else {
+			ids := make([]string, len(services))
+			for i, svc := range services {
+				ids[i] = svc.ContainerID
+			}
+			if _, _, err = s.observe(ctx, db, jobID, initial.receipts.Publication, initial.receipts.Split.Publication, ids, uniqueSplitIDs(initial.receipts.Database.PGContainers)); err != nil {
+				status = "unknown"
+			}
+		}
+		if status == "unknown" {
+			services = nil
+		}
+	}
 	if initial.receipts.PendingEffect != nil {
 		status = "unknown"
 	}

@@ -53,6 +53,7 @@ func (authority *recoveryPlanTargetEnumerationAuthority) enumerateGuidedDirectTa
 			if found.Error != nil || found.RowsAffected != 1 || plan.TargetRootID != request.TargetRootID || plan.EncryptedTargetRootLocator != parent {
 				return ErrRecoveryTargetChanged
 			}
+			request.split = plan.DatabaseTargetNodeID != 0
 			var scoped bool
 			saved, scoped, captureErr = loadGuidedTargetTx(ctx, tx, plan)
 			if captureErr != nil || !scoped || saved.EncryptedLeaf != leaf {
@@ -64,19 +65,20 @@ func (authority *recoveryPlanTargetEnumerationAuthority) enumerateGuidedDirectTa
 		if captureErr != nil {
 			return captureErr
 		}
-		roots, listErr := settings.NewService(tx).ListRecoveryTargetRoots(ctx, request.TargetNodeID)
-		if listErr != nil || len(roots) != 0 {
-			return ErrRecoveryTargetChanged
-		}
-		return nil
+		return validateGuidedParent(ctx, tx, request.TargetNodeID, parent, request.split)
 	})
 	if err != nil {
+		if err == ErrSplitTargetUnavailable && ctx.Err() == nil {
+			return RecoveryPlanTargetEnumeration{}, err
+		}
 		return RecoveryPlanTargetEnumeration{}, recoveryPlanTargetEnumerationError(ctx, err)
 	}
 	observation, err := observeGuidedDirectTarget(ctx, candidate, parent, leaf)
 	identity, availableBytes, availableInodes := observation.identity, observation.freeBytes, observation.freeInodes
 	requiredBytes, requiredInodes, ok := recoveryPlanTargetRequirements(request)
-	if err != nil || !ok || observation.authenticatedNodeIdentity == "" || availableBytes < uint64(requiredBytes) || availableInodes < uint64(requiredInodes) ||
+	// Split plans measure each actual manifest (including shared images) in
+	// prepareSplitPlan and LoadGuidedSplit. The logical point remains whole.
+	if err != nil || !ok || observation.authenticatedNodeIdentity == "" || !request.split && (availableBytes < uint64(requiredBytes) || availableInodes < uint64(requiredInodes)) ||
 		identity.Inode == 0 || identity.MountID == 0 {
 		return RecoveryPlanTargetEnumeration{}, diagnosePreflightFailure(ctx, "", "target_state", err, recoveryPlanTargetEnumerationError(ctx, err))
 	}
@@ -122,6 +124,15 @@ func (service *PlanService) ReplayGuidedDirectPlan(ctx context.Context, intent C
 	if result.RowsAffected == 0 {
 		return CreatePlanResult{}, false, nil
 	}
+	if (plan.DatabaseTargetNodeID != 0) != (intent.DatabaseTarget != nil) {
+		return CreatePlanResult{}, false, ErrPlanIdempotencyConflict
+	}
+	if y := intent.DatabaseTarget; y != nil {
+		stored, err := readSplitTarget(ctx, service.db, plan.ID, plan.DatabaseTargetNodeID)
+		if err != nil || stored.Y.NodeID != y.NodeID || stored.Y.Directory != y.Directory {
+			return CreatePlanResult{}, false, ErrPlanIdempotencyConflict
+		}
+	}
 	target, scoped, err := loadGuidedTargetTx(ctx, service.db, plan)
 	parent, leaf, valid := splitGuidedAbsoluteDestination(intent.AbsoluteDestination)
 	if err != nil || !scoped || !valid || plan.EncryptedTargetRootLocator != parent || target.EncryptedLeaf != leaf ||
@@ -143,7 +154,7 @@ func (service *PlanService) ReplayGuidedDirectPlan(ctx context.Context, intent C
 	if err != nil {
 		return CreatePlanResult{}, false, err
 	}
-	if selection.SelectionDigest != plan.SelectionDigest || selection.SourceRevisionDigest != plan.SourceRevisionDigest || !PlanState(plan.State).Valid() {
+	if selection.wholeTree != plan.WholeTree || selection.SelectionDigest != plan.SelectionDigest || selection.SourceRevisionDigest != plan.SourceRevisionDigest || !PlanState(plan.State).Valid() {
 		return CreatePlanResult{}, false, ErrPlanIdempotencyConflict
 	}
 	return CreatePlanResult{PlanID: plan.ID, State: PlanState(plan.State), Replay: true}, true, nil

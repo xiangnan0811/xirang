@@ -31,27 +31,29 @@ type GuidedJobFilter struct {
 }
 
 type GuidedJobSummary struct {
-	JobID               string                    `json:"job_id"`
-	PlanID              string                    `json:"plan_id"`
-	RecoveryPointID     string                    `json:"recovery_point_id"`
-	TargetNodeID        uint                      `json:"target_node_id"`
-	State               recovery.JobState         `json:"state"`
-	Phase               string                    `json:"phase"`
-	CreatedAt           time.Time                 `json:"created_at"`
-	UpdatedAt           time.Time                 `json:"updated_at"`
-	EstimatedBytes      int64                     `json:"estimated_bytes"`
-	TotalItems          int64                     `json:"total_items"`
-	CompletedItems      int64                     `json:"completed_items"`
-	BytesWritten        int64                     `json:"bytes_written"`
-	FilesPublished      bool                      `json:"files_published"`
-	StartRequested      bool                      `json:"start_requested"`
-	Destination         string                    `json:"destination"`
-	AbsoluteDestination string                    `json:"absolute_destination,omitempty"`
-	TaskID              *uint                     `json:"task_id,omitempty"`
-	TaskName            string                    `json:"task_name,omitempty"`
-	NodeName            string                    `json:"node_name,omitempty"`
-	FailureCode         string                    `json:"failure_code,omitempty"`
-	GuidedReadiness     *recovery.GuidedLastCheck `json:"guided_readiness,omitempty"`
+	DatabaseTargetNodeID uint                      `json:"database_target_node_id,omitempty"`
+	DatabaseNodeName     string                    `json:"database_node_name,omitempty"`
+	JobID                string                    `json:"job_id"`
+	PlanID               string                    `json:"plan_id"`
+	RecoveryPointID      string                    `json:"recovery_point_id"`
+	TargetNodeID         uint                      `json:"target_node_id"`
+	State                recovery.JobState         `json:"state"`
+	Phase                string                    `json:"phase"`
+	CreatedAt            time.Time                 `json:"created_at"`
+	UpdatedAt            time.Time                 `json:"updated_at"`
+	EstimatedBytes       int64                     `json:"estimated_bytes"`
+	TotalItems           int64                     `json:"total_items"`
+	CompletedItems       int64                     `json:"completed_items"`
+	BytesWritten         int64                     `json:"bytes_written"`
+	FilesPublished       bool                      `json:"files_published"`
+	StartRequested       bool                      `json:"start_requested"`
+	Destination          string                    `json:"destination"`
+	AbsoluteDestination  string                    `json:"absolute_destination,omitempty"`
+	TaskID               *uint                     `json:"task_id,omitempty"`
+	TaskName             string                    `json:"task_name,omitempty"`
+	NodeName             string                    `json:"node_name,omitempty"`
+	FailureCode          string                    `json:"failure_code,omitempty"`
+	GuidedReadiness      *recovery.GuidedLastCheck `json:"guided_readiness,omitempty"`
 }
 
 type GuidedJobList struct {
@@ -133,6 +135,37 @@ func (runtime *Runtime) decodeGuidedHistoryCursor(ctx context.Context, owner uin
 
 var guidedActiveStates = []string{"queued", "running", "cancel_requested", "verifying"}
 
+func guidedHistoryMatches(base *gorm.DB, filter GuidedJobFilter) *gorm.DB {
+	query := base.Joins("LEFT JOIN recovery_points AS rp ON rp.id = p.recovery_point_id").Joins("LEFT JOIN nodes AS n ON n.id = p.target_node_id").Joins("LEFT JOIN nodes AS yn ON yn.id = p.database_target_node_id")
+	if filter.Status == "active" {
+		query = query.Where("j.state IN ?", guidedActiveStates)
+	}
+	if filter.Status == "history" {
+		query = query.Where("j.state NOT IN ?", guidedActiveStates)
+	}
+	if filter.TargetNodeID != 0 {
+		query = query.Where("(p.target_node_id = ? OR p.database_target_node_id = ?)", filter.TargetNodeID, filter.TargetNodeID)
+	}
+	if filter.RecoveryPointID != "" {
+		query = query.Where("p.recovery_point_id = ?", filter.RecoveryPointID)
+	}
+	if filter.TaskID != 0 {
+		query = query.Where("rp.producing_task_id = ?", filter.TaskID)
+	}
+	if filter.From != nil {
+		query = query.Where("j.created_at >= ?", filter.From.UTC())
+	}
+	if filter.To != nil {
+		query = query.Where("j.created_at <= ?", filter.To.UTC())
+	}
+	if filter.Query != "" {
+		term := strings.NewReplacer("\\", "\\\\", "%", "\\%", "_", "\\_").Replace(strings.ToLower(filter.Query))
+		pattern := "%" + term + "%"
+		query = query.Where("(LOWER(COALESCE(rp.producing_task_name_snapshot, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(n.name, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(yn.name, '')) LIKE ? ESCAPE '\\' OR LOWER(j.id) LIKE ? ESCAPE '\\')", pattern, pattern, pattern, pattern)
+	}
+	return query
+}
+
 func (runtime *Runtime) ListGuidedJobs(ctx context.Context, owner uint, filter GuidedJobFilter) (GuidedJobList, error) {
 	ctx = nonNilRecoveryRuntimeContext(ctx)
 	db := runtime.guidedReadDB()
@@ -165,33 +198,7 @@ func (runtime *Runtime) listGuidedJobsSnapshot(ctx context.Context, db *gorm.DB,
 	if err := base().Where("j.state IN ?", guidedActiveStates).Count(&result.ActiveCount).Error; err != nil {
 		return GuidedJobList{}, guidedReadError(ctx, err)
 	}
-	query := base().Joins("LEFT JOIN recovery_points AS rp ON rp.id = p.recovery_point_id").Joins("LEFT JOIN nodes AS n ON n.id = p.target_node_id")
-	if filter.Status == "active" {
-		query = query.Where("j.state IN ?", guidedActiveStates)
-	}
-	if filter.Status == "history" {
-		query = query.Where("j.state NOT IN ?", guidedActiveStates)
-	}
-	if filter.TargetNodeID != 0 {
-		query = query.Where("p.target_node_id = ?", filter.TargetNodeID)
-	}
-	if filter.RecoveryPointID != "" {
-		query = query.Where("p.recovery_point_id = ?", filter.RecoveryPointID)
-	}
-	if filter.TaskID != 0 {
-		query = query.Where("rp.producing_task_id = ?", filter.TaskID)
-	}
-	if filter.From != nil {
-		query = query.Where("j.created_at >= ?", filter.From.UTC())
-	}
-	if filter.To != nil {
-		query = query.Where("j.created_at <= ?", filter.To.UTC())
-	}
-	if filter.Query != "" {
-		term := strings.ToLower(filter.Query)
-		term = strings.NewReplacer("\\", "\\\\", "%", "\\%", "_", "\\_").Replace(term)
-		query = query.Where("(LOWER(COALESCE(rp.producing_task_name_snapshot, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(n.name, '')) LIKE ? ESCAPE '\\' OR LOWER(j.id) LIKE ? ESCAPE '\\')", "%"+term+"%", "%"+term+"%", "%"+term+"%")
-	}
+	query := guidedHistoryMatches(base(), filter)
 	if filter.Cursor != "" {
 		anchor, err := runtime.decodeGuidedHistoryCursor(ctx, owner, filter)
 		if err != nil {
@@ -207,16 +214,8 @@ func (runtime *Runtime) listGuidedJobsSnapshot(ctx context.Context, db *gorm.DB,
 		}
 		query = query.Where("(j.created_at < ? OR (j.created_at = ? AND j.id < ?))", row.CreatedAt, row.CreatedAt, anchor)
 	}
-	var rows []struct {
-		ID              string
-		PlanID          string
-		RecoveryPointID string
-		TargetNodeID    uint
-		TaskID          *uint
-		TaskName        string
-		NodeName        string
-	}
-	loaded := query.Select("j.id, p.id AS plan_id, p.recovery_point_id, p.target_node_id, rp.producing_task_id AS task_id, COALESCE(rp.producing_task_name_snapshot, '') AS task_name, COALESCE(n.name, '') AS node_name").Order("j.created_at DESC, j.id DESC").Limit(filter.Limit + 1).Scan(&rows)
+	var rows []struct{ ID string }
+	loaded := query.Select("j.id").Order("j.created_at DESC, j.id DESC").Limit(filter.Limit + 1).Scan(&rows)
 	if loaded.Error != nil {
 		return GuidedJobList{}, guidedReadError(ctx, loaded.Error)
 	}

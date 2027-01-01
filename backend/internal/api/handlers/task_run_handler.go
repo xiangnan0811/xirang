@@ -127,6 +127,15 @@ func canReadOrphanedTaskRun(role string) bool {
 // @Failure      404  {object}  handlers.Response
 // @Router       /tasks/{id}/runs [get]
 func (h *TaskRunHandler) ListByTask(c *gin.Context) {
+	if err := withReadonlySnapshot(c.Request.Context(), h.db, func(tx *gorm.DB) error {
+		h.listByTask(c, tx)
+		return nil
+	}); err != nil {
+		respondInternalError(c, err)
+	}
+}
+
+func (h *TaskRunHandler) listByTask(c *gin.Context, tx *gorm.DB) {
 	taskID, ok := parseID(c, "id")
 	if !ok {
 		return
@@ -139,9 +148,29 @@ func (h *TaskRunHandler) ListByTask(c *gin.Context) {
 		pg.PageSize = 100
 	}
 
-	query := h.db.Model(&model.TaskRun{}).Where("task_id = ?", taskID)
+	query := tx.WithContext(c.Request.Context()).Model(&model.TaskRun{}).Where("task_id = ?", taskID)
 	if middleware.CurrentRole(c) == "operator" {
-		query = middleware.DrillRunVisibility(query, "task_runs", middleware.CurrentUserID(c))
+		var taskEntity model.Task
+		result := tx.WithContext(c.Request.Context()).Select("id", "node_id", "executor_type", "backup_sources_json").Where("id = ?", taskID).Limit(1).Find(&taskEntity)
+		if result.Error != nil {
+			respondInternalError(c, result.Error)
+			return
+		}
+		if result.RowsAffected == 0 {
+			respondForbidden(c, "无权访问该任务")
+			return
+		}
+		allowed, err := model.TaskNodesOwned(tx.WithContext(c.Request.Context()), taskEntity, middleware.CurrentUserID(c), false)
+		if err != nil {
+			respondInternalError(c, err)
+			return
+		}
+		if !allowed {
+			respondForbidden(c, "无权访问该任务")
+			return
+		}
+		condition, args := model.TaskSourceOwnership("task_runs.task_id", "task_runs.id", middleware.CurrentUserID(c))
+		query = middleware.DrillRunVisibility(query.Where(condition, args...), "task_runs", middleware.CurrentUserID(c))
 	}
 	if status := c.Query("status"); status != "" {
 		query = query.Where("status = ?", status)
@@ -175,66 +204,18 @@ func (h *TaskRunHandler) ListByTask(c *gin.Context) {
 // @Failure      404  {object}  handlers.Response
 // @Router       /task-runs/{id} [get]
 func (h *TaskRunHandler) Get(c *gin.Context) {
-	runID, ok := parseID(c, "id")
-	if !ok {
-		return
-	}
-	role := middleware.CurrentRole(c)
-
-	var run model.TaskRun
-	if err := h.db.Preload("Task", func(db *gorm.DB) *gorm.DB {
-		return db.Select("id", "name", "node_id", "rsync_source", "rsync_target", "executor_type")
-	}).First(&run, runID).Error; err != nil {
-		respondNotFound(c, "执行记录不存在")
-		return
-	}
-	if run.Task.ID == 0 {
-		if !canReadOrphanedTaskRun(role) {
-			respondForbidden(c, "无权访问该执行记录")
-			return
-		}
-	} else {
-		allowed, err := authorizeNodeOwnership(c, h.db, run.Task.NodeID)
-		if err != nil {
-			respondInternalError(c, err)
-			return
-		}
-		if !allowed {
-			respondForbidden(c, "无权访问该执行记录")
-			return
-		}
-	}
-
-	var evidence model.RestoreDrillEvidence
-	err := h.db.Where("task_run_id = ?", run.ID).First(&evidence).Error
-	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+	var response *taskRunDetailResponse
+	if err := withReadonlySnapshot(c.Request.Context(), h.db, func(tx *gorm.DB) error {
+		h.get(c, tx, &response)
+		return nil
+	}); err != nil {
 		respondInternalError(c, err)
 		return
 	}
-	if role == "operator" && (run.TriggerType == "drill" || err == nil) {
-		if err != nil || evidence.TaskID != run.TaskID || run.NodeIDSnapshot == 0 || evidence.SandboxNodeID == 0 {
-			respondForbidden(c, "无权访问该执行记录")
-			return
-		}
-		for _, nodeID := range []uint{run.NodeIDSnapshot, evidence.SandboxNodeID} {
-			allowed, authErr := authorizeNodeOwnership(c, h.db, nodeID)
-			if authErr != nil {
-				respondInternalError(c, authErr)
-				return
-			}
-			if !allowed {
-				respondForbidden(c, "无权访问该执行记录")
-				return
-			}
-		}
+	if response == nil {
+		return
 	}
-	var evidencePtr *model.RestoreDrillEvidence
-	if err == nil {
-		sanitizedEvidence := sanitizeRestoreDrillEvidenceForResponse(evidence)
-		evidencePtr = &sanitizedEvidence
-	}
-
-	response := taskRunDetailResponse{taskRunResponse: sanitizeTaskRunForResponse(run), DrillEvidence: evidencePtr}
+	run := response.TaskRun
 	composed := run.ExecutorTypeSnapshot == backupsource.ExecutorType || (run.ExecutorTypeSnapshot == "" && run.Task.ExecutorType == backupsource.ExecutorType)
 	ordinaryBackup := run.TriggerType != "restore" && run.TriggerType != "drill" && run.TriggerType != "migration"
 	if ordinaryBackup && h.composedPointLookup != nil && run.Task.ID != 0 && (composed || run.ExecutorTypeSnapshot == "rsync" || (run.ExecutorTypeSnapshot == "" && run.Task.ExecutorType == "rsync")) {
@@ -257,6 +238,91 @@ func (h *TaskRunHandler) Get(c *gin.Context) {
 	respondOK(c, response)
 }
 
+func (h *TaskRunHandler) get(c *gin.Context, tx *gorm.DB, response **taskRunDetailResponse) {
+	runID, ok := parseID(c, "id")
+	if !ok {
+		return
+	}
+	role := middleware.CurrentRole(c)
+
+	var run model.TaskRun
+	if err := tx.WithContext(c.Request.Context()).Preload("Task", func(db *gorm.DB) *gorm.DB {
+		return db.Select("id", "name", "node_id", "rsync_source", "rsync_target", "executor_type", "backup_sources_json")
+	}).First(&run, runID).Error; err != nil {
+		respondNotFound(c, "执行记录不存在")
+		return
+	}
+	if run.Task.ID == 0 {
+		if !canReadOrphanedTaskRun(role) {
+			respondForbidden(c, "无权访问该执行记录")
+			return
+		}
+	} else {
+		allowed, err := authorizeNodeOwnership(c, tx, run.Task.NodeID)
+		if err == nil && allowed && role == "operator" {
+			allowed, err = model.TaskNodesOwned(tx.WithContext(c.Request.Context()), run.Task, middleware.CurrentUserID(c), false)
+		}
+		if err != nil {
+			respondInternalError(c, err)
+			return
+		}
+		if !allowed {
+			respondForbidden(c, "无权访问该执行记录")
+			return
+		}
+	}
+
+	if role == "operator" {
+		allowed, err := taskRunSourcesOwned(c, tx, run.ID)
+		if err != nil {
+			respondInternalError(c, err)
+			return
+		}
+		if !allowed {
+			respondForbidden(c, "无权访问该执行记录")
+			return
+		}
+	}
+
+	var evidence model.RestoreDrillEvidence
+	err := tx.WithContext(c.Request.Context()).Where("task_run_id = ?", run.ID).First(&evidence).Error
+	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		respondInternalError(c, err)
+		return
+	}
+	if role == "operator" && (run.TriggerType == "drill" || err == nil) {
+		if err != nil || evidence.TaskID != run.TaskID || run.NodeIDSnapshot == 0 || evidence.SandboxNodeID == 0 {
+			respondForbidden(c, "无权访问该执行记录")
+			return
+		}
+		for _, nodeID := range []uint{run.NodeIDSnapshot, evidence.SandboxNodeID} {
+			allowed, authErr := authorizeNodeOwnership(c, tx, nodeID)
+			if authErr != nil {
+				respondInternalError(c, authErr)
+				return
+			}
+			if !allowed {
+				respondForbidden(c, "无权访问该执行记录")
+				return
+			}
+		}
+	}
+	var evidencePtr *model.RestoreDrillEvidence
+	if err == nil {
+		sanitizedEvidence := sanitizeRestoreDrillEvidenceForResponse(evidence)
+		evidencePtr = &sanitizedEvidence
+	}
+
+	*response = &taskRunDetailResponse{taskRunResponse: sanitizeTaskRunForResponse(run), DrillEvidence: evidencePtr}
+}
+
+func taskRunSourcesOwned(c *gin.Context, tx *gorm.DB, runID uint) (bool, error) {
+	condition, args := model.TaskSourceOwnership("task_runs.task_id", "task_runs.id", middleware.CurrentUserID(c))
+	var count int64
+	err := tx.WithContext(c.Request.Context()).Model(&model.TaskRun{}).Where("task_runs.id = ?", runID).Where(condition, args...).Count(&count).Error
+	return count != 0, err
+}
+
 // Logs godoc
 // @Summary      获取执行记录日志
 // @Description  返回单次任务执行的日志列表
@@ -273,6 +339,15 @@ func (h *TaskRunHandler) Get(c *gin.Context) {
 // @Failure      404  {object}  handlers.Response
 // @Router       /task-runs/{id}/logs [get]
 func (h *TaskRunHandler) Logs(c *gin.Context) {
+	if err := withReadonlySnapshot(c.Request.Context(), h.db, func(tx *gorm.DB) error {
+		h.logs(c, tx)
+		return nil
+	}); err != nil {
+		respondInternalError(c, err)
+	}
+}
+
+func (h *TaskRunHandler) logs(c *gin.Context, tx *gorm.DB) {
 	runID, ok := parseID(c, "id")
 	if !ok {
 		return
@@ -280,13 +355,16 @@ func (h *TaskRunHandler) Logs(c *gin.Context) {
 	role := middleware.CurrentRole(c)
 	// ownership 校验：通过 task_run → task → node 链查
 	var taskRun model.TaskRun
-	if err := h.db.Select("id", "task_id", "trigger_type").First(&taskRun, runID).Error; err != nil {
+	if err := tx.WithContext(c.Request.Context()).Select("id", "task_id", "trigger_type").First(&taskRun, runID).Error; err != nil {
 		respondNotFound(c, "执行记录不存在")
 		return
 	}
 	var taskEntity model.Task
-	if err := h.db.Select("id", "node_id").First(&taskEntity, taskRun.TaskID).Error; err == nil {
-		allowed, authErr := authorizeNodeOwnership(c, h.db, taskEntity.NodeID)
+	if err := tx.WithContext(c.Request.Context()).Select("id", "node_id", "executor_type", "backup_sources_json").First(&taskEntity, taskRun.TaskID).Error; err == nil {
+		allowed, authErr := authorizeNodeOwnership(c, tx, taskEntity.NodeID)
+		if authErr == nil && allowed && role == "operator" {
+			allowed, authErr = model.TaskNodesOwned(tx.WithContext(c.Request.Context()), taskEntity, middleware.CurrentUserID(c), false)
+		}
 		if authErr != nil {
 			respondInternalError(c, authErr)
 			return
@@ -303,9 +381,21 @@ func (h *TaskRunHandler) Logs(c *gin.Context) {
 		return
 	}
 
+	if role == "operator" {
+		allowed, err := taskRunSourcesOwned(c, tx, runID)
+		if err != nil {
+			respondInternalError(c, err)
+			return
+		}
+		if !allowed {
+			respondForbidden(c, "无权访问该执行记录")
+			return
+		}
+	}
+
 	if role == "operator" && taskRun.TriggerType == "drill" {
 		var count int64
-		query := h.db.Model(&model.TaskRun{}).Where("id = ?", runID)
+		query := tx.WithContext(c.Request.Context()).Model(&model.TaskRun{}).Where("id = ?", runID)
 		if err := middleware.DrillRunVisibility(query, "task_runs", middleware.CurrentUserID(c)).Count(&count).Error; err != nil {
 			respondInternalError(c, err)
 			return
@@ -326,7 +416,7 @@ func (h *TaskRunHandler) Logs(c *gin.Context) {
 		limit = 1000
 	}
 
-	query := h.db.Model(&model.TaskLog{}).Where("task_run_id = ?", runID)
+	query := tx.WithContext(c.Request.Context()).Model(&model.TaskLog{}).Where("task_run_id = ?", runID)
 
 	if level := c.Query("level"); level != "" {
 		query = query.Where("level = ?", level)

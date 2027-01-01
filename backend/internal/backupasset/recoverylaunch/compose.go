@@ -12,7 +12,12 @@ import (
 // log. The caller must bind Result.ManifestSHA256 and the complete inventory
 // to the published restore before using it.
 type ComposeSpec struct {
-	Services []ComposeService `json:"-"`
+	ExternalNetwork string           `json:"-"`
+	ProjectBridge   bool             `json:"-"`
+	Services        []ComposeService `json:"-"`
+	Root            string           `json:"-"`
+	Manifests       []string         `json:"-"`
+	Imported        map[string]bool  `json:"-"` // Already running, independently verified database services.
 }
 
 // ComposeService describes one image-based service. An empty ContainerName
@@ -22,13 +27,23 @@ type ComposeSpec struct {
 // has a project-root-relative Source without the leading "./", an absolute
 // container Target, a verified file/directory Type, and a ReadOnly flag.
 type ComposeService struct {
-	Name          string           `json:"-"`
-	ContainerName string           `json:"-"`
-	Image         string           `json:"-"`
-	Environment   FixedEnvironment `json:"-"`
-	Restart       string           `json:"-"`
-	Ports         []PortBinding    `json:"-"`
-	Mounts        []DataMount      `json:"-"`
+	DefaultBridge       bool             `json:"-"`
+	Name                string           `json:"-"`
+	ContainerName       string           `json:"-"`
+	Image               string           `json:"-"`
+	Environment         FixedEnvironment `json:"-"`
+	OriginalEnvironment FixedEnvironment `json:"-"`
+	SourceKey           string           `json:"-"`
+	Restart             string           `json:"-"`
+	Ports               []PortBinding    `json:"-"`
+	Mounts              []DataMount      `json:"-"`
+	DependsOn           []string         `json:"-"`
+	Platform            string           `json:"-"`
+	Copy                *ImageCopy       `json:"-"`
+	ProjectDir          string           `json:"-"`
+	SourceName          string           `json:"-"`
+	RequiresPGImport    bool             `json:"-"`
+	RetiredPGVolumes    []string         `json:"-"`
 }
 
 // FixedEnvironment maps names to fixed values, including explicitly empty

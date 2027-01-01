@@ -378,6 +378,7 @@ func validConfigImportPreviewWarning(warning configImportWarning) bool {
 		configImportWarningInvalidReference,
 		configImportWarningReferenceConflict,
 		configImportWarningComposedCredentialUnavailable,
+		configImportWarningComposedNodeMappingUnavailable,
 		configImportWarningComposedRebindRequired,
 		configImportWarningComposedExistingBinding:
 		return true

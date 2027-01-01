@@ -231,40 +231,47 @@ type healthIncidentPolicyRunRow struct {
 // @Router       /overview/health-incident-timeline [get]
 func (h *HealthIncidentTimelineHandler) Get(c *gin.Context) {
 	c.Header("Cache-Control", "private, no-store")
-
-	now := time.Now().UTC()
-	windowHours := parseHealthIncidentWindowHours(c.Query("window_hours"))
-	since := now.Add(-time.Duration(windowHours) * time.Hour)
-	db := h.db.WithContext(c.Request.Context())
-
-	ownedIDs, needOwnerFilter, err := ownershipNodeFilter(c, db)
+	var response healthIncidentTimelineResponse
+	err := database.WithReadonlySnapshot(c.Request.Context(), h.db, func(db *gorm.DB) error {
+		var err error
+		response, err = h.timeline(c, db)
+		return err
+	})
 	if err != nil {
 		respondInternalError(c, err)
 		return
+	}
+	respondOK(c, response)
+}
+
+func (h *HealthIncidentTimelineHandler) timeline(c *gin.Context, db *gorm.DB) (healthIncidentTimelineResponse, error) {
+	now := time.Now().UTC()
+	windowHours := parseHealthIncidentWindowHours(c.Query("window_hours"))
+	since := now.Add(-time.Duration(windowHours) * time.Hour)
+
+	ownedIDs, needOwnerFilter, err := ownershipNodeFilter(c, db)
+	if err != nil {
+		return healthIncidentTimelineResponse{}, err
 	}
 
 	acc := newHealthIncidentAccumulator(now)
 	if needOwnerFilter && len(ownedIDs) == 0 {
-		respondOK(c, acc.response(windowHours))
-		return
+		return acc.response(windowHours), nil
 	}
 
 	alerts, err := h.recentAlerts(db, since, ownedIDs, needOwnerFilter, middleware.CurrentUserID(c))
 	if err != nil {
-		respondInternalError(c, err)
-		return
+		return healthIncidentTimelineResponse{}, err
 	}
 	alerts = trimHealthIncidentSourceRows(&acc.truncated, alerts)
 	failures, err := h.recentTaskFailures(db, since, ownedIDs, needOwnerFilter, middleware.CurrentUserID(c))
 	if err != nil {
-		respondInternalError(c, err)
-		return
+		return healthIncidentTimelineResponse{}, err
 	}
 	failures = trimHealthIncidentSourceRows(&acc.truncated, failures)
 	deliveries, err := h.recentDeliveryFailures(db, since, ownedIDs, needOwnerFilter, middleware.CurrentUserID(c))
 	if err != nil {
-		respondInternalError(c, err)
-		return
+		return healthIncidentTimelineResponse{}, err
 	}
 	deliveries = trimHealthIncidentSourceRows(&acc.truncated, deliveries)
 
@@ -297,13 +304,11 @@ func (h *HealthIncidentTimelineHandler) Get(c *gin.Context) {
 
 	taskInfos, err := h.taskInfos(db, taskIDs, ownedIDs, needOwnerFilter)
 	if err != nil {
-		respondInternalError(c, err)
-		return
+		return healthIncidentTimelineResponse{}, err
 	}
 	policyIDs, err := h.policyIDsByName(db, policyNames)
 	if err != nil {
-		respondInternalError(c, err)
-		return
+		return healthIncidentTimelineResponse{}, err
 	}
 
 	for _, alert := range alerts {
@@ -389,25 +394,19 @@ func (h *HealthIncidentTimelineHandler) Get(c *gin.Context) {
 	}
 
 	if err := h.addAnomalySignals(db, acc, since, ownedIDs, needOwnerFilter); err != nil {
-		respondInternalError(c, err)
-		return
+		return healthIncidentTimelineResponse{}, err
 	}
 	if err := h.addBackupStaleSignals(db, acc, now, ownedIDs, needOwnerFilter); err != nil {
-		respondInternalError(c, err)
-		return
+		return healthIncidentTimelineResponse{}, err
 	}
 	if err := h.addDegradedPolicySignals(db, acc, ownedIDs, needOwnerFilter); err != nil {
-		respondInternalError(c, err)
-		return
+		return healthIncidentTimelineResponse{}, err
 	}
-	if err := database.WithReadonlySnapshot(c.Request.Context(), db, func(tx *gorm.DB) error {
-		return h.addImpactFacts(tx, acc, middleware.CurrentUserID(c), needOwnerFilter)
-	}); err != nil {
-		respondInternalError(c, err)
-		return
+	if err := h.addImpactFacts(db, acc, middleware.CurrentUserID(c), ownedIDs, needOwnerFilter); err != nil {
+		return healthIncidentTimelineResponse{}, err
 	}
 
-	respondOK(c, acc.response(windowHours))
+	return acc.response(windowHours), nil
 }
 
 func parseHealthIncidentWindowHours(raw string) int {
@@ -553,7 +552,7 @@ func trimHealthIncidentSourceRows[T any](truncated *bool, rows []T) []T {
 
 // addImpactFacts projects current node and key state independently of historical
 // incident signals. Probe status is trusted only through nodeprobe's identity fence.
-func (h *HealthIncidentTimelineHandler) addImpactFacts(db *gorm.DB, acc *healthIncidentAccumulator, userID uint, needOwnerFilter bool) error {
+func (h *HealthIncidentTimelineHandler) addImpactFacts(db *gorm.DB, acc *healthIncidentAccumulator, userID uint, ownedIDs []uint, needOwnerFilter bool) error {
 	query := db.Model(&model.Node{}).
 		Select("id", "name", "auth_type", "ssh_key_id", "probe_generation", "last_seen_at").
 		Where("archived = ?", false)
@@ -627,9 +626,19 @@ func (h *HealthIncidentTimelineHandler) addImpactFacts(db *gorm.DB, acc *healthI
 		ID     uint
 		NodeID uint
 	}
-	if err := db.Table("tasks").Select("id", "node_id").
-		Where("node_id IN ? AND archived_at IS NULL", impactedIDs).
-		Order("node_id ASC").Order("id ASC").Limit(maxHealthIncidentSourceRows + 1).Scan(&tasks).Error; err != nil {
+	// UNION deduplicates a task whose primary node is also a source before
+	// applying the per-impact scan limit.
+	primary := db.Table("tasks AS t").Select("t.id, t.node_id").Where("t.node_id IN ? AND t.archived_at IS NULL", impactedIDs)
+	sources := db.Table("tasks AS t").Select("t.id, s.node_id").Joins("JOIN task_backup_source_nodes AS s ON s.task_id = t.id").Where("s.node_id IN ? AND t.archived_at IS NULL", impactedIDs)
+	taskQuery := db.Table("(? UNION ?) AS impacted_tasks", primary, sources).Select("id", "node_id")
+	if needOwnerFilter {
+		var err error
+		taskQuery, err = scopeSourceHistory(db, taskQuery, "impacted_tasks.id", "", ownedIDs)
+		if err != nil {
+			return err
+		}
+	}
+	if err := taskQuery.Order("node_id ASC").Order("id ASC").Limit(maxHealthIncidentSourceRows + 1).Scan(&tasks).Error; err != nil {
 		return err
 	}
 	tasks = trimHealthIncidentSourceRows(&acc.impactCap, tasks)
@@ -669,6 +678,12 @@ func (h *HealthIncidentTimelineHandler) recentAlerts(db *gorm.DB, since time.Tim
 		Where("status <> ?", "resolved")
 	if needOwnerFilter {
 		query = query.Where("node_id IN ?", ownedIDs)
+		var err error
+		query, err = scopeSourceHistory(db, query, "alerts.task_id", "alerts.task_run_id", ownedIDs)
+		if err != nil {
+			return nil, err
+		}
+		query = scopeRetainedAlertSources(query, "alerts.id", ownedIDs)
 		query = middleware.DrillAlertVisibility(query, "alerts", userID)
 	}
 	var alerts []model.Alert
@@ -687,7 +702,15 @@ func (h *HealthIncidentTimelineHandler) recentTaskFailures(db *gorm.DB, since ti
 		Joins("LEFT JOIN policies ON policies.id = tasks.policy_id").
 		Where("tr.status = ? AND tr.created_at >= ?", "failed", since)
 	if needOwnerFilter {
-		query = query.Where("tr.node_id_snapshot IN ?", ownedIDs)
+		visible, err := visibleSourceTaskIDs(db, ownedIDs)
+		if err != nil {
+			return nil, err
+		}
+		query = query.Where("tr.node_id_snapshot IN ?", ownedIDs).Where("tr.task_id IN (?)", visible)
+		query, err = scopeSourceHistory(db, query, "tr.task_id", "tr.id", ownedIDs)
+		if err != nil {
+			return nil, err
+		}
 		query = middleware.DrillRunVisibility(query, "tr", userID)
 	}
 	var rows []healthIncidentTaskFailureRow
@@ -707,6 +730,12 @@ func (h *HealthIncidentTimelineHandler) recentDeliveryFailures(db *gorm.DB, sinc
 		Where("(a.delivery_reason IS NULL OR a.delivery_reason <> ?)", "feature_retired")
 	if needOwnerFilter {
 		query = query.Where("a.node_id IN ?", ownedIDs)
+		var err error
+		query, err = scopeSourceHistory(db, query, "a.task_id", "a.task_run_id", ownedIDs)
+		if err != nil {
+			return nil, err
+		}
+		query = scopeRetainedAlertSources(query, "a.id", ownedIDs)
 		query = middleware.DrillAlertVisibility(query, "a", userID)
 	}
 	var rows []healthIncidentDeliveryRow
@@ -731,7 +760,11 @@ func (h *HealthIncidentTimelineHandler) taskInfos(db *gorm.DB, taskIDs map[uint]
 		Joins("LEFT JOIN policies ON policies.id = tasks.policy_id").
 		Where("tasks.id IN ?", ids)
 	if needOwnerFilter {
-		query = query.Where("tasks.node_id IN ?", ownedIDs)
+		visible, err := visibleSourceTaskIDs(db, ownedIDs)
+		if err != nil {
+			return nil, err
+		}
+		query = query.Where("tasks.id IN (?)", visible)
 	}
 	var rows []healthIncidentTaskInfo
 	if err := query.Scan(&rows).Error; err != nil {
@@ -845,7 +878,13 @@ func (h *HealthIncidentTimelineHandler) addBackupStaleSignals(db *gorm.DB, acc *
 	for _, node := range nodes {
 		nodeIDs = append(nodeIDs, node.ID)
 	}
-	latestFacts, err := backuphealth.LatestVerifiedForNodes(context.Background(), db, nodeIDs)
+	var latestFacts map[uint]model.BackupCompletion
+	var err error
+	if needOwnerFilter {
+		latestFacts, err = latestVisibleCompletions(db, nodeIDs, ownedIDs)
+	} else {
+		latestFacts, err = backuphealth.LatestVerifiedForNodes(context.Background(), db, nodeIDs)
+	}
 	if err != nil {
 		return err
 	}
@@ -894,7 +933,15 @@ func (h *HealthIncidentTimelineHandler) addDegradedPolicySignals(db *gorm.DB, ac
 		Where("policies.enabled = ? AND policies.is_template = ?", true, false).
 		Where(backuphealth.ClassifiedAttemptPredicate("tr"))
 	if needOwnerFilter {
-		ranked = ranked.Where("tr.node_id_snapshot IN ?", ownedIDs)
+		visible, err := visibleSourceTaskIDs(db, ownedIDs)
+		if err != nil {
+			return err
+		}
+		ranked = ranked.Where("tr.node_id_snapshot IN ?", ownedIDs).Where("tr.task_id IN (?)", visible)
+		ranked, err = scopeSourceHistory(db, ranked, "tr.task_id", "tr.id", ownedIDs)
+		if err != nil {
+			return err
+		}
 	}
 	var rows []healthIncidentPolicyRunRow
 	err := db.Table("(?) AS ranked", ranked).

@@ -317,6 +317,7 @@ func NewRouter(dep Dependencies) *gin.Engine {
 		guidedRecoveryService = dep.BackupAssets
 	}
 	guidedRecoveryHandler := handlers.NewGuidedRecoveryHandler(recoveryOperations, recoveryLifecycle, dep.JWTManager, guidedRecoveryService)
+	recoveryBatchHandler := handlers.NewRecoveryBatchHandler(dep.DB, dep.BackupAssets, dep.TaskManager)
 	authHandler.WithContentSessionRevoker(backupContentService)
 	overviewHandler := handlers.NewOverviewHandler(dep.DB)
 	overviewTrafficHandler := handlers.NewOverviewTrafficHandler(dep.DB, nil)
@@ -571,6 +572,9 @@ func NewRouter(dep Dependencies) *gin.Engine {
 		middleware.RBAC(backupasset.PermissionBackupAssetsRecover), middleware.RequireRole("admin"),
 		middleware.APIRateLimit(30, time.Minute),
 	}
+	secured.POST("/recovery-batches/preflight", append(recoveryRouteHandlers, recoveryBatchHandler.Preflight)...)
+	secured.POST("/recovery-jobs/:id/followup", append(recoveryRouteHandlers, recoveryBatchHandler.Followup)...)
+	secured.GET("/recovery-jobs/:id/followup", append(recoveryRouteHandlers, recoveryBatchHandler.GetFollowup)...)
 	secured.POST("/recovery-plans", append(recoveryRouteHandlers, backupRecoveryHandler.CreatePlan)...)
 	secured.GET("/recovery-plan-receipts/:kind/:id", append(recoveryRouteHandlers, backupRecoveryHandler.LookupPlanReceipt)...)
 	secured.POST("/recovery-plans/guided/launch-options", append(recoveryRouteHandlers, guidedRecoveryHandler.LaunchOptions)...)

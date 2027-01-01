@@ -40,6 +40,7 @@ type TaskCardProps = {
   canTriggerTasks: boolean;
   canConnectTaskPreview: boolean;
   canBrowseBackupData: boolean;
+  canRecover?: boolean;
   canManageRsyncVersioning: boolean;
   canManageRcloneVersioning: boolean;
   canManageComposedSetup?: boolean;
@@ -76,6 +77,7 @@ const TaskCard = React.memo(function TaskCard({
   canTriggerTasks,
   canConnectTaskPreview,
   canBrowseBackupData,
+  canRecover = false,
   canManageRsyncVersioning,
   canManageRcloneVersioning,
   canManageComposedSetup,
@@ -185,6 +187,7 @@ const TaskCard = React.memo(function TaskCard({
           canTriggerTasks={canTriggerTasks}
           canConnectTaskPreview={canConnectTaskPreview}
           canBrowseBackupData={canBrowseBackupData}
+          canRecover={canRecover}
           canManageRsyncVersioning={canManageRsyncVersioning}
           canManageRcloneVersioning={canManageRcloneVersioning}
           canManageComposedSetup={canManageComposedSetup}
@@ -230,6 +233,7 @@ export const TasksGrid = React.memo(function TasksGrid({
   onViewHistory,
   canConnectTaskPreview,
   canBrowseBackupData,
+  canRecover,
   onConnectTaskPreview,
   canManageRsyncVersioning,
   onManageRsyncVersioning,
@@ -291,6 +295,7 @@ export const TasksGrid = React.memo(function TasksGrid({
             canTriggerTasks={canTriggerTasks}
             canConnectTaskPreview={canConnectTaskPreview}
             canBrowseBackupData={canBrowseBackupData}
+            canRecover={canRecover}
             canManageRsyncVersioning={canManageRsyncVersioning}
             canManageRcloneVersioning={canManageRcloneVersioning}
             canManageComposedSetup={canManageComposedSetup}

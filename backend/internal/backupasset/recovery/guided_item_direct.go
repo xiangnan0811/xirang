@@ -28,7 +28,7 @@ while :; do
   n=$((0x$raw))
   [ $((n & 61440)) -eq 16384 ] || exit 42
   if [ "$index" -gt "$rootdepth" ] && [ "$private" = 1 ]; then
-    [ $((n & 511)) -eq 448 ] || exit 42
+    [ $((n & 4095)) -eq 448 ] || exit 43
   fi
   physical=$(CDPATH= cd -P "$p" && printf '%sX' "$PWD") || exit 42
   [ "$physical" = "${p}X" ] || exit 42
@@ -88,8 +88,14 @@ func observeDirectCreateParents(client recoveryTargetSFTPClient, root string, co
 	}
 	if err := session.Wait(); err != nil {
 		var exitErr *ssh.ExitError
-		if errors.As(err, &exitErr) && exitErr.ExitStatus() == 42 {
-			return nil, false, nil
+		if errors.As(err, &exitErr) {
+			switch exitErr.ExitStatus() {
+			case 42:
+				return nil, false, nil
+			case 43:
+				// Never adopt a changed private parent via the missing-path fallback.
+				return nil, true, ErrRecoveryTargetChanged
+			}
 		}
 		return nil, true, ErrRecoveryTargetUnavailable
 	}
@@ -101,7 +107,7 @@ func observeDirectCreateParents(client recoveryTargetSFTPClient, root string, co
 	current := root
 	for i, component := range components {
 		raw, err := strconv.ParseUint(lines[i], 16, 32)
-		if err != nil || raw&0xf000 != 0x4000 || (private && raw&0o777 != 0o700) {
+		if err != nil || raw&0xf000 != 0x4000 || (private && raw&0o7777 != 0o700) {
 			return nil, true, ErrRecoveryTargetUnavailable
 		}
 		mode := os.ModeDir | os.FileMode(raw&0o777)

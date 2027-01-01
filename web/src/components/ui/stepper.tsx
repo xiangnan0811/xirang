@@ -34,6 +34,7 @@ export function Stepper({ steps, current, className, ...props }: StepperProps) {
         return (
           <div key={i} className="flex min-w-0 flex-1 items-center sm:gap-2">
             <div
+              role="group"
               aria-current={active ? "step" : undefined}
               aria-label={label || undefined}
               className={cn(

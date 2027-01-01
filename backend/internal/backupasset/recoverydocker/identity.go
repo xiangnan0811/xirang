@@ -10,7 +10,18 @@ import (
 // stopped container is NotRunning; an identity mismatch or malformed response
 // is Unknown. A request deadline is Unavailable. Object provenance remains the caller's responsibility.
 func (c *Client) InspectContainerExpected(ctx context.Context, container ContainerID, image ImageID, network NetworkID) Status {
-	if !validID(string(container)) || !validImageID(image) || !validID(string(network)) {
+	return c.inspectContainerNetworks(ctx, container, image, network, "")
+}
+
+func (c *Client) InspectBridgedApplication(ctx context.Context, container ContainerID, image ImageID, network, bridge NetworkID) Status {
+	if !validID(string(bridge)) || !overlayID.MatchString(string(network)) {
+		return Rejected
+	}
+	return c.inspectContainerNetworks(ctx, container, image, network, bridge)
+}
+
+func (c *Client) inspectContainerNetworks(ctx context.Context, container ContainerID, image ImageID, network, bridge NetworkID) Status {
+	if !validID(string(container)) || !validImageID(image) || (!validID(string(network)) && !overlayID.MatchString(string(network))) {
 		return Rejected
 	}
 	ctx, cancel := context.WithTimeout(ctx, requestBudget)
@@ -44,13 +55,22 @@ func (c *Client) InspectContainerExpected(ctx context.Context, container Contain
 	if !*result.State.Running {
 		return NotRunning
 	}
-	if result.NetworkSettings == nil {
+	want := 1
+	if bridge != "" {
+		want++
+	}
+	if result.NetworkSettings == nil || overlayID.MatchString(string(network)) && len(result.NetworkSettings.Networks) != want {
 		return Unknown
 	}
+	hasNetwork, hasBridge := false, bridge == ""
 	for _, endpoint := range result.NetworkSettings.Networks {
-		if endpoint != nil && endpoint.NetworkID == network {
-			return Running
+		if endpoint != nil {
+			hasNetwork = hasNetwork || endpoint.NetworkID == network
+			hasBridge = hasBridge || endpoint.NetworkID == bridge
 		}
 	}
-	return Unknown
+	if !hasNetwork || !hasBridge {
+		return Unknown
+	}
+	return Running
 }

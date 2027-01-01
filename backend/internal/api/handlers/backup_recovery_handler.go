@@ -437,6 +437,10 @@ func (handler *BackupRecoveryHandler) preflight(c *gin.Context, workTimeout, wri
 		RequesterID: middleware.CurrentUserID(c), PlanID: id, ExpectedPlanRevision: revision,
 	})
 	if err != nil {
+		if errors.Is(err, recovery.ErrSplitTargetUnavailable) {
+			respondGuidedRecoveryError(c, err)
+			return
+		}
 		respondBackupRecoveryLifecycleError(c, err)
 		status := c.Writer.Status()
 		if status == http.StatusConflict || status == http.StatusServiceUnavailable {
@@ -1870,6 +1874,8 @@ func backupRecoveryAuthorizationGrantMetadata(
 
 func respondBackupRecoveryAuthorizationError(c *gin.Context, err error) {
 	switch {
+	case errors.Is(err, recovery.ErrSplitTargetUnavailable):
+		respondGuidedRecoveryError(c, err)
 	case errors.Is(err, recovery.ErrInvalidRecoveryAuthorization),
 		errors.Is(err, recovery.ErrInvalidAuthorizationGrantSecret):
 		respondBadRequest(c, "请求参数不合法")
@@ -2047,6 +2053,8 @@ func respondBackupRecoverySanitizedInternalError(c *gin.Context) {
 
 func respondBackupRecoveryLifecycleError(c *gin.Context, err error) {
 	switch {
+	case errors.Is(err, recovery.ErrSplitTargetUnavailable):
+		respondGuidedRecoveryError(c, err)
 	case errors.Is(err, recovery.ErrRsyncSourceNamespaceMissing):
 		respondConflictData(c, "此备份缺少恢复所需的来源信息，无法向其他节点执行引导恢复", map[string]any{
 			"reason": map[string]any{"code": "rsync_source_namespace_missing", "params": map[string]string{}},

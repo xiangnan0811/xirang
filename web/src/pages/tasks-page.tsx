@@ -25,7 +25,9 @@ import {
 } from "@/components/ui/dialog-opener";
 import type { DialogCloseAutoFocus } from "@/components/ui/form-dialog";
 import { BACKUP_ASSETS_STATUS_HREF, indexBackupAssetsTaskIssues } from "@/features/backup-assets/backup-assets-status-model";
+import { RECOVERY_BATCH_STATE_KEY } from "@/features/backup-assets/recovery-batch-model";
 import { useBackupAssetsStatus } from "@/features/backup-assets/use-backup-assets-status";
+import { RECOVERY_BATCH_MAX_ITEMS } from "@/lib/api/recovery-batch-api";
 import { useClientPagination } from "@/hooks/use-client-pagination";
 import { useConfirm } from "@/hooks/use-confirm";
 import { databaseRepairTargets, useDatabaseRepairPreviews } from "@/hooks/use-database-repair-previews";
@@ -435,6 +437,7 @@ export function TasksPage() {
   const canManageComposedSetup = role === "admin";
   const canConnectTaskPreview = role === "admin";
   const canBrowseBackupData = canAccessBackupData(role);
+  const canRecover = role === "admin" && !authTransitioning;
   const withStepUp = useStepUpAction(
     STEP_UP_ACTIONS.taskBatchTrigger,
     { persist: false, reuseCached: false },
@@ -1228,6 +1231,15 @@ export function TasksPage() {
     setBatchDialogOpen(true);
   };
 
+  const handleBatchRecover = () => {
+    if (roleRef.current !== "admin" || isAuthTransitionActive() || selectedTaskIds.length === 0 || selectedTaskIds.length > RECOVERY_BATCH_MAX_ITEMS) {
+      return;
+    }
+    navigate("/app/backups/recovery", {
+      state: { [RECOVERY_BATCH_STATE_KEY]: [...selectedTaskIds] },
+    });
+  };
+
 
   // The confirmation and step-up dialogs outlive the render that opened them.
   const batchScope = useRef({ tasks, selectedTaskSet, databaseRepairs, policies, currentNodeIds, assetIssues });
@@ -1492,6 +1504,7 @@ export function TasksPage() {
     onViewHistory: handleViewHistory,
     canConnectTaskPreview,
     canBrowseBackupData,
+    canRecover,
     onConnectTaskPreview: handleConnectTaskPreview,
     canManageRsyncVersioning,
     onManageRsyncVersioning: handleManageRsyncVersioning,
@@ -1675,6 +1688,8 @@ export function TasksPage() {
               onKeepVisibleSelection={keepVisibleSelection}
               onClearSelection={() => setSelectedTaskIds([])}
               onBatchTrigger={() => void handleBatchTrigger()}
+              canRecover={canRecover}
+              onBatchRecover={handleBatchRecover}
               selectedNodeCount={selectedNodeIds.size}
               hasUnresolvedSelectedTasks={hasUnresolvedSelectedTasks}
               onBatchCommand={handleBatchCommand}

@@ -6,7 +6,24 @@ import (
 
 	"xirang/backend/internal/backupasset"
 	"xirang/backend/internal/model"
+	"xirang/backend/internal/task/executor"
 )
+
+// Resolve only nodes still assigned by the persisted task. The request's
+// primary node cannot supply credentials for another source.
+func (m *Manager) composedNodes(task model.Task) executor.ComposedNodeResolver {
+	return func(ctx context.Context, id uint) (model.Node, error) {
+		var node model.Node
+		authorized := m.db.WithContext(ctx).Table("task_backup_source_nodes AS refs").
+			Select("refs.node_id").Joins("JOIN tasks ON tasks.id = refs.task_id").
+			Where("refs.task_id = ? AND tasks.archived_at IS NULL AND tasks.node_id = ? AND tasks.backup_sources_json = ?", task.ID, task.NodeID, task.BackupSourcesJSON)
+		err := m.db.WithContext(ctx).Preload("SSHKey").Where("archived = ? AND id IN (?)", false, authorized).First(&node, id).Error
+		if err != nil {
+			return model.Node{}, fmt.Errorf("%w: composed source node unavailable", backupasset.ErrForbidden)
+		}
+		return node, nil
+	}
+}
 
 func (m *Manager) loadComposedCredential(ctx context.Context, id uint) (model.AppCredential, error) {
 	var credential model.AppCredential

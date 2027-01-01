@@ -151,7 +151,7 @@ function serveWire(log: string[], options: WireOptions = {}) {
   return calls;
 }
 
-type DispatchProps = Pick<GuidedRecoveryFormProps, "entryNames" | "sourceOnlyNodeId" | "onBeforeDispatch" | "onDispatchRejected" | "onCancel">;
+type DispatchProps = Pick<GuidedRecoveryFormProps, "composedSource" | "entryNames" | "sourceOnlyNodeId" | "onBeforeDispatch" | "onDispatchRejected" | "onCancel">;
 
 function renderForm(log: string[], entryIds?: string[], dispatch: DispatchProps = {}) {
   const onRouteChange = vi.fn();
@@ -638,6 +638,93 @@ describe("GuidedRecoveryForm", () => {
     });
   });
 
+  describe("for an empty recovery tree", () => {
+    const serverMessage = "private empty recovery tree detail";
+    const emptyTreeMessage = () => i18n.t("backupAssets.guided.error.empty_recovery_tree");
+    const emptyTreeResponse = (reason: unknown = { code: "empty_recovery_tree", params: {} }, status = 409) =>
+      HttpResponse.json({ code: status, message: serverMessage, data: { reason } }, { status });
+
+    it("blocks checking at launch-options without retrying or falling back to files only", async () => {
+      const log: string[] = [];
+      serveWire(log, { launch: () => emptyTreeResponse() });
+      const { ensureStepUpProof, onRouteChange } = renderForm(log);
+
+      const alert = await screen.findByRole("alert");
+      expect(alert).toHaveTextContent(emptyTreeMessage());
+      expect(alert).not.toHaveTextContent(serverMessage);
+      // Confirm target options finished loading so disabled Check comes from empty_recovery_tree.
+      await screen.findByLabelText(i18n.t("backupAssets.guided.form.directory"));
+      expect(screen.getByRole("button", { name: checkLabel() })).toBeDisabled();
+      expect(screen.queryByRole("button", { name: i18n.t("common.retry") })).not.toBeInTheDocument();
+      expect(screen.queryByText(i18n.t("guidedPreflight.launch.error"))).not.toBeInTheDocument();
+      expect(screen.queryByText(i18n.t("backupAssets.guided.launch.filesOnly"))).not.toBeInTheDocument();
+      expect(log).toEqual(["launch-options"]);
+      expect(ensureStepUpProof).not.toHaveBeenCalled();
+      expect(onRouteChange).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["unexpected params", { code: "empty_recovery_tree", params: { file: "private" } }, 409],
+      ["array params", { code: "empty_recovery_tree", params: [] }, 409],
+      ["null params", { code: "empty_recovery_tree", params: null }, 409],
+      ["an extra reason field", { code: "empty_recovery_tree", params: {}, detail: "private" }, 409],
+      ["a non-409 status", { code: "empty_recovery_tree", params: {} }, 503],
+    ])("keeps generic launch-options failure behavior for %s", async (_label, reason, status) => {
+      const log: string[] = [];
+      serveWire(log, { launch: () => emptyTreeResponse(reason, status) });
+      renderForm(log);
+
+      expect(await screen.findByText(i18n.t("guidedPreflight.launch.error"))).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: i18n.t("common.retry") })).toBeEnabled();
+      expect(screen.queryByText(emptyTreeMessage())).not.toBeInTheDocument();
+      expect(screen.queryByText(serverMessage)).not.toBeInTheDocument();
+      expect(await readyToCheck()).toBeEnabled();
+    });
+
+    it("blocks checking at plan creation and keeps the block after editing target fields", async () => {
+      const user = userEvent.setup();
+      const log: string[] = [];
+      serveWire(log, { create: () => emptyTreeResponse() });
+      const { ensureStepUpProof, onRouteChange } = renderForm(log);
+
+      await user.click(await readyToCheck());
+
+      const alert = await screen.findByRole("alert");
+      expect(alert).toHaveTextContent(emptyTreeMessage());
+      expect(alert).not.toHaveTextContent(serverMessage);
+      expect(screen.getByRole("button", { name: checkLabel() })).toBeDisabled();
+      expect(sessionStorage.getItem(RECOVERY_PLAN_REQUESTS_KEY)).toBeNull();
+      expect(log).toEqual(["launch-options", "create"]);
+
+      const directory = screen.getByLabelText(i18n.t("backupAssets.guided.form.directory"));
+      await user.clear(directory);
+      await user.type(directory, "apps/another-target");
+      expect(screen.getByText(emptyTreeMessage())).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: checkLabel() })).toBeDisabled();
+      expect(ensureStepUpProof).not.toHaveBeenCalled();
+      expect(onRouteChange).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["unexpected params", { code: "empty_recovery_tree", params: { file: "private" } }, 409, "backupAssets.guided.error.conflict"],
+      ["array params", { code: "empty_recovery_tree", params: [] }, 409, "backupAssets.guided.error.conflict"],
+      ["null params", { code: "empty_recovery_tree", params: null }, 409, "backupAssets.guided.error.conflict"],
+      ["an extra reason field", { code: "empty_recovery_tree", params: {}, detail: "private" }, 409, "backupAssets.guided.error.conflict"],
+      ["a non-409 status", { code: "empty_recovery_tree", params: {} }, 503, "backupAssets.recovery.planningUnknown.body"],
+    ])("keeps generic plan creation failure behavior for %s", async (_label, reason, status, expectedKey) => {
+      const user = userEvent.setup();
+      const log: string[] = [];
+      serveWire(log, { create: () => emptyTreeResponse(reason, status) });
+      renderForm(log);
+
+      await user.click(await readyToCheck());
+
+      expect(await screen.findByText(i18n.t(expectedKey))).toBeInTheDocument();
+      expect(screen.queryByText(emptyTreeMessage())).not.toBeInTheDocument();
+      expect(screen.queryByText(serverMessage)).not.toBeInTheDocument();
+    });
+  });
+
   it("resolves an uncertain Start only by reading the plan's guided job, never by resending", async () => {
     const user = userEvent.setup();
     const log: string[] = [];
@@ -934,6 +1021,7 @@ describe("GuidedRecoveryForm", () => {
     });
 
     it.each([
+      ["database role", 409, { code: "pg_role_blocked", params: {} }, "pg_role_blocked"],
       ["scan limit", 409, { code: "guided_scan_limit", params: {} }, "guided_scan_limit"],
       ["permission denied", 409, { code: "target_permission", params: {} }, "target_permission"],
       ["protected directory", 409, { code: "target_protected", params: {} }, "target_protected"],
@@ -1167,12 +1255,16 @@ describe("GuidedRecoveryForm", () => {
       await user.click(await readyToCheck());
       const review = await reviewRegion();
       expect(calls.find((call) => call.name === "launch-preview")!.body).toEqual({});
-      expect(screen.getAllByRole("radio").map((radio) => radio.getAttribute("value"))).toEqual(["compose", "engine", "files"]);
+      const finishGroup = screen.getByRole("group", { name: i18n.t("guidedPreflight.finish.legend") });
+      expect(within(finishGroup).getAllByRole("radio").map((radio) => radio.getAttribute("value"))).toEqual(["compose", "engine", "files"]);
       expect(screen.getByRole("radio", { name: finishLabel("compose") })).toBeChecked();
+      const dbScopeGroup = screen.getByRole("group", { name: i18n.t("backupAssets.batch.databaseScope.legend") });
+      expect(within(dbScopeGroup).getAllByRole("radio").map((radio) => radio.getAttribute("value"))).toEqual(["none", "database", "cluster"]);
+      expect(within(dbScopeGroup).getByRole("radio", { name: i18n.t("backupAssets.batch.databaseScope.none") })).toBeChecked();
       expect(review).toHaveTextContent(i18n.t("guidedPreflight.finish.composeFiles"));
       expect(review).toHaveTextContent(i18n.t("guidedPreflight.finish.composeKeeps"));
       expect(review).toHaveTextContent(i18n.t("guidedPreflight.preview.portsOk"));
-      expect(review).toHaveTextContent(i18n.t("guidedPreflight.preview.imagesMissing"));
+      expect(review).toHaveTextContent(i18n.t("guidedPreflight.preview.imagesNotCachedUnknownBundle"));
       expect(review).toHaveTextContent("kuma, db");
       expect(review).toHaveTextContent(i18n.t("guidedPreflight.review.spaceValue", { available: "8.0 MB", needed: "2.0 KB" }));
       expect(review).toHaveTextContent(i18n.t("guidedPreflight.review.entriesValue", { count: 3, size: "2.0 KB" }));
@@ -1187,6 +1279,68 @@ describe("GuidedRecoveryForm", () => {
       });
       expect(calls.find((call) => call.name === "start")!.body).toEqual(intent.body);
     });
+
+    it.each([false, true])("keeps historical PostgreSQL import explicit and never starts an application (import=%s)", async (importArchive) => {
+      const user = userEvent.setup();
+      const log: string[] = [];
+      const calls = serveWire(log, { launch: { schema_version: 1, status: "supported", method: "postgres_cluster" } });
+      const { onRouteChange } = renderForm(log);
+      await user.click(await readyToCheck());
+      await reviewRegion();
+      const name = i18n.t("backupAssets.batch.legacyCluster.import");
+      expect(screen.getByRole("radio", { name: i18n.t("backupAssets.batch.legacyCluster.files") })).toBeChecked();
+      if (importArchive) await user.click(screen.getByRole("radio", { name }));
+      await user.click(screen.getByRole("button", { name: importArchive ? name : confirmLabel(false) }));
+      await waitFor(() => expect(onRouteChange).toHaveBeenCalledWith({ planId, jobId }));
+      expect(log).not.toContain("launch-preview");
+      const intent = calls.find((call) => call.name === "intent")!.body;
+      expect(intent).toEqual({
+        schema_version: 1, expected_plan_revision: "2", preflight_id: preflightId,
+        destination: expect.any(String), start_after_restore: false,
+        ...(importArchive ? { database_scope: "cluster" } : {}),
+      });
+      expect(calls.find((call) => call.name === "start")!.body).toEqual(intent);
+    });
+
+    it.each(["database", "cluster"] as const)(
+      "binds explicit %s databaseScope only for Compose start and clears it when switching away",
+      async (scope) => {
+        const user = userEvent.setup();
+        const log: string[] = [];
+        const calls = serveWire(log, {
+          preview: {
+            schema_version: 1, compose_available: true, ports_available: true, images_cached: true,
+            available_bytes: 8 * 1024 * 1024, services: ["app", "db"],
+          },
+        });
+        const { onRouteChange } = renderForm(log);
+
+        await user.click(await readyToCheck());
+        const review = await reviewRegion();
+        const dbScopeGroup = screen.getByRole("group", { name: i18n.t("backupAssets.batch.databaseScope.legend") });
+        await user.click(within(dbScopeGroup).getByRole("radio", { name: i18n.t(`backupAssets.batch.databaseScope.${scope}`) }));
+        expect(review).toHaveTextContent(i18n.t(`backupAssets.batch.databaseScope.${scope}`));
+
+        await user.click(screen.getByRole("radio", { name: finishLabel("engine") }));
+        expect(screen.queryByRole("group", { name: i18n.t("backupAssets.batch.databaseScope.legend") })).not.toBeInTheDocument();
+
+        await user.click(screen.getByRole("radio", { name: finishLabel("compose") }));
+        const restoredGroup = screen.getByRole("group", { name: i18n.t("backupAssets.batch.databaseScope.legend") });
+        expect(within(restoredGroup).getByRole("radio", { name: i18n.t("backupAssets.batch.databaseScope.none") })).toBeChecked();
+        await user.click(within(restoredGroup).getByRole("radio", { name: i18n.t(`backupAssets.batch.databaseScope.${scope}`) }));
+
+        await confirmReview(user, "compose");
+
+        await waitFor(() => expect(onRouteChange).toHaveBeenCalledWith({ planId, jobId }));
+        const intent = calls.find((call) => call.name === "intent")!;
+        expect(intent.body).toEqual({
+          schema_version: 1, expected_plan_revision: "2", preflight_id: preflightId,
+          destination: expect.any(String), start_after_restore: true, management: "compose",
+          database_scope: scope,
+        });
+        expect(calls.find((call) => call.name === "start")!.body).toEqual(intent.body);
+      },
+    );
 
     it("allows no start on a confirmed port conflict until a fresh check finds the port free", async () => {
       const user = userEvent.setup();
@@ -1205,9 +1359,9 @@ describe("GuidedRecoveryForm", () => {
       expect(review).toHaveTextContent(i18n.t("guidedPreflight.preview.portsConflict"));
       expect(review).toHaveTextContent(i18n.t("guidedPreflight.finish.portsConflict"));
       expect(screen.queryByRole("button", { name: confirmLabel(true) })).not.toBeInTheDocument();
-      // Space, images, services and duration had no basis.
+      // Space, images, platform, services and duration had no basis.
       const unknowns = review.textContent!.split(i18n.t("guidedPreflight.review.unknown")).length - 1;
-      expect(unknowns).toBe(4);
+      expect(unknowns).toBe(5);
 
       await user.click(screen.getByRole("button", { name: i18n.t("guidedPreflight.review.recheck") }));
 
@@ -1262,6 +1416,110 @@ describe("GuidedRecoveryForm", () => {
       expect(calls.find((call) => call.name === "intent")!.body).toMatchObject({
         start_after_restore: true, management: "engine",
       });
+    });
+
+    it.each([
+      {
+        label: "images cached by identity",
+        preview: { images_cached: true, images_bundled: false, platform_compatible: true },
+        expectedKey: "imagesCached",
+        platformKey: "platformCompatible",
+      },
+      {
+        label: "images loaded from complete backup bundle",
+        preview: { images_cached: false, images_bundled: true, platform_compatible: true },
+        expectedKey: "imagesFromBundle",
+        platformKey: "platformCompatible",
+      },
+      {
+        label: "mixed or missing bundle when not fully cached",
+        preview: { images_cached: false, images_bundled: false },
+        expectedKey: "imagesPartialOrMissing",
+        platformKey: null,
+      },
+      {
+        label: "unknown bundle completeness when not fully cached",
+        preview: { images_cached: false },
+        expectedKey: "imagesNotCachedUnknownBundle",
+        platformKey: null,
+      },
+      {
+        label: "unknown cache status with complete backup bundle",
+        preview: { images_cached: null, images_bundled: true },
+        expectedKey: "imagesUnknownWithBundle",
+        platformKey: null,
+      },
+      {
+        label: "unknown cache status with incomplete backup bundle",
+        preview: { images_cached: null, images_bundled: false },
+        expectedKey: "imagesUnknownWithoutFullBundle",
+        platformKey: null,
+      },
+    ])("renders F22 image and architecture facts for $label", async ({ preview, expectedKey, platformKey }) => {
+      const user = userEvent.setup();
+      const log: string[] = [];
+      serveWire(log, {
+        preview: {
+          schema_version: 1,
+          compose_available: true,
+          ports_available: true,
+          ...preview,
+        },
+      });
+      renderForm(log);
+
+      await user.click(await readyToCheck());
+      const review = await reviewRegion();
+      expect(review).toHaveTextContent(i18n.t(`guidedPreflight.preview.${expectedKey}`));
+      if (platformKey === null) {
+        expect(screen.getByText(i18n.t("guidedPreflight.preview.platform")).nextElementSibling)
+          .toHaveTextContent(i18n.t("guidedPreflight.review.unknown"));
+      } else {
+        expect(review).toHaveTextContent(i18n.t(`guidedPreflight.preview.${platformKey}`));
+      }
+      // Missing platform_compatible keeps legacy start compatibility.
+      if (platformKey === null) {
+        expect(screen.getByRole("radio", { name: finishLabel("compose") })).toBeChecked();
+        expect(screen.getByRole("radio", { name: finishLabel("engine") })).toBeInTheDocument();
+      }
+    });
+
+    it("blocks Engine and Compose start on platform_compatible=false and allows explicit files-only without silent downgrade", async () => {
+      const user = userEvent.setup();
+      const log: string[] = [];
+      const calls = serveWire(log, {
+        preview: {
+          schema_version: 1,
+          compose_available: true,
+          ports_available: true,
+          images_cached: false,
+          images_bundled: true,
+          platform_compatible: false,
+        },
+      });
+      const { onRouteChange } = renderForm(log);
+
+      await user.click(await readyToCheck());
+      const review = await reviewRegion();
+
+      expect(review).toHaveTextContent(i18n.t("guidedPreflight.preview.imagesFromBundle"));
+      expect(review).toHaveTextContent(i18n.t("guidedPreflight.preview.platformIncompatible"));
+      expect(review).toHaveTextContent(i18n.t("guidedPreflight.preview.platformBlocked"));
+      expect(screen.getAllByRole("radio").map((radio) => radio.getAttribute("value"))).toEqual(["files"]);
+      expect(screen.getByRole("radio", { name: finishLabel("files") })).toBeChecked();
+      expect(screen.queryByRole("button", { name: confirmLabel(true) })).not.toBeInTheDocument();
+
+      await confirmReview(user, "files");
+
+      await waitFor(() => expect(onRouteChange).toHaveBeenCalledWith({ planId, jobId }));
+      expect(calls.find((call) => call.name === "intent")!.body).toEqual({
+        schema_version: 1,
+        expected_plan_revision: "2",
+        preflight_id: preflightId,
+        destination: expect.any(String),
+        start_after_restore: false,
+      });
+      expect(calls.find((call) => call.name === "start")!.body).toEqual(calls.find((call) => call.name === "intent")!.body);
     });
 
     it.each(["registered", "direct"])("retires in place, preserves the selection, and authorizes only the replacement %s target", async (mode) => {
@@ -1715,6 +1973,670 @@ describe("GuidedRecoveryForm", () => {
         expect(log).not.toContain("intent");
         expect(ensureStepUpProof).not.toHaveBeenCalled();
       });
+    });
+  });
+
+  describe("split PostgreSQL placement", () => {
+    const splitNodes = [
+      { id: 9, name: "app-01" },
+      { id: 12, name: "db-01" },
+    ];
+    const appTargetPath = "/srv/app-x";
+    const dbTarget = { target_node_id: 12, absolute_destination: "/srv/app-db" };
+    const dbTargetResponse = {
+      absolute_destination: appTargetPath,
+      database_target_node_id: 12,
+      database_absolute_destination: "/srv/app-db",
+    };
+    const splitUnavailable = () => HttpResponse.json(
+      { code: 409, message: "private server detail", data: { reason: { code: "split_target_unavailable", params: {} } } },
+      { status: 409 },
+    );
+
+    const toggleLabel = () => i18n.t("backupAssets.guided.split.toggle");
+    const dbNodeLabel = () => i18n.t("backupAssets.guided.split.databaseNode");
+    const dbPathLabel = () => i18n.t("backupAssets.guided.split.databasePath");
+    const appPathLabel = () => i18n.t("backupAssets.guided.form.path");
+
+    async function fillSplit(user: UserEvent, appPath = "/srv/app-x", dbPath = "/srv/app-db") {
+      await user.selectOptions(await screen.findByLabelText(i18n.t("backupAssets.recovery.target.node")), "app-01");
+      await user.click(await screen.findByRole("checkbox", { name: toggleLabel() }));
+      await user.type(await screen.findByLabelText(appPathLabel()), appPath);
+      await user.selectOptions(screen.getByLabelText(dbNodeLabel()), "db-01");
+      await user.type(screen.getByLabelText(dbPathLabel()), dbPath);
+    }
+
+    function serveSplitWire(
+      log: string[],
+      overrides: {
+        preview?: Record<string, unknown> | (() => Response);
+        create?: () => Response;
+        getPlan?: () => Response;
+        preflight?: () => Response;
+        intent?: () => Response;
+        start?: () => Response | Promise<Response>;
+        cancel?: () => Response;
+        guidedJob?: Array<() => Response>;
+      } = {},
+    ) {
+      const calls = serveWire(log, {
+        nodes: splitNodes,
+        preview: overrides.preview ?? {
+          schema_version: 1, compose_available: true, ports_available: true, available_bytes: 100, application_ports: [], application_bridge_services: [],
+        },
+        create: overrides.create ?? (() => ok({ ...rawPlan("1", "g-5f1c2a"), ...dbTargetResponse }, 201)),
+        preflight: overrides.preflight ?? (() => ok(rawPreflight(dbTargetResponse))),
+        start: overrides.start,
+        guidedJob: overrides.guidedJob,
+      });
+      server.use(
+        http.get(`${API}/recovery-plans/${planId}`, () => overrides.getPlan?.() ?? ok({
+          ...rawPlan("2", "g-5f1c2a"), state: "preflight_ready", ...dbTargetResponse,
+        })),
+        ...(overrides.intent ? [http.post(`${API}/recovery-plans/:id/guided-intent`, async ({ request }) => {
+          const text = await request.text();
+          log.push("intent");
+          calls.push({
+            name: "intent",
+            body: text ? JSON.parse(text) : undefined,
+            idempotencyKey: request.headers.get("idempotency-key"),
+            stepUp: request.headers.get("x-xirang-step-up"),
+          });
+          return overrides.intent!();
+        })] : []),
+        ...(overrides.cancel ? [http.post(`${API}/recovery-plans/:id/cancel`, async ({ request }) => {
+          const text = await request.text();
+          log.push("cancel");
+          calls.push({
+            name: "cancel",
+            body: text ? JSON.parse(text) : undefined,
+            idempotencyKey: request.headers.get("idempotency-key"),
+            stepUp: request.headers.get("x-xirang-step-up"),
+          });
+          return overrides.cancel!();
+        })] : []),
+      );
+      return calls;
+    }
+
+    it.each([
+      ["non-composed point", undefined, undefined, { schema_version: 1, status: "supported", method: "docker_compose" }],
+      ["entry subset", true, ["7".repeat(64)], { schema_version: 1, status: "supported", method: "docker_compose" }],
+      ["unsupported launch", true, undefined, { schema_version: 1, status: "unrecognized" }],
+    ])("hides the split toggle for %s", async (_label, composedSource, entryIds, launch) => {
+      const log: string[] = [];
+      serveWire(log, { nodes: splitNodes, launch });
+      renderForm(log, entryIds, { composedSource });
+      await userEvent.setup().selectOptions(await screen.findByLabelText(i18n.t("backupAssets.recovery.target.node")), "app-01");
+      await waitFor(() => expect(log).toContain("launch-options"));
+      expect(screen.queryByRole("checkbox", { name: toggleLabel() })).not.toBeInTheDocument();
+    });
+
+    it("supports split placement with absolute paths even when X has roots and verifies once", async () => {
+      const user = userEvent.setup();
+      const log: string[] = [];
+      const calls = serveSplitWire(log);
+      const { onRouteChange, ensureStepUpProof } = renderForm(log, undefined, { composedSource: true });
+
+      await fillSplit(user);
+      expect(screen.getByText(i18n.t("backupAssets.guided.split.appPathHint"))).toBeInTheDocument();
+      await user.click(await readyToCheck());
+
+      const review = await reviewRegion();
+      expect(review).toHaveTextContent("app-01 · /srv/app-x");
+      expect(review).toHaveTextContent("db-01 · /srv/app-db");
+      expect(review).toHaveTextContent(i18n.t("backupAssets.guided.split.summaryCheckPassed"));
+      expect(review).toHaveTextContent(i18n.t("backupAssets.guided.split.spaceSkipped"));
+      expect(review).toHaveTextContent(i18n.t("backupAssets.guided.split.ports.databaseNone"));
+      expect(review).toHaveTextContent(i18n.t("backupAssets.guided.split.ports.none"));
+      expect(within(review).queryByRole("radio")).not.toBeInTheDocument();
+      expect(review).not.toHaveTextContent("100 B");
+
+      const confirm = screen.getByRole("button", { name: confirmLabel(true) });
+      expect(confirm).not.toHaveAttribute("aria-describedby");
+      await waitFor(() => expect(confirm).toBeEnabled());
+      await user.click(confirm);
+
+      await waitFor(() => expect(onRouteChange).toHaveBeenCalledWith({ planId, jobId }));
+      expect(ensureStepUpProof).toHaveBeenCalledTimes(1);
+      expect(calls.find((c) => c.name === "create")!.body).toEqual({
+        schema_version: 1, repository_id: repositoryId, recovery_point_id: recoveryPointId,
+        catalog_generation_id: generationId, target_node_id: 9, absolute_destination: "/srv/app-x",
+        database_target: dbTarget,
+      });
+      const intent = calls.find((c) => c.name === "intent")!;
+      const start = calls.find((c) => c.name === "start")!;
+      expect(intent.body).toEqual({
+        schema_version: 1, expected_plan_revision: "2", preflight_id: preflightId,
+        destination: "app-x", start_after_restore: true, management: "compose", database_scope: "database",
+      });
+      expect(start.body).toEqual(intent.body);
+      expect(JSON.stringify({ ...window.sessionStorage })).not.toContain("/srv/app-db");
+      expect(JSON.stringify({ ...window.sessionStorage })).not.toContain("/srv/app-x");
+      expect(window.location.href).not.toContain("/srv/app-db");
+    });
+
+    it.each([
+      ["unknown preview", () => failure(503), "backupAssets.guided.split.previewBlocked"],
+      ["compose unavailable", { schema_version: 1, compose_available: false }, "backupAssets.guided.split.composeRequired"],
+      ["port conflict", { schema_version: 1, compose_available: true, ports_available: false }, "backupAssets.guided.split.previewBlocked"],
+      ["platform mismatch", { schema_version: 1, compose_available: true, platform_compatible: false }, "backupAssets.guided.split.previewBlocked"],
+    ])("blocks confirm without downgrading on %s", async (_label, preview, warningKey) => {
+      const user = userEvent.setup();
+      const log: string[] = [];
+      serveSplitWire(log, { preview });
+      const { ensureStepUpProof } = renderForm(log, undefined, { composedSource: true });
+
+      await fillSplit(user);
+      await user.click(await readyToCheck());
+      const review = await reviewRegion();
+      expect(within(review).getByText(i18n.t(warningKey))).toBeInTheDocument();
+      expect(within(review).queryByRole("radio")).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: confirmLabel(true) })).toBeDisabled();
+      expect(ensureStepUpProof).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["create", { create: () => ok({ ...rawPlan("1", "g-5f1c2a"), absolute_destination: appTargetPath, database_target_node_id: 12, database_absolute_destination: "/srv/wrong" }, 201) }],
+      ["create app parent", { create: () => ok({ ...rawPlan("1", "g-5f1c2a"), absolute_destination: "/srv/other/app-x", database_target_node_id: 12, database_absolute_destination: "/srv/app-db" }, 201) }],
+      ["preflight", { preflight: () => ok(rawPreflight()) }],
+      ["preflight app parent", { preflight: () => ok(rawPreflight({ ...dbTargetResponse, absolute_destination: "/srv/other/app-x" })) }],
+    ])("stops on %s target drift without confirming", async (_label, overrides) => {
+      const user = userEvent.setup();
+      const log: string[] = [];
+      serveSplitWire(log, overrides);
+      const { ensureStepUpProof, onRouteChange } = renderForm(log, undefined, { composedSource: true });
+
+      await fillSplit(user);
+      await user.click(await readyToCheck());
+
+      expect(await screen.findByText(i18n.t("backupAssets.guided.split.splitTargetDrift"))).toBeInTheDocument();
+      expect(screen.queryByRole("region", { name: i18n.t("guidedPreflight.review.title") })).not.toBeInTheDocument();
+      expect(ensureStepUpProof).not.toHaveBeenCalled();
+      expect(onRouteChange).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["database", { database_target_node_id: 12, database_absolute_destination: "/srv/drifted", absolute_destination: appTargetPath }],
+      ["application parent", { database_target_node_id: 12, database_absolute_destination: "/srv/app-db", absolute_destination: "/srv/other/app-x" }],
+    ])("stops on getPlan %s drift when retrying a cached draft plan", async (_label, drifted) => {
+      const user = userEvent.setup();
+      const log: string[] = [];
+      const preflights = [() => failure(503), () => ok(rawPreflight(dbTargetResponse))];
+      serveSplitWire(log, {
+        preflight: () => preflights.shift()!(),
+        getPlan: () => ok({ ...rawPlan("1", "g-5f1c2a"), state: "draft", ...drifted }),
+      });
+      renderForm(log, undefined, { composedSource: true });
+
+      await fillSplit(user);
+      await user.click(await readyToCheck());
+      expect(await screen.findByText(i18n.t("backupAssets.recovery.preflight.unavailable"))).toBeInTheDocument();
+      await user.click(await readyToCheck());
+
+      expect(await screen.findByText(i18n.t("backupAssets.guided.split.splitTargetDrift"))).toBeInTheDocument();
+      expect(log.filter((name) => name === "preflight")).toHaveLength(1);
+    });
+
+    it("handles 409 split_target_unavailable at create without locking and lets user change or cancel", async () => {
+      const user = userEvent.setup();
+      const log: string[] = [];
+      serveSplitWire(log, { create: splitUnavailable });
+      renderForm(log, undefined, { composedSource: true });
+
+      await fillSplit(user);
+      await user.click(await readyToCheck());
+
+      expect(await screen.findByText(i18n.t("backupAssets.guided.split.rejectedTitle"))).toBeInTheDocument();
+      expect(screen.queryByText("private server detail")).not.toBeInTheDocument();
+      expect(screen.getByText(i18n.t("backupAssets.guided.split.networkRequirementsTitle"))).toBeInTheDocument();
+
+      await user.click(screen.getByRole("button", { name: i18n.t("backupAssets.guided.split.changeDatabaseNode") }));
+      await waitFor(() => expect(screen.getByLabelText(dbNodeLabel())).toHaveFocus());
+      expect(screen.getByLabelText(dbPathLabel())).toHaveValue("/srv/app-db");
+      expect(log).toEqual(["launch-options", "create"]);
+
+      await user.click(await readyToCheck());
+      expect(await screen.findByText(i18n.t("backupAssets.guided.split.rejectedTitle"))).toBeInTheDocument();
+      await user.click(screen.getByRole("button", { name: i18n.t("backupAssets.guided.split.cancelSplit") }));
+      const toggle = screen.getByRole("checkbox", { name: toggleLabel() });
+      await waitFor(() => expect(toggle).toHaveFocus());
+      expect(toggle).not.toBeChecked();
+      expect(log).toEqual(["launch-options", "create", "create"]);
+    });
+
+    it("re-reads and retires the plan before unlocking on 409 split_target_unavailable at preflight", async () => {
+      const user = userEvent.setup();
+      const log: string[] = [];
+      let canceled = false;
+      const calls = serveSplitWire(log, {
+        preflight: splitUnavailable,
+        getPlan: () => ok({
+          ...rawPlan("3", "g-5f1c2a"), state: canceled ? "canceled" : "draft", ...dbTargetResponse,
+        }),
+        cancel: () => {
+          canceled = true;
+          return ok({ ...rawPlan("4", "g-5f1c2a"), state: "canceled", ...dbTargetResponse });
+        },
+      });
+      renderForm(log, undefined, { composedSource: true });
+
+      await fillSplit(user);
+      await user.click(await readyToCheck());
+
+      expect(await screen.findByText(i18n.t("backupAssets.guided.split.rejectedTitle"))).toBeInTheDocument();
+      expect(screen.getByLabelText(dbNodeLabel())).toBeDisabled();
+
+      await user.click(screen.getByRole("button", { name: i18n.t("backupAssets.guided.split.changeDatabaseNode") }));
+      await waitFor(() => expect(screen.getByLabelText(dbNodeLabel())).toBeEnabled());
+      expect(screen.getByLabelText(dbNodeLabel())).toHaveFocus();
+      expect(calls.find((c) => c.name === "cancel")!.body).toMatchObject({ expected_revision: "3" });
+      expect(log.filter((name) => name === "create")).toHaveLength(1);
+    });
+
+    it("keeps the handle and original route for disposition after 409 split_target_unavailable at start confirms no job", async () => {
+      const user = userEvent.setup();
+      const log: string[] = [];
+      const onDispatchRejected = vi.fn();
+      const sessionExpiryReturn = { at: `/app/backups/recovery?planId=${planId}&guided=1`, path: "/app/backups/data" };
+      serveSplitWire(log, {
+        start: splitUnavailable,
+        guidedJob: [() => ok({ schema_version: 1, plan_id: planId, job_id: null })],
+      });
+      const { onRouteChange } = renderForm(log, undefined, {
+        composedSource: true,
+        onBeforeDispatch: () => sessionExpiryReturn,
+        onDispatchRejected,
+      });
+
+      await fillSplit(user);
+      await user.click(await readyToCheck());
+      await reviewRegion();
+      await user.click(screen.getByRole("button", { name: confirmLabel(true) }));
+
+      expect(await screen.findByText(i18n.t("backupAssets.guided.split.rejectedTitle"))).toBeInTheDocument();
+      expect(onDispatchRejected).toHaveBeenCalledWith(planId);
+      expect(onRouteChange).not.toHaveBeenCalled();
+      expect(log.filter((name) => name === "start")).toHaveLength(1);
+      expect(log).toContain("guided-job");
+      expect(log).not.toContain("cancel");
+      const rawStored = sessionStorage.getItem(RECOVERY_PLAN_REQUESTS_KEY) ?? "";
+      expect(rawStored).toContain(planId);
+      expect(rawStored).not.toContain(appTargetPath);
+      expect(rawStored).not.toContain("/srv/app-db");
+      expect(JSON.parse(rawStored)[0]).toMatchObject({ splitRefusedPlanId: planId, splitRefusedRevision: "2" });
+    });
+
+    it("follows an existing job discovered after 409 split_target_unavailable at start without canceling", async () => {
+      const user = userEvent.setup();
+      const log: string[] = [];
+      const onDispatchRejected = vi.fn();
+      serveSplitWire(log, {
+        start: splitUnavailable,
+        guidedJob: [() => ok({ schema_version: 1, plan_id: planId, job_id: jobId })],
+      });
+      const { onRouteChange } = renderForm(log, undefined, {
+        composedSource: true,
+        onBeforeDispatch: () => ({ at: `/app/backups/recovery?planId=${planId}&guided=1`, path: "/app/backups/data" }),
+        onDispatchRejected,
+      });
+
+      await fillSplit(user);
+      await user.click(await readyToCheck());
+      await reviewRegion();
+      await user.click(screen.getByRole("button", { name: confirmLabel(true) }));
+
+      await waitFor(() => expect(onRouteChange).toHaveBeenCalledWith({ planId, jobId }));
+      expect(onDispatchRejected).not.toHaveBeenCalled();
+      expect(log.filter((name) => name === "start")).toHaveLength(1);
+      expect(log).not.toContain("cancel");
+      expect(sessionStorage.getItem(RECOVERY_PLAN_REQUESTS_KEY)).toBeNull();
+    });
+
+    it("stays strictly read-only when job lookup fails after 409 split_target_unavailable and unlocks only after explicit null", async () => {
+      const user = userEvent.setup();
+      const log: string[] = [];
+      const onDispatchRejected = vi.fn();
+      serveSplitWire(log, {
+        start: splitUnavailable,
+        guidedJob: [
+          () => failure(503),
+          () => ok({ schema_version: 1, plan_id: planId, job_id: null }),
+        ],
+      });
+      const { onRouteChange } = renderForm(log, undefined, {
+        composedSource: true,
+        onBeforeDispatch: () => ({ at: `/app/backups/recovery?planId=${planId}&guided=1`, path: "/app/backups/data" }),
+        onDispatchRejected,
+      });
+
+      await fillSplit(user);
+      await user.click(await readyToCheck());
+      await reviewRegion();
+      await user.click(screen.getByRole("button", { name: confirmLabel(true) }));
+
+      expect(await screen.findByText(i18n.t("backupAssets.guided.unknown.body"))).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: i18n.t("backupAssets.guided.split.changeDatabaseNode") })).not.toBeInTheDocument();
+      expect(onDispatchRejected).not.toHaveBeenCalled();
+      expect(onRouteChange).not.toHaveBeenCalled();
+      const storedBefore = sessionStorage.getItem(RECOVERY_PLAN_REQUESTS_KEY) ?? "";
+      expect(storedBefore).toContain(repositoryId);
+      expect(JSON.parse(storedBefore)[0]).toMatchObject({ splitRefusedPlanId: planId, splitRefusedRevision: "2" });
+      expect(screen.queryByRole("button", { name: i18n.t("backupAssets.recovery.replan.retire") })).toBeNull();
+
+      await user.click(screen.getByRole("button", { name: i18n.t("backupAssets.guided.unknown.check") }));
+      expect(await screen.findByText(i18n.t("backupAssets.guided.split.rejectedTitle"))).toBeInTheDocument();
+      expect(onDispatchRejected).toHaveBeenCalledWith(planId);
+      expect(JSON.parse(sessionStorage.getItem(RECOVERY_PLAN_REQUESTS_KEY) ?? "[]")[0]).toMatchObject({
+        splitRefusedPlanId: planId,
+        splitRefusedRevision: "2",
+      });
+      expect(log.filter((name) => name === "start")).toHaveLength(1);
+    });
+
+    it.each(["revision_changed", "job_appeared"])("does not cancel a refused split plan on retirement race (%s)", async (race) => {
+      const user = userEvent.setup();
+      const log: string[] = [];
+      let retiring = false;
+      serveSplitWire(log, {
+        start: splitUnavailable,
+        getPlan: () => ok({
+          ...rawPlan(retiring && race === "revision_changed" ? "5" : "2", "g-5f1c2a"),
+          state: "preflight_ready",
+          ...dbTargetResponse,
+        }),
+        guidedJob: [
+          () => ok({ schema_version: 1, plan_id: planId, job_id: null }),
+          () => ok({ schema_version: 1, plan_id: planId, job_id: race === "job_appeared" ? jobId : null }),
+        ],
+        cancel: () => ok({ ...rawPlan("3", "g-5f1c2a"), state: "canceled", ...dbTargetResponse }),
+      });
+      const { onRouteChange } = renderForm(log, undefined, { composedSource: true });
+
+      await fillSplit(user);
+      await user.click(await readyToCheck());
+      await reviewRegion();
+      await user.click(screen.getByRole("button", { name: confirmLabel(true) }));
+      expect(await screen.findByText(i18n.t("backupAssets.guided.split.rejectedTitle"))).toBeInTheDocument();
+
+      retiring = true;
+      await user.click(screen.getByRole("button", { name: i18n.t("backupAssets.guided.split.changeDatabaseNode") }));
+      if (race === "job_appeared") {
+        await waitFor(() => expect(onRouteChange).toHaveBeenCalledWith({ planId, jobId }));
+      } else {
+        await screen.findByText(i18n.t("backupAssets.recovery.receipt.retireNotSent"));
+        expect(screen.getByLabelText(dbNodeLabel())).toBeDisabled();
+      }
+      expect(log).not.toContain("cancel");
+    });
+
+    it("shows read-only full X and Y paths when resuming a split plan and sends the frozen leaf", async () => {
+      const user = userEvent.setup();
+      const log: string[] = [];
+      const xPath = "/srv/old/shop";
+      const yPath = "/srv/db/orders";
+      const resumedTarget = {
+        absolute_destination: xPath,
+        database_target_node_id: 12,
+        database_absolute_destination: yPath,
+      };
+      const item = rememberPlan(
+        1,
+        "guided",
+        "original-split-plan-key",
+        { repositoryId, recoveryPointId, catalogGenerationId: generationId },
+        true,
+        { targetNodeId: 12, absoluteDestination: yPath },
+        xPath,
+      );
+      const calls = serveSplitWire(log, {
+        getPlan: () => ok({ ...rawPlan("2", "g-5f1c2a"), state: "preflight_ready", ...resumedTarget }),
+        guidedJob: [() => ok({ schema_version: 1, plan_id: planId, job_id: null })],
+      });
+      server.use(
+        http.get(`${API}/recovery-plan-receipts/guided/${recoveryPointId}`, () =>
+          ok({ schema_version: 1, kind: "guided", recovery_point_id: recoveryPointId, plan_id: planId })),
+        http.get(`${API}/recovery-plans/${planId}/guided-preflight`, () => ok({
+          schema_version: 1, plan_id: planId, plan_revision: "2", status: "ready", preflight_id: preflightId,
+          remaining_ms: 120_000, ...resumedTarget,
+        })),
+      );
+      const { onRouteChange } = renderForm(log, undefined, { composedSource: true });
+      await user.click(await screen.findByRole("button", { name: i18n.t("backupAssets.recovery.receipt.continue") }));
+
+      expect(await screen.findByText(`app-01 · ${xPath}`)).toBeInTheDocument();
+      expect(screen.getByText(`db-01 · ${yPath}`)).toBeInTheDocument();
+      expect(screen.queryByLabelText(i18n.t("backupAssets.guided.form.directory"))).not.toBeInTheDocument();
+      expect(screen.queryByLabelText(appPathLabel())).not.toBeInTheDocument();
+      expect(screen.getByText(i18n.t("backupAssets.recovery.receipt.split"))).toBeInTheDocument();
+
+      await user.click(await readyToCheck());
+      const review = await reviewRegion();
+      expect(review).toHaveTextContent(`app-01 · ${xPath}`);
+      expect(review).toHaveTextContent(`db-01 · ${yPath}`);
+      await user.click(screen.getByRole("button", { name: confirmLabel(true) }));
+      await waitFor(() => expect(onRouteChange).toHaveBeenCalledWith({ planId, jobId }));
+      expect(calls.find((c) => c.name === "intent")!.body).toMatchObject({ destination: "shop" });
+      expect(calls.find((c) => c.name === "start")!.body).toMatchObject({ destination: "shop" });
+      expect(window.location.href).not.toContain(xPath);
+      expect(window.location.href).not.toContain(yPath);
+      expect(sessionStorage.getItem(RECOVERY_PLAN_REQUESTS_KEY)).toBeNull();
+      forgetPlan(item);
+    });
+
+    it("rejects resuming a split plan in the same tab when the application parent directory drifted", async () => {
+      const log: string[] = [];
+      const item = rememberPlan(
+        1,
+        "guided",
+        "original-split-plan-key",
+        { repositoryId, recoveryPointId, catalogGenerationId: generationId },
+        true,
+        { targetNodeId: 12, absoluteDestination: "/srv/db/orders" },
+        "/srv/old/shop",
+      );
+      const driftedTarget = {
+        absolute_destination: "/srv/new/shop",
+        database_target_node_id: 12,
+        database_absolute_destination: "/srv/db/orders",
+      };
+      serveSplitWire(log, {
+        getPlan: () => ok({ ...rawPlan("2", "g-5f1c2a"), state: "preflight_ready", ...driftedTarget }),
+        guidedJob: [() => ok({ schema_version: 1, plan_id: planId, job_id: null })],
+      });
+      server.use(
+        http.get(`${API}/recovery-plan-receipts/guided/${recoveryPointId}`, () =>
+          ok({ schema_version: 1, kind: "guided", recovery_point_id: recoveryPointId, plan_id: planId })),
+        http.get(`${API}/recovery-plans/${planId}/guided-preflight`, () => ok({
+          schema_version: 1, plan_id: planId, plan_revision: "2", status: "ready", preflight_id: preflightId,
+          remaining_ms: 120_000, ...driftedTarget,
+        })),
+      );
+      try {
+        renderForm(log, undefined, { composedSource: true });
+        expect(await screen.findByText(i18n.t("backupAssets.recovery.planningUnknown.body"))).toBeInTheDocument();
+        expect(screen.queryByRole("button", { name: i18n.t("backupAssets.recovery.receipt.continue") })).not.toBeInTheDocument();
+        expect(log).not.toContain("start");
+        expect(log).not.toContain("cancel");
+      } finally {
+        forgetPlan(item);
+      }
+    });
+
+    it.each(["2", "5"])("only retires the reviewed revision after a split intent refusal (current revision %s)", async (revision) => {
+      const user = userEvent.setup();
+      const log: string[] = [];
+      let canceled = false;
+      const calls = serveSplitWire(log, {
+        intent: splitUnavailable,
+        getPlan: () => ok({
+          ...rawPlan(revision, "g-5f1c2a"), state: canceled ? "canceled" : "preflight_ready", ...dbTargetResponse,
+        }),
+        cancel: () => {
+          canceled = true;
+          return ok({ ...rawPlan("6", "g-5f1c2a"), state: "canceled", ...dbTargetResponse });
+        },
+      });
+      renderForm(log, undefined, { composedSource: true });
+
+      await fillSplit(user);
+      await user.click(await readyToCheck());
+      await reviewRegion();
+      await user.click(screen.getByRole("button", { name: confirmLabel(true) }));
+
+      expect(await screen.findByText(i18n.t("backupAssets.guided.split.rejectedTitle"))).toBeInTheDocument();
+      expect(screen.getByLabelText(dbNodeLabel())).toBeDisabled();
+      await user.click(screen.getByRole("button", { name: i18n.t("backupAssets.guided.split.cancelSplit") }));
+      if (revision === "5") {
+        await screen.findByText(i18n.t("backupAssets.recovery.receipt.retireNotSent"));
+        expect(screen.getByLabelText(dbNodeLabel())).toBeDisabled();
+        expect(log).not.toContain("cancel");
+      } else {
+        await waitFor(() => expect(screen.getByRole("checkbox", { name: toggleLabel() })).toBeEnabled());
+        expect(screen.getByRole("checkbox", { name: toggleLabel() })).not.toBeChecked();
+        expect(calls.find((c) => c.name === "cancel")!.body).toMatchObject({ expected_revision: "2" });
+      }
+      expect(log).not.toContain("start");
+    });
+
+    it("shows mapped X ports in the footer with wildcard/loopback/IPv6 formatting and keeps them visible on confirm", async () => {
+      const user = userEvent.setup();
+      const log: string[] = [];
+      let releaseStart!: () => void;
+      const startGate = new Promise<void>((resolve) => { releaseStart = resolve; });
+      const calls = serveSplitWire(log, {
+        preview: {
+          schema_version: 1,
+          compose_available: true,
+          ports_available: true,
+          application_bridge_services: ["admin", "dns", "web"],
+          application_ports: [
+            { service: "web", host_ip: "", host_port: 8080, container_port: 80, protocol: "tcp" },
+            { service: "web", host_ip: "0.0.0.0", host_port: 8443, container_port: 443, protocol: "tcp" },
+            { service: "web", host_ip: "::", host_port: 8081, container_port: 81, protocol: "tcp" },
+            { service: "web", host_ip: "127.0.0.1", host_port: 9000, container_port: 9000, protocol: "tcp" },
+            { service: "admin", host_ip: "::1", host_port: 9001, container_port: 9001, protocol: "tcp" },
+            { service: "dns", host_ip: "192.168.1.20", host_port: 53, container_port: 53, protocol: "udp" },
+          ],
+        },
+        start: async () => {
+          await startGate;
+          return ok({ schema_version: 1, plan_id: planId, job_id: jobId, replay: false }, 202);
+        },
+      });
+      const { onRouteChange, ensureStepUpProof } = renderForm(log, undefined, { composedSource: true });
+
+      await fillSplit(user);
+      await user.click(await readyToCheck());
+
+      const review = await reviewRegion();
+      expect(review).toHaveTextContent(i18n.t("backupAssets.guided.split.ports.databaseNone"));
+      expect(review).not.toHaveTextContent(i18n.t("backupAssets.guided.split.ports.none"));
+      expect(review).not.toHaveTextContent("192.168.1.20:53");
+
+      const confirm = screen.getByRole("button", { name: i18n.t("backupAssets.guided.split.ports.singleSubmit") });
+      expect(confirm).toBeEnabled();
+      const describedById = confirm.getAttribute("aria-describedby");
+      expect(describedById).toBeTruthy();
+      const summary = document.getElementById(describedById!)!;
+      expect(summary).toHaveTextContent(i18n.t("backupAssets.guided.split.ports.singleTitle", { node: "app-01", count: 6 }));
+      expect(summary).toHaveTextContent(i18n.t("backupAssets.guided.split.ports.allInterfacesNote"));
+      expect(summary).not.toHaveTextContent("192.168.1.20:53");
+
+      const allInterfaces = i18n.t("backupAssets.guided.split.ports.allInterfaces");
+      const loopback = i18n.t("backupAssets.guided.split.ports.loopbackOnly");
+      expect(screen.getByText(`${allInterfaces}:8080 → 80/TCP`)).toBeInTheDocument();
+      expect(screen.getByText(`${allInterfaces} 0.0.0.0:8443 → 443/TCP`)).toBeInTheDocument();
+      expect(screen.getByText(`${allInterfaces} [::]:8081 → 81/TCP`)).toBeInTheDocument();
+      expect(screen.getByText(`${loopback} 127.0.0.1:9000 → 9000/TCP`)).toBeInTheDocument();
+      expect(screen.getByText(`${loopback} [::1]:9001 → 9001/TCP`)).toBeInTheDocument();
+      expect(screen.getByText("192.168.1.20:53 → 53/UDP")).toBeInTheDocument();
+
+      await user.click(confirm);
+      await waitFor(() => expect(log).toContain("start"));
+      // Remains visible while verification/submission is in flight.
+      expect(screen.getByText(`${allInterfaces}:8080 → 80/TCP`)).toBeInTheDocument();
+
+      releaseStart();
+      await waitFor(() => expect(onRouteChange).toHaveBeenCalledWith({ planId, jobId }));
+      expect(ensureStepUpProof).toHaveBeenCalledTimes(1);
+      expect(calls.find((c) => c.name === "intent")!.body).not.toHaveProperty("application_ports");
+      expect(calls.find((c) => c.name === "start")!.body).not.toHaveProperty("application_ports");
+    });
+
+    it.each([{ bridge: undefined }, { bridge: [] }, { bridge: ["web", "db"] }])("blocks approval when original bridge access is absent or inconsistent ($bridge)", async ({ bridge }) => {
+      const user = userEvent.setup();
+      const log: string[] = [];
+      serveSplitWire(log, { preview: {
+        schema_version: 1, compose_available: true, ports_available: true,
+        application_ports: [{ service: "web", host_ip: "", host_port: 8080, container_port: 80, protocol: "tcp" }],
+        ...(bridge === undefined ? {} : { application_bridge_services: bridge }),
+      } });
+      const { ensureStepUpProof } = renderForm(log, undefined, { composedSource: true });
+      await fillSplit(user);
+      await user.click(await readyToCheck());
+      const review = await reviewRegion();
+      expect(await within(review).findByText(i18n.t("backupAssets.guided.split.previewBlocked"))).toBeVisible();
+      expect(within(review).queryByText(i18n.t("guidedPreflight.preview.unknown"))).toBeNull();
+      expect(within(review).getByRole("button", { name: i18n.t("common.retry") })).toBeEnabled();
+      expect(screen.getByRole("button", { name: confirmLabel(true) })).toBeDisabled();
+      expect(log).not.toContain("intent");
+      expect(ensureStepUpProof).not.toHaveBeenCalled();
+      expect(log).not.toContain("start");
+    });
+
+    it("blocks split start when application_ports is missing and allows read-only preview retry", async () => {
+      const user = userEvent.setup();
+      const log: string[] = [];
+      const previews = [
+        () => ok({ schema_version: 1, compose_available: true, ports_available: true }),
+        () => ok({
+          schema_version: 1,
+          compose_available: true,
+          ports_available: true,
+          application_bridge_services: ["web"],
+          application_ports: [{ service: "web", host_ip: "127.0.0.1", host_port: 3000, container_port: 3000, protocol: "tcp" }],
+        }),
+      ];
+      serveSplitWire(log, { preview: () => previews.shift()!() });
+      const { ensureStepUpProof } = renderForm(log, undefined, { composedSource: true });
+
+      await fillSplit(user);
+      await user.click(await readyToCheck());
+
+      const review = await reviewRegion();
+      expect(within(review).getByText(i18n.t("backupAssets.guided.split.ports.missing"))).toBeInTheDocument();
+      expect(within(review).queryByText(i18n.t("backupAssets.guided.split.previewBlocked"))).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: confirmLabel(true) })).toBeDisabled();
+      expect(ensureStepUpProof).not.toHaveBeenCalled();
+
+      await user.click(within(review).getByRole("button", { name: i18n.t("common.retry") }));
+      const confirm = await screen.findByRole("button", { name: i18n.t("backupAssets.guided.split.ports.singleSubmit") });
+      await waitFor(() => expect(confirm).toBeEnabled());
+      expect(log.filter((name) => name === "launch-preview")).toHaveLength(2);
+      expect(log.filter((name) => name === "create")).toHaveLength(1);
+    });
+
+    it("keeps single-machine behavior unchanged when split is not enabled", async () => {
+      const user = userEvent.setup();
+      const log: string[] = [];
+      const calls = serveWire(log, {
+        nodes: splitNodes,
+        preview: { schema_version: 1, compose_available: true, ports_available: true },
+      });
+      const { onRouteChange } = renderForm(log, undefined, { composedSource: true });
+
+      await user.selectOptions(await screen.findByLabelText(i18n.t("backupAssets.recovery.target.node")), "app-01");
+      expect(screen.getByRole("checkbox", { name: toggleLabel() })).not.toBeChecked();
+      await user.click(await readyToCheck());
+      await reviewRegion();
+      const finishes = screen.getByRole("group", { name: i18n.t("guidedPreflight.finish.legend") });
+      expect(within(finishes).getAllByRole("radio").map((r) => r.getAttribute("value"))).toEqual(["compose", "engine", "files"]);
+      await confirmReview(user, "files");
+
+      await waitFor(() => expect(onRouteChange).toHaveBeenCalledWith({ planId, jobId }));
+      expect(calls.find((c) => c.name === "create")!.body).not.toHaveProperty("database_target");
+      expect(calls.find((c) => c.name === "create")!.body).toHaveProperty("target_root_id", "safe-root");
     });
   });
 });

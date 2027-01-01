@@ -27,7 +27,7 @@ import (
 type GuidedRecoveryHandlerService interface {
 	ResolveGuidedWholePointEntryIDs(context.Context, catalog.AuthorizationScope, string, string, string) ([]string, error)
 	DetectGuidedRecoveryLaunch(context.Context, content.DeliveryActor, content.DeliverySession, string, string, string, []string) (backupruntime.GuidedRecoveryLaunchDetection, error)
-	PlanLaunchDigest(context.Context, content.DeliveryActor, content.DeliverySession, string) (string, error)
+	PlanLaunchDigest(context.Context, content.DeliveryActor, content.DeliverySession, string, bool) (string, error)
 	GuidedStartIntentDigest(context.Context, recovery.GuidedStartRequest) (string, error)
 	LookupGuidedStartReplay(context.Context, recovery.GuidedStartRequest, bool) (recovery.GuidedStartResult, bool, error)
 	StartGuidedRecovery(context.Context, recovery.GuidedStartRequest) (recovery.GuidedStartResult, error)
@@ -70,7 +70,25 @@ type guidedRecoverySourcePayload struct {
 	EntryIDs            guidedEntryIDs `json:"entry_ids,omitempty" swaggertype:"array,string"`
 }
 
+type guidedDatabaseTarget struct {
+	TargetNodeID        uint   `json:"target_node_id"`
+	AbsoluteDestination string `json:"absolute_destination"`
+	present             bool
+}
+
+func (target *guidedDatabaseTarget) UnmarshalJSON(data []byte) error {
+	type raw guidedDatabaseTarget
+	decoder := json.NewDecoder(strings.NewReader(string(data)))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode((*raw)(target)); err != nil {
+		return err
+	}
+	target.present = true
+	return nil
+}
+
 type guidedRecoveryCreatePayload struct {
+	DatabaseTarget guidedDatabaseTarget `json:"database_target,omitempty"`
 	guidedRecoverySourcePayload
 	TargetNodeID        uint   `json:"target_node_id" binding:"required"`
 	TargetRootID        string `json:"target_root_id,omitempty"`
@@ -88,6 +106,17 @@ func (management *guidedRecoveryManagement) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+type guidedDatabaseScope string
+
+func (scope *guidedDatabaseScope) UnmarshalJSON(data []byte) error {
+	var value string
+	if err := json.Unmarshal(data, &value); err != nil || (value != "database" && value != "cluster") {
+		return errors.New("invalid database scope")
+	}
+	*scope = guidedDatabaseScope(value)
+	return nil
+}
+
 type guidedRecoveryStartPayload struct {
 	SchemaVersion        int                      `json:"schema_version" binding:"required" minimum:"1" maximum:"1"`
 	ExpectedPlanRevision string                   `json:"expected_plan_revision" binding:"required"`
@@ -95,12 +124,13 @@ type guidedRecoveryStartPayload struct {
 	Destination          string                   `json:"destination" binding:"required"`
 	StartAfterRestore    *bool                    `json:"start_after_restore" binding:"required"`
 	Management           guidedRecoveryManagement `json:"management,omitempty" enums:"engine,compose" swaggertype:"string"`
+	DatabaseScope        guidedDatabaseScope      `json:"database_scope,omitempty" enums:"database,cluster" swaggertype:"string"`
 }
 
 type guidedRecoveryLaunchOptionsResponse struct {
 	SchemaVersion int                   `json:"schema_version"`
 	Status        recoverylaunch.Status `json:"status" enums:"supported,unrecognized,unsupported"`
-	Method        string                `json:"method,omitempty" enums:"docker_compose"`
+	Method        string                `json:"method,omitempty" enums:"docker_compose,postgres_cluster"`
 }
 
 type guidedRecoveryScanPendingResponse struct {
@@ -272,11 +302,11 @@ func (handler *GuidedRecoveryHandler) LaunchOptions(c *gin.Context) {
 	response := guidedRecoveryLaunchOptionsResponse{SchemaVersion: 1, Status: result.Status}
 	switch result.Status {
 	case recoverylaunch.Supported:
-		if result.Method != recoverylaunch.DockerCompose || !guidedRecoveryDigest(result.ManifestDigest) {
+		if (result.Method != recoverylaunch.DockerCompose && result.Method != "postgres_cluster") || !guidedRecoveryDigest(result.ManifestDigest) {
 			respondBackupRecoverySanitizedInternalError(c)
 			return
 		}
-		response.Method = recoverylaunch.DockerCompose
+		response.Method = result.Method
 	case recoverylaunch.Unrecognized, recoverylaunch.Unsupported:
 		if result.Method != "" {
 			respondBackupRecoverySanitizedInternalError(c)
@@ -342,6 +372,11 @@ func (handler *GuidedRecoveryHandler) CreatePlan(c *gin.Context) {
 		respondBadRequest(c, "请求参数不合法")
 		return
 	}
+	y := payload.DatabaseTarget
+	if y.present && (payload.EntryIDs != nil || payload.AbsoluteDestination == "" || y.TargetNodeID == 0 || y.TargetNodeID == payload.TargetNodeID || !recovery.ValidGuidedAbsoluteDestination(y.AbsoluteDestination)) {
+		respondBadRequest(c, "数据库目标必须是另一台节点上的新目录，并选择完整恢复点")
+		return
+	}
 	ids, ok := handler.selection(c, authority, payload.guidedRecoverySourcePayload)
 	if !ok {
 		return
@@ -351,7 +386,8 @@ func (handler *GuidedRecoveryHandler) CreatePlan(c *gin.Context) {
 		return
 	}
 	created, err := handler.operations.CreatePlan(c.Request.Context(), recovery.CreatePlanIntentRequest{
-		RequesterID: authority.actor.UserID, Endpoint: recovery.GuidedPlanEndpoint, IdempotencyKey: key,
+		DatabaseTarget: guidedDatabaseIntent(handler, authority, payload, ids),
+		RequesterID:    authority.actor.UserID, Endpoint: recovery.GuidedPlanEndpoint, IdempotencyKey: key,
 		RepositoryID: payload.RepositoryID, RecoveryPointID: payload.RecoveryPointID, CatalogGenerationID: payload.CatalogGenerationID,
 		EntryIDs: ids, TargetMode: recovery.TargetModeIsolated, TargetNodeID: payload.TargetNodeID,
 		TargetRootID: payload.TargetRootID, AbsoluteDestination: payload.AbsoluteDestination, ConflictPolicy: recovery.ConflictFailOnConflict,
@@ -389,6 +425,23 @@ func (handler *GuidedRecoveryHandler) CreatePlan(c *gin.Context) {
 	respondCreated(c, view)
 }
 
+func guidedDatabaseIntent(handler *GuidedRecoveryHandler, authority guidedRecoveryAuthority, payload guidedRecoveryCreatePayload, ids []string) *recovery.GuidedDatabaseTarget {
+	y := payload.DatabaseTarget
+	if !y.present {
+		return nil
+	}
+	return &recovery.GuidedDatabaseTarget{NodeID: y.TargetNodeID, Directory: y.AbsoluteDestination, Resolve: func(ctx context.Context) (recovery.GuidedSplitSource, error) {
+		detection, err := handler.service.DetectGuidedRecoveryLaunch(ctx, authority.actor, authority.session, payload.RepositoryID, payload.RecoveryPointID, payload.CatalogGenerationID, ids)
+		if err != nil {
+			return recovery.GuidedSplitSource{}, err
+		}
+		if detection.Status != recoverylaunch.Supported || detection.Method != recoverylaunch.DockerCompose || detection.SplitPlan == nil {
+			return recovery.GuidedSplitSource{}, recovery.ErrSplitTargetUnavailable
+		}
+		return recovery.GuidedSplitSource{Plan: *detection.SplitPlan, Clients: detection.SplitClients, Entries: detection.SplitEntries, ManifestDigest: detection.ManifestDigest}, nil
+	}}
+}
+
 func (handler *GuidedRecoveryHandler) startRequest(c *gin.Context, template string, startAfterRestore *bool) (recovery.GuidedStartRequest, bool) {
 	if !guidedRecoveryRequest(c, http.MethodPost, template, true) {
 		return recovery.GuidedStartRequest{}, false
@@ -416,22 +469,32 @@ func (handler *GuidedRecoveryHandler) startRequest(c *gin.Context, template stri
 		respondBadRequest(c, "请求参数不合法")
 		return recovery.GuidedStartRequest{}, false
 	}
+	clusterOnly := payload.DatabaseScope == "cluster" && !*payload.StartAfterRestore && payload.Management == ""
+	if !clusterOnly && payload.DatabaseScope != "" && (!*payload.StartAfterRestore || payload.Management != "compose") {
+		respondBadRequest(c, "数据库恢复范围不合法")
+		return recovery.GuidedStartRequest{}, false
+	}
 	request := recovery.GuidedStartRequest{
 		RequesterID: authority.actor.UserID, JWTManager: handler.jwtManager, PlanID: planID,
+		DatabaseScope:        string(payload.DatabaseScope),
 		Session:              recovery.RecoveryAuthorizationSession{JTI: authority.session.JTI, UserID: authority.session.UserID, Role: authority.session.Role, TokenVersion: authority.session.TokenVersion, ExpiresAt: authority.session.ExpiresAt},
 		ExpectedPlanRevision: revision, PreflightID: payload.PreflightID, IdempotencyKey: key, Destination: payload.Destination, Management: string(payload.Management),
+	}
+	if clusterOnly {
+		request.Management = "postgres_cluster"
 	}
 	*startAfterRestore = *payload.StartAfterRestore
 	return request, true
 }
 
 func (handler *GuidedRecoveryHandler) resolveStartLaunch(c *gin.Context, request *recovery.GuidedStartRequest, startAfterRestore bool) bool {
-	if startAfterRestore {
+	clusterOnly := request.Management == "postgres_cluster"
+	if startAfterRestore || clusterOnly {
 		authority, ok := guidedRecoveryCurrentAuthority(c)
 		if !ok {
 			return false
 		}
-		digest, err := handler.service.PlanLaunchDigest(c.Request.Context(), authority.actor, authority.session, request.PlanID)
+		digest, err := handler.service.PlanLaunchDigest(c.Request.Context(), authority.actor, authority.session, request.PlanID, clusterOnly)
 		if err != nil {
 			respondGuidedRecoveryError(c, err)
 			return false
@@ -660,11 +723,27 @@ func (handler *GuidedRecoveryHandler) Delivery(c *gin.Context) {
 		return
 	}
 	if result.SchemaVersion != 1 || result.JobID != id || !recovery.ValidGuidedRecoveryDestination(result.Destination) ||
-		!guidedRecoveryDeliveryPhase(result.Phase) || !guidedRecoveryFailure(result.FailureCode) {
+		!guidedRecoveryDeliveryPhase(result.Phase) || !guidedRecoveryFailure(result.FailureCode) ||
+		!guidedDatabaseStatusValid(result.DatabaseStatus) || (result.DatabaseReason != "" && result.DatabaseReason != "pg_role_blocked") ||
+		(result.BusinessStatus != "" && result.BusinessStatus != "unverified") {
 		respondBackupRecoverySanitizedInternalError(c)
 		return
 	}
+	for _, id := range result.DatabaseContainerIDs {
+		if result.DatabaseStatus != "imported" || !guidedRecoveryDigest(id) {
+			respondBackupRecoverySanitizedInternalError(c)
+			return
+		}
+	}
 	respondOK(c, result)
+}
+
+func guidedDatabaseStatusValid(value string) bool {
+	switch value {
+	case "", "not_requested", "pending", "imported", "failed", "unknown":
+		return true
+	}
+	return false
 }
 
 func guidedRecoveryDigest(value string) bool {
@@ -697,6 +776,16 @@ func guidedRecoveryFailure(code string) bool {
 
 func respondGuidedRecoveryError(c *gin.Context, err error) {
 	switch {
+	case errors.Is(err, recovery.ErrSplitTargetUnavailable):
+		respondConflictData(c, "无法验证应用与数据库目标的隔离恢复条件", map[string]any{"reason": map[string]any{"code": "split_target_unavailable", "params": map[string]string{}}})
+	case errors.Is(err, recovery.ErrEmptyRecoveryTree):
+		respondConflictData(c, "此目录只有空目录，没有可恢复的文件，无法迁移备份计划。", map[string]any{
+			"reason": map[string]any{"code": "empty_recovery_tree", "params": map[string]string{}},
+		})
+	case errors.Is(err, recovery.ErrGuidedPGRoleBlocked):
+		respondConflictData(c, "无法安全恢复 PostgreSQL 角色或授权依赖。", map[string]any{
+			"reason": map[string]any{"code": "pg_role_blocked", "params": map[string]string{}},
+		})
 	case errors.Is(err, recovery.ErrGuidedScanLimit):
 		respondConflictData(c, "文件超过内置安全扫描上限，请调整选择。", map[string]any{
 			"reason": map[string]any{"code": "guided_scan_limit", "params": map[string]string{}},

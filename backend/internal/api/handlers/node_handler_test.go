@@ -34,6 +34,126 @@ func openNodeHandlerTestDB(t *testing.T) *gorm.DB {
 	return db
 }
 
+func TestNodeDeleteSourceDependenciesSQLitePostgres(t *testing.T) {
+	for _, engine := range []string{"sqlite", "postgres"} {
+		t.Run(engine, func(t *testing.T) {
+			t.Setenv("APP_ENV", "development")
+			t.Setenv("DATA_ENCRYPTION_KEY", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+			secure.ResetForTesting()
+			t.Cleanup(secure.ResetForTesting)
+			db := openMigratedRetryTransactionDB(t, engine)
+			if engine == "sqlite" {
+				if err := db.Exec("PRAGMA foreign_keys = ON").Error; err != nil {
+					t.Fatal(err)
+				}
+			}
+			var nodes []model.Node
+			for i := range 4 {
+				node := model.Node{Name: fmt.Sprintf("source-delete-%d", i), Host: fmt.Sprintf("10.5.0.%d", i+1), Port: 22, Username: "reader", AuthType: "key", BackupDir: fmt.Sprintf("source-delete-%d", i)}
+				if err := db.Create(&node).Error; err != nil {
+					t.Fatal(err)
+				}
+				nodes = append(nodes, node)
+			}
+			task := model.Task{Name: "source-delete-task", NodeID: nodes[0].ID, Status: "failed", ExecutorType: "local"}
+			if err := db.Create(&task).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Exec("INSERT INTO task_backup_source_nodes (task_id, node_id) VALUES (?, ?), (?, ?)", task.ID, nodes[0].ID, task.ID, nodes[1].ID).Error; err != nil {
+				t.Fatal(err)
+			}
+			handler := NewNodeHandler(db, nil, nodePkg.NewNodeService(gormrepo.NewNodeRepository(db)))
+			router := gin.New()
+			router.Use(func(c *gin.Context) { c.Set("role", "admin"); c.Next() })
+			router.DELETE("/nodes/:id", handler.Delete)
+			router.POST("/nodes/batch-delete", handler.BatchDelete)
+			deleteNode := func(id uint) *httptest.ResponseRecorder {
+				t.Helper()
+				resp := httptest.NewRecorder()
+				router.ServeHTTP(resp, httptest.NewRequest(http.MethodDelete, fmt.Sprintf("/nodes/%d", id), nil))
+				return resp
+			}
+			batchDelete := func(ids ...uint) *httptest.ResponseRecorder {
+				t.Helper()
+				body, err := json.Marshal(map[string]any{"ids": ids})
+				if err != nil {
+					t.Fatal(err)
+				}
+				req := httptest.NewRequest(http.MethodPost, "/nodes/batch-delete", bytes.NewReader(body))
+				req.Header.Set("Content-Type", "application/json")
+				resp := httptest.NewRecorder()
+				router.ServeHTTP(resp, req)
+				return resp
+			}
+			assertConflict := func(resp *httptest.ResponseRecorder, kind string) {
+				t.Helper()
+				if resp.Code != http.StatusConflict || !strings.Contains(resp.Body.String(), `"kind":"`+kind+`"`) || !strings.Contains(resp.Body.String(), fmt.Sprintf(`"task_id":%d`, task.ID)) || !strings.Contains(resp.Body.String(), fmt.Sprintf(`"node_id":%d`, nodes[1].ID)) {
+					t.Fatalf("expected %s conflict: %d %s", kind, resp.Code, resp.Body.String())
+				}
+			}
+			assertConflict(deleteNode(nodes[1].ID), "task_source")
+			operatorRouter := gin.New()
+			operatorRouter.DELETE("/nodes/:id", func(c *gin.Context) { c.Set("role", "operator"); c.Next() }, handler.Delete)
+			operatorResponse := httptest.NewRecorder()
+			operatorRouter.ServeHTTP(operatorResponse, httptest.NewRequest(http.MethodDelete, fmt.Sprintf("/nodes/%d", nodes[1].ID), nil))
+			if operatorResponse.Code != http.StatusConflict || strings.Contains(operatorResponse.Body.String(), "task_id") || strings.Contains(operatorResponse.Body.String(), "task_source") {
+				t.Fatalf("operator source conflict disclosure: %d %s", operatorResponse.Code, operatorResponse.Body.String())
+			}
+			now := time.Now().UTC()
+			if err := db.Model(&model.Task{}).Where("id = ?", task.ID).Update("archived_at", now).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Model(&model.Node{}).Where("id = ?", nodes[1].ID).Update("archived", true).Error; err != nil {
+				t.Fatal(err)
+			}
+			assertConflict(deleteNode(nodes[1].ID), "task_source")
+			assertConflict(batchDelete(nodes[1].ID, nodes[2].ID), "task_source")
+			var count int64
+			if err := db.Model(&model.Node{}).Where("id IN ?", []uint{nodes[1].ID, nodes[2].ID}).Count(&count).Error; err != nil || count != 2 {
+				t.Fatalf("batch conflict changed nodes: count=%d err=%v", count, err)
+			}
+			if err := db.Exec("DELETE FROM task_backup_source_nodes WHERE task_id = ? AND node_id = ?", task.ID, nodes[1].ID).Error; err != nil {
+				t.Fatal(err)
+			}
+			run := model.TaskRun{TaskID: task.ID, NodeIDSnapshot: nodes[0].ID, TriggerType: "manual", Status: model.TaskRunStatusRunning}
+			if err := db.Create(&run).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Exec("INSERT INTO task_run_source_nodes (run_id, node_id, pause_writers) VALUES (?, ?, ?), (?, ?, ?)", run.ID, nodes[1].ID, true, run.ID, nodes[3].ID, false).Error; err != nil {
+				t.Fatal(err)
+			}
+			for _, status := range []string{model.TaskRunStatusPending, model.TaskRunStatusRunning, model.TaskRunStatusRetrying} {
+				if err := db.Model(&model.TaskRun{}).Where("id = ?", run.ID).Update("status", status).Error; err != nil {
+					t.Fatal(err)
+				}
+				assertConflict(deleteNode(nodes[1].ID), "active_task_run")
+			}
+			assertConflict(batchDelete(nodes[1].ID, nodes[2].ID), "active_task_run")
+			if err := db.Model(&model.Node{}).Where("id IN ?", []uint{nodes[1].ID, nodes[2].ID}).Count(&count).Error; err != nil || count != 2 {
+				t.Fatalf("active batch conflict changed nodes: count=%d err=%v", count, err)
+			}
+			if resp := deleteNode(nodes[3].ID); resp.Code != http.StatusOK {
+				t.Fatalf("active non-pausing source should be deletable: %d %s", resp.Code, resp.Body.String())
+			}
+			if err := db.Model(&model.TaskRun{}).Where("id = ?", run.ID).Update("status", model.TaskRunStatusFailed).Error; err != nil {
+				t.Fatal(err)
+			}
+			if resp := deleteNode(nodes[1].ID); resp.Code != http.StatusOK {
+				t.Fatalf("historical source should be deletable: %d %s", resp.Code, resp.Body.String())
+			}
+			if err := db.Table("task_run_source_nodes").Where("run_id = ? AND node_id = ?", run.ID, nodes[1].ID).Count(&count).Error; err != nil || count != 1 {
+				t.Fatalf("historical source snapshot lost: count=%d err=%v", count, err)
+			}
+			if err := db.Exec("INSERT INTO task_backup_source_nodes (task_id, node_id) VALUES (?, ?)", task.ID, nodes[2].ID).Error; err != nil {
+				t.Fatal(err)
+			}
+			if resp := batchDelete(nodes[0].ID, nodes[2].ID); resp.Code != http.StatusOK {
+				t.Fatalf("deleting task and its source together: %d %s", resp.Code, resp.Body.String())
+			}
+		})
+	}
+}
+
 func TestNodeBatchDeleteRejectsEmptyIDs(t *testing.T) {
 	db := openNodeHandlerTestDB(t)
 	if err := db.AutoMigrate(&model.Node{}, &model.Task{}, &model.Alert{}, &model.PolicyNode{}, &model.NodeOwner{}); err != nil {

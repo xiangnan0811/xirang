@@ -1399,7 +1399,7 @@ func cancelQueuedCronRowsTx(tx *gorm.DB, taskID uint, reason string) (int64, err
 	return result.RowsAffected, result.Error
 }
 
-func (m *Manager) cancelQueuedCronOccurrences(ctx context.Context, taskID uint, reason string) error {
+func (m *Manager) cancelQueuedCronOccurrences(ctx context.Context, taskID, userID uint, reason string) error {
 	if m == nil || m.db == nil {
 		return nil
 	}
@@ -1407,6 +1407,11 @@ func (m *Manager) cancelQueuedCronOccurrences(ctx context.Context, taskID uint, 
 		ctx = context.Background()
 	}
 	return m.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if userID != 0 {
+			if err := lockCancellationOwner(tx, taskID, userID); err != nil {
+				return err
+			}
+		}
 		return cancelQueuedCronOccurrencesTx(tx, taskID, reason)
 	})
 }
@@ -1554,11 +1559,11 @@ func (m *Manager) reserveTaskRun(ctx context.Context, nodeID uint, requested mod
 				}
 				return ErrNodeWriteStartLost
 			}
-			if len(admissions) != 0 && admissions[0].expectedRevision == "" {
+			if len(admissions) != 0 && (admissions[0].expectedRevision == "" || admissions[0].protected) {
 				if err := authorizeManualBackupTx(tx, locked, admissions[0]); err != nil {
 					return err
 				}
-				candidate.ManualBackupOnly = true
+				candidate.ManualBackupOnly = !admissions[0].protected
 			}
 			if isChain && requested.UpstreamTaskRunID != nil {
 				var existing model.TaskRun
@@ -1677,10 +1682,9 @@ func (m *Manager) reserveTaskRun(ctx context.Context, nodeID uint, requested mod
 					}
 				}
 			}
-			if m.nodeWriteAdmission != nil {
-				if err := m.nodeWriteAdmission.AdmitTaskTx(ctx, tx, nodeID); err != nil {
-					return err
-				}
+			sources, err := m.admitRunSources(ctx, tx, locked, requested.TriggerType == "restore")
+			if err != nil {
+				return err
 			}
 			if isBackupTaskRunTrigger(requested.TriggerType) {
 				candidate.BackupConfigFingerprint = model.TaskRunBackupConfigFingerprint(locked)
@@ -1691,6 +1695,9 @@ func (m *Manager) reserveTaskRun(ctx context.Context, nodeID uint, requested mod
 			candidate.ExecutorTypeSnapshot = strings.ToLower(strings.TrimSpace(locked.ExecutorType))
 			model.SetTaskRunResourceIdentity(&candidate, locked)
 			if err := tx.Create(&candidate).Error; err != nil {
+				return err
+			}
+			if err := saveRunSources(tx, candidate.ID, sources); err != nil {
 				return err
 			}
 			if isCron && requested.CronOccurrenceID != 0 {
@@ -1826,10 +1833,9 @@ func (m *Manager) ReserveAutomationRunTx(
 	if err := reservePolicySlot(tx, policySnapshot); err != nil {
 		return 0, err
 	}
-	if m.nodeWriteAdmission != nil {
-		if err := m.nodeWriteAdmission.AdmitTaskTx(ctx, tx, taskEntity.NodeID); err != nil {
-			return 0, err
-		}
+	sources, err := m.admitRunSources(ctx, tx, taskEntity, false)
+	if err != nil {
+		return 0, err
 	}
 	run := model.TaskRun{
 		TaskID:                  taskID,
@@ -1850,6 +1856,9 @@ func (m *Manager) ReserveAutomationRunTx(
 	}
 	model.SetTaskRunResourceIdentity(&run, taskEntity)
 	if err := tx.Create(&run).Error; err != nil {
+		return 0, err
+	}
+	if err := saveRunSources(tx, run.ID, sources); err != nil {
 		return 0, err
 	}
 	return run.ID, nil
@@ -2129,7 +2138,7 @@ func (m *Manager) enterTaskExecutionForReason(
 		if result.RowsAffected != 1 {
 			return ErrNodeWriteStartLost
 		}
-		return nil
+		return enterCacheWriter(tx, *taskEntity, runID, taskPayload)
 	})
 	if err != nil {
 		return err
@@ -2406,7 +2415,7 @@ func (m *Manager) cancelTaskExecutionBeforeExecutor(
 		if restoreResult.RowsAffected != 1 {
 			return ErrNodeWriteStartLost
 		}
-		return nil
+		return restoreCacheWriter(tx, taskEntity)
 	})
 }
 
@@ -2852,6 +2861,32 @@ func (m *Manager) TriggerManualAtRevision(ctx context.Context, taskID uint, revi
 		ctx = context.Background()
 	}
 	return m.triggerCoreWithAdmission(ctx, taskID, "manual", generateChainRunID(), nil, nil, "", &manualBackupAdmission{expectedRevision: revision, expectedPolicyRevision: policyRevision})
+}
+
+// TriggerManualForActor rechecks the operator's complete node ownership while
+// reserving a protected manual trigger. Revision values remain optional.
+func (m *Manager) TriggerManualForActor(ctx context.Context, taskID, userID uint, role, revision, policyRevision string) (uint, error) {
+	if userID == 0 || role != "operator" {
+		return 0, ErrManualBackupForbidden
+	}
+	if revision != "" {
+		parsed, err := ParseTaskRevision(revision)
+		if err != nil || parsed.UnixNano() <= 0 {
+			return 0, ErrTaskRevisionConflict
+		}
+	}
+	if policyRevision != "" {
+		parsed, err := ParseTaskRevision(policyRevision)
+		if err != nil || parsed.UnixNano() <= 0 || revision == "" {
+			return 0, ErrTaskRevisionConflict
+		}
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return m.triggerCoreWithAdmission(ctx, taskID, "manual", generateChainRunID(), nil, nil, "", &manualBackupAdmission{
+		userID: userID, role: role, protected: true, expectedRevision: revision, expectedPolicyRevision: policyRevision,
+	})
 }
 
 // TriggerManualBackup admits a session-authorized ordinary backup only.
@@ -3319,6 +3354,25 @@ func validateRestorePath(path string) error {
 }
 
 func (m *Manager) Cancel(taskID uint) error {
+	return m.cancelForActor(taskID, 0)
+}
+
+func (m *Manager) CancelForActor(taskID, userID uint) error {
+	if userID == 0 {
+		return ErrManualBackupForbidden
+	}
+	return m.cancelForActor(taskID, userID)
+}
+
+func lockCancellationOwner(tx *gorm.DB, taskID, userID uint) error {
+	var entity model.Task
+	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&entity, taskID).Error; err != nil {
+		return ErrManualBackupAdmissionUnavailable
+	}
+	return authorizeOperatorTaskTx(tx, entity, userID)
+}
+
+func (m *Manager) cancelForActor(taskID, userID uint) error {
 	barrier := &taskCancelTriggerBarrier{}
 	existing, loaded := m.pendingRuns.LoadOrStore(taskID, barrier)
 	if loaded {
@@ -3331,7 +3385,7 @@ func (m *Manager) Cancel(taskID uint) error {
 		}
 		ownership.beginCancellationPersistence()
 		defer ownership.markCancellationPersistenceSettled()
-		if err := m.cancelLiveOwnedTask(taskID, false); err != nil {
+		if err := m.cancelLiveOwnedTask(taskID, userID, false); err != nil {
 			if !errors.Is(err, errTaskCancelInProgress) {
 				return err
 			}
@@ -3339,10 +3393,10 @@ func (m *Manager) Cancel(taskID uint) error {
 			// between LoadOrStore and the signal. Reconcile the durable row
 			// instead of reporting a spurious in-progress result to the
 			// explicit caller; an active foreign owner still fences here.
-			if _, reconcileErr := m.reconcileOrphanTaskRuns(taskID, true); reconcileErr != nil {
+			if _, reconcileErr := m.reconcileOrphanTaskRuns(taskID, userID, true); reconcileErr != nil {
 				return reconcileErr
 			}
-		} else if err := m.cancelQueuedCronOccurrences(context.Background(), taskID, "任务已取消，定时执行已取消"); err != nil {
+		} else if err := m.cancelQueuedCronOccurrences(context.Background(), taskID, userID, "任务已取消，定时执行已取消"); err != nil {
 			return err
 		}
 		if drillRunID, handedOff := ownership.handedOffDrillRunID(); handedOff {
@@ -3367,13 +3421,13 @@ func (m *Manager) Cancel(taskID uint) error {
 	// that live-owner path even though the barrier won pendingRuns.
 	if _, owned := m.chainRunner.Load(taskID); owned {
 		defer m.pendingRuns.CompareAndDelete(taskID, barrier)
-		if err := m.cancelLiveOwnedTask(taskID, true); err != nil {
+		if err := m.cancelLiveOwnedTask(taskID, userID, true); err != nil {
 			return err
 		}
-		return m.cancelQueuedCronOccurrences(context.Background(), taskID, "任务已取消，定时执行已取消")
+		return m.cancelQueuedCronOccurrences(context.Background(), taskID, userID, "任务已取消，定时执行已取消")
 	}
 	defer m.pendingRuns.CompareAndDelete(taskID, barrier)
-	status, err := m.reconcileOrphanTaskRuns(taskID, true)
+	status, err := m.reconcileOrphanTaskRuns(taskID, userID, true)
 	if err != nil {
 		return err
 	}
@@ -3381,9 +3435,41 @@ func (m *Manager) Cancel(taskID uint) error {
 	return nil
 }
 
-func (m *Manager) cancelLiveOwnedTask(taskID uint, signalBeforeRead bool) error {
+func (m *Manager) cancelLiveOwnedTask(taskID, userID uint, signalBeforeRead bool) (resultErr error) {
+	// Context cancellation cannot be rolled back. Hold the authority locks only
+	// through the signal, then finish the signaled run outside the transaction.
+	var signalCommitErr error
+	defer func() {
+		if signalCommitErr != nil {
+			resultErr = errors.Join(resultErr, signalCommitErr)
+		}
+	}()
+	signal := func() error {
+		if userID == 0 {
+			return m.cancelTaskRunOwner(taskID)
+		}
+		sent := false
+		err := m.db.Transaction(func(tx *gorm.DB) error {
+			if err := lockCancellationOwner(tx, taskID, userID); err != nil {
+				return err
+			}
+			if err := m.cancelTaskRunOwner(taskID); err != nil {
+				return err
+			}
+			sent = true
+			return nil
+		})
+		if sent && err != nil {
+			signalCommitErr = errTaskCancelUnavailable
+			return nil
+		}
+		if err != nil && !errors.Is(err, ErrManualBackupForbidden) && !errors.Is(err, errTaskCancelConflict) && !errors.Is(err, errTaskCancelInProgress) {
+			return errTaskCancelUnavailable
+		}
+		return err
+	}
 	if signalBeforeRead {
-		if err := m.cancelTaskRunOwner(taskID); err != nil {
+		if err := signal(); err != nil {
 			return err
 		}
 	}
@@ -3396,7 +3482,7 @@ func (m *Manager) cancelLiveOwnedTask(taskID uint, signalBeforeRead bool) error 
 	// boundary re-reads Task/TaskRun after this signal, so a retrying snapshot
 	// cannot overwrite an entry transaction that committed in the gap.
 	if !signalBeforeRead {
-		if err := m.cancelTaskRunOwner(taskID); err != nil {
+		if err := signal(); err != nil {
 			return err
 		}
 	}
@@ -3422,7 +3508,7 @@ func (m *Manager) cancelLiveOwnedTask(taskID uint, signalBeforeRead bool) error 
 	// Pending/retrying rows are handled by the same locked orphan transaction
 	// before the compatibility fallback below. This closes a second entry race
 	// without restoring any stale whole Task row.
-	if _, err := m.reconcileOrphanTaskRuns(taskID, false); err == nil {
+	if _, err := m.reconcileOrphanTaskRuns(taskID, 0, false); err == nil {
 		return nil
 	} else if !errors.Is(err, errTaskCancelUnsupported) {
 		return err
@@ -3495,7 +3581,7 @@ func (m *Manager) cancelLiveOwnedTask(taskID uint, signalBeforeRead bool) error 
 
 // Without a local owner, settle the queue under the same Task lock used by
 // reservation. Live owners already signal their runner and clear the queue once.
-func (m *Manager) reconcileOrphanTaskRuns(taskID uint, cancelQueue bool) (string, error) {
+func (m *Manager) reconcileOrphanTaskRuns(taskID, userID uint, cancelQueue bool) (string, error) {
 	finishedAt := time.Now().UTC()
 	activeStatuses := model.TaskRunActiveStatuses()
 	observedTaskStatus := ""
@@ -3510,6 +3596,11 @@ func (m *Manager) reconcileOrphanTaskRuns(taskID uint, cancelQueue bool) (string
 		}
 		if result.RowsAffected != 1 {
 			return gorm.ErrRecordNotFound
+		}
+		if userID != 0 {
+			if err := authorizeOperatorTaskTx(tx, taskEntity, userID); err != nil {
+				return err
+			}
 		}
 		observedTaskStatus = taskEntity.Status
 		if !model.IsTaskRunNodeSnapshotAuthoritative(taskEntity.NodeID) {
@@ -3594,7 +3685,7 @@ func (m *Manager) reconcileOrphanTaskRuns(taskID uint, cancelQueue bool) (string
 						return errTaskCancelUnavailable
 					}
 					observedTaskStatus = string(StatusCanceled)
-					return nil
+					return updateCacheWriter(tx, taskEntity, 0, taskUpdates)
 				}
 			}
 			if !cancelQueue {
@@ -3696,11 +3787,14 @@ func (m *Manager) reconcileOrphanTaskRuns(taskID uint, cancelQueue bool) (string
 		if updated.RowsAffected != 1 {
 			return errTaskCancelConflict
 		}
-		return nil
+		if err := discardPriorCacheWriter(tx, taskEntity); err != nil {
+			return err
+		}
+		return updateCacheWriter(tx, taskEntity, 0, taskUpdates)
 	})
 	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) &&
 		!errors.Is(err, errTaskCancelConflict) && !errors.Is(err, errTaskCancelUnavailable) &&
-		!errors.Is(err, errTaskCancelUnsupported) {
+		!errors.Is(err, errTaskCancelUnsupported) && !errors.Is(err, ErrManualBackupForbidden) {
 		logger.Module("task").Error().Err(err).Uint("task_id", taskID).Msg("取消任务事务失败")
 		err = errTaskCancelUnavailable
 	}
@@ -3956,6 +4050,17 @@ func (m *Manager) hasCancelableActiveRun(taskEntity model.Task) (bool, error) {
 
 // Pause atomically disables scheduling and cancels queued occurrences.
 func (m *Manager) Pause(taskID uint, cancelRunning bool) error {
+	return m.pauseForActor(taskID, cancelRunning, 0)
+}
+
+func (m *Manager) PauseForActor(taskID uint, cancelRunning bool, userID uint) error {
+	if userID == 0 {
+		return ErrManualBackupForbidden
+	}
+	return m.pauseForActor(taskID, cancelRunning, userID)
+}
+
+func (m *Manager) pauseForActor(taskID uint, cancelRunning bool, userID uint) error {
 	var taskEntity model.Task
 	err := m.db.Transaction(func(tx *gorm.DB) error {
 		result := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ?", taskID).Limit(1).Find(&taskEntity)
@@ -3964,6 +4069,11 @@ func (m *Manager) Pause(taskID uint, cancelRunning bool) error {
 		}
 		if result.RowsAffected != 1 {
 			return gorm.ErrRecordNotFound
+		}
+		if userID != 0 {
+			if err := authorizeOperatorTaskTx(tx, taskEntity, userID); err != nil {
+				return err
+			}
 		}
 		updates := map[string]interface{}{"enabled": false, "skip_next": false, "next_run_at": nil}
 		// Old retrying aggregates may have no run or durable retry effect.
@@ -3987,6 +4097,9 @@ func (m *Manager) Pause(taskID uint, cancelRunning bool) error {
 		if err := tx.Model(&model.Task{}).Where("id = ?", taskID).Updates(updates).Error; err != nil {
 			return err
 		}
+		if err := updateCacheWriter(tx, taskEntity, 0, updates); err != nil {
+			return err
+		}
 		return cancelQueuedCronOccurrencesTx(tx, taskID, "任务已暂停，定时执行已取消")
 	})
 	if err != nil {
@@ -4005,7 +4118,7 @@ func (m *Manager) Pause(taskID uint, cancelRunning bool) error {
 		}
 		active, activeErr := m.hasCancelableActiveRun(taskEntity)
 		if activeErr == nil && active {
-			activeErr = m.Cancel(taskID)
+			activeErr = m.cancelForActor(taskID, userID)
 		}
 		if activeErr != nil {
 			// A terminal winner can settle between preflight and Cancel.
@@ -4043,6 +4156,118 @@ func (m *Manager) Pause(taskID uint, cancelRunning bool) error {
 	}
 	m.logDispatcher.Dispatch(taskID, nil, "info", "任务已暂停", taskEntity.Status)
 	return nil
+}
+
+func authorizeOperatorTaskTx(tx *gorm.DB, taskEntity model.Task, userID uint) error {
+	allowed, err := model.TaskNodesOwned(tx, taskEntity, userID, true)
+	if err != nil {
+		return fmt.Errorf("%w: query owner: %w", ErrManualBackupAdmissionUnavailable, err)
+	}
+	if !allowed {
+		return ErrManualBackupForbidden
+	}
+	return nil
+}
+
+// ResumeForActor authorizes and commits enablement against one locked task.
+func (m *Manager) ResumeForActor(taskID, userID uint) error {
+	if userID == 0 {
+		return ErrManualBackupForbidden
+	}
+	var seed model.Task
+	if err := m.db.First(&seed, taskID).Error; err != nil {
+		return fmt.Errorf("任务不存在")
+	}
+	allowed, err := model.TaskNodesOwned(m.db, seed, userID, false)
+	if err != nil {
+		return fmt.Errorf("%w: query owner: %w", ErrManualBackupAdmissionUnavailable, err)
+	}
+	if !allowed {
+		return ErrManualBackupForbidden
+	}
+	if seed.ExecutorType == backupsource.ExecutorType {
+		if err := m.requireComposedActivation(seed); err != nil {
+			return err
+		}
+	}
+	var taskEntity model.Task
+	changed := false
+	err = m.db.Transaction(func(tx *gorm.DB) error {
+		result := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ?", taskID).Limit(1).Find(&taskEntity)
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected != 1 {
+			return gorm.ErrRecordNotFound
+		}
+		if err := authorizeOperatorTaskTx(tx, taskEntity, userID); err != nil {
+			return err
+		}
+		if taskEntity.ArchivedAt != nil {
+			return ErrTaskArchived
+		}
+		if TaskRevision(taskEntity) != TaskRevision(seed) {
+			return ErrTaskRevisionConflict
+		}
+		if taskEntity.Enabled {
+			return nil
+		}
+		if err := tx.Model(&model.Task{}).Where("id = ?", taskID).Update("enabled", true).Error; err != nil {
+			return err
+		}
+		taskEntity.Enabled = true
+		changed = true
+		return nil
+	})
+	if err != nil || !changed {
+		return err
+	}
+	if taskEntity.CronSpec != "" {
+		if err := m.SyncSchedule(taskEntity); err != nil {
+			return err
+		}
+	}
+	m.logDispatcher.Dispatch(taskID, nil, "info", "任务已恢复", taskEntity.Status)
+	return nil
+}
+
+// SetSkipNextForActor checks the same locked row it updates.
+func (m *Manager) SetSkipNextForActor(taskID, userID uint) error {
+	if userID == 0 {
+		return ErrManualBackupForbidden
+	}
+	var taskEntity model.Task
+	changed := false
+	err := m.db.Transaction(func(tx *gorm.DB) error {
+		result := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ?", taskID).Limit(1).Find(&taskEntity)
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected != 1 {
+			return gorm.ErrRecordNotFound
+		}
+		if err := authorizeOperatorTaskTx(tx, taskEntity, userID); err != nil {
+			return err
+		}
+		if taskEntity.CronSpec == "" {
+			return fmt.Errorf("仅定时任务支持跳过下次执行")
+		}
+		if !taskEntity.Enabled {
+			return fmt.Errorf("任务已暂停，无需跳过")
+		}
+		if taskEntity.SkipNext {
+			return nil
+		}
+		if err := tx.Model(&model.Task{}).Where("id = ?", taskID).Update("skip_next", true).Error; err != nil {
+			return err
+		}
+		changed = true
+		return nil
+	})
+	if err == nil && changed {
+		m.logDispatcher.Dispatch(taskID, nil, "info", "已设置跳过下次执行", taskEntity.Status)
+	}
+	return err
 }
 
 // Resume 恢复任务调度。
@@ -4492,6 +4717,26 @@ func (m *Manager) cleanupExpiredTaskRunBatch(cutoff time.Time) (int64, error) {
 		}
 		if len(candidateIDs) == 0 {
 			return nil
+		}
+
+		// Copy only source identities needed by surviving consumers before the
+		// run and its source rows are deleted. Multiple runs can share a sample's
+		// start time, so the sample keeps the union across cleanup batches.
+		if err := tx.Exec(`INSERT INTO alert_source_nodes (alert_id, node_id)
+			SELECT DISTINCT alerts.id, source.node_id
+			FROM alerts JOIN task_run_source_nodes AS source ON source.run_id = alerts.task_run_id
+			WHERE alerts.task_run_id IN ?
+			ON CONFLICT (alert_id, node_id) DO NOTHING`, candidateIDs).Error; err != nil {
+			return err
+		}
+		if err := tx.Exec(`INSERT INTO traffic_sample_source_nodes (sample_id, node_id)
+			SELECT DISTINCT sample.id, source.node_id
+			FROM task_traffic_samples AS sample
+			JOIN task_runs AS run ON run.task_id = sample.task_id AND run.started_at = sample.run_started_at
+			JOIN task_run_source_nodes AS source ON source.run_id = run.id
+			WHERE run.id IN ?
+			ON CONFLICT (sample_id, node_id) DO NOTHING`, candidateIDs).Error; err != nil {
+			return err
 		}
 
 		if err := tx.Where("task_run_id IN ?", candidateIDs).Delete(&model.TaskLog{}).Error; err != nil {

@@ -6,6 +6,23 @@ import (
 	"testing"
 )
 
+func TestNamespaceSourceBindingIsComplete(t *testing.T) {
+	operand := NamespaceOperand{Kind: KindFiles, Path: "/srv", FilesystemIDs: []uint64{1}, SourceID: "app", NodeID: 1}
+	e := NamespaceEvidence{Operands: []NamespaceOperand{operand, operand}}
+	e.Operands[1].NodeID, e.Operands[1].SourceID = 2, "second"
+	if !e.Valid() {
+		t.Fatal("same paths on distinct nodes rejected")
+	}
+	e.Operands[1].NodeID = 0
+	if e.Valid() {
+		t.Fatal("missing node accepted")
+	}
+	e.Operands[1].SourceID = ""
+	if e.Valid() {
+		t.Fatal("mixed legacy and bound proofs accepted")
+	}
+}
+
 func TestNamespaceEnvelopeValidation(t *testing.T) {
 	good := NamespaceEnvelope{Version: 1, RepositoryID: "repository", RecoveryPointID: "point", TaskID: 1, TaskRunID: 2, TaggedAttempt: "attempt", FenceDigest: strings.Repeat("a", 64), Evidence: NamespaceEvidence{Operands: []NamespaceOperand{{Kind: KindFiles, Path: "/source", FilesystemIDs: []uint64{1, 2}}}}}
 	encoded, err := EncodeNamespaceEnvelope(good)

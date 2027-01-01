@@ -1,11 +1,16 @@
 import { request, type RequestOptions, type SessionExpiryReturn } from "./core";
 import {
+  mapDatabaseTargetPair,
   mapGuidedReadiness,
   mapRecoveryPlanProduct,
+  mapSplitAbsoluteDestination,
+  sameDatabaseTarget,
   type GuidedReadiness,
+  type RecoveryDatabaseTarget,
   type RecoveryPlan,
   type RecoveryProduct,
 } from "./backup-recovery-api";
+import { guidedAbsoluteLeaf, isGuidedAbsoluteDestination, isGuidedDestination } from "./guided-destination";
 
 /**
  * Guided restore wire (schema_version 1): exact recovery point, then either an approved target root with a
@@ -15,11 +20,11 @@ import {
  * `getGuidedJob` resolves it.
  */
 
-export type GuidedLaunchMethod = "docker_compose";
+export type GuidedLaunchMethod = "docker_compose" | "postgres_cluster";
 
 export type GuidedLaunchOptions =
   | { status: "supported"; method: GuidedLaunchMethod }
-  | { status: "unsupported"; method: GuidedLaunchMethod | null }
+  | { status: "unsupported"; method: "docker_compose" | null }
   | { status: "unrecognized" };
 
 export interface GuidedIntent {
@@ -56,6 +61,18 @@ export type GuidedNetworkIssue = "slow_connection" | "disconnected" | "timeout";
 /** How a started app is managed on the target; omitted on the wire keeps the server's Engine default. */
 export type GuidedManagement = "engine" | "compose";
 
+/**
+ * Explicit PostgreSQL import scope. `database` requires `startAfterRestore: true` and `management: "compose"`;
+ * `cluster` also supports the legacy isolated import exception (`startAfterRestore: false` with `management` omitted).
+ */
+export type GuidedDatabaseScope = "database" | "cluster";
+
+/** Durable database import status reported by the server; absent on older servers. */
+export type GuidedDatabaseStatus = "not_requested" | "pending" | "imported" | "failed" | "unknown";
+
+/** Business data verification is never inferred from readiness or startup. */
+export type GuidedBusinessStatus = "unverified";
+
 /** The worker's fixed operation names; anything else is not shown. */
 export type GuidedOperation =
   | "inspect" | "prepare" | "publish" | "describe" | "resolve_image" | "create_network" | "create_container"
@@ -84,6 +101,8 @@ export interface GuidedDeliveryProgress {
   itemBytes: number | null;
   /** Upload bytes observed for the current item only; kept as last observed through later stages. */
   transferredBytes: number | null;
+  /** Confirmed transfer bytes before the current item started (split restores only). */
+  transferConfirmedBytes?: number;
   /** Observed upload rate for the current item. */
   bytesPerSecond: number | null;
   /** SSH connection setup time; not a network round-trip time. */
@@ -142,6 +161,23 @@ export interface GuidedDelivery {
   jobId: string;
   phase: GuidedDeliveryPhase;
   filesPublished: boolean;
+  /** Present as a complete five-field group only for split app/PostgreSQL restores. */
+  databaseTarget?: RecoveryDatabaseTarget;
+  databaseFilesPublished?: boolean;
+  databasePhase?: GuidedDeliveryPhase;
+  databaseConnectionVerified?: boolean;
+  /** Null when an older server omits `database_status`. */
+  databaseStatus: GuidedDatabaseStatus | null;
+  databaseReason?: "pg_role_blocked";
+  /** Deduplicated 64-char lowercase hex IDs of confirmed imported PostgreSQL containers, when reported. */
+  databaseContainerIds?: string[];
+  /** Business data verification status; older responses without the field remain `unverified`. */
+  businessStatus: GuidedBusinessStatus;
+  /**
+   * True when the target reported permissions, ownership or timestamps could not be fully restored;
+   * false when confirmed complete (or omitted on legacy single-node responses); null when omitted on split responses.
+   */
+  fidelityLimited: boolean | null;
   startRequested: boolean;
   /**
    * Folder relative to the approved root (registered destination), or the final folder name of an absolute
@@ -184,7 +220,7 @@ export interface GuidedSourceInput extends GuidedCall {
   entryIds?: readonly string[];
 }
 
-/** Exactly one target: a registered root, or an absolute path ending in a fresh folder on a node without roots. */
+/** The application uses either a registered root or an absolute path. Split plans require two absolute paths. */
 export type GuidedPlanTarget =
   | { targetRootId: string; absoluteDestination?: never }
   | { absoluteDestination: string; targetRootId?: never };
@@ -192,6 +228,8 @@ export type GuidedPlanTarget =
 export type CreateGuidedPlanInput = GuidedSourceInput & GuidedPlanTarget & {
   targetNodeId: number;
   idempotencyKey: string;
+  /** Optional separate PostgreSQL node and absolute folder; whole-point plans by path only. */
+  databaseTarget?: RecoveryDatabaseTarget;
 };
 
 /** Intent and Start must be sent with this identical input; Start adds only the step-up proof. */
@@ -203,6 +241,11 @@ export interface GuidedIntentInput extends GuidedCall {
   startAfterRestore: boolean;
   /** Omitted keeps the server default (Engine); `compose` is valid only with a start. */
   management?: GuidedManagement;
+  /**
+   * Omitted skips database import. With `startAfterRestore: true` and `management: "compose"`, accepts `database`
+   * or `cluster`; with `startAfterRestore: false` and `management` omitted, only `cluster` (isolated import, no start).
+   */
+  databaseScope?: GuidedDatabaseScope;
   idempotencyKey: string;
 }
 
@@ -231,13 +274,8 @@ const coreGuidedRequester: GuidedRequester = (path, options) => request<unknown>
 
 const UINT64_MAX = 18_446_744_073_709_551_615n;
 const MAX_ENTRY_IDS = 10_000;
-const MAX_DESTINATION_BYTES = 4096;
 const MAX_ROOT_ID_BYTES = 32;
 const MAX_PROOF_LENGTH = 8192;
-const WORKSPACE_DIRECTORY = "jobs";
-/** Same-parent workspace the server reserves for restores planned by path. */
-const PATH_WORKSPACE_DIRECTORY = ".xirang-guided-jobs";
-const MAX_COMPONENT_BYTES = 255;
 const utf8 = new TextEncoder();
 
 const deliveryPhases = [
@@ -249,14 +287,24 @@ const startKeys = new Set(["schema_version", "plan_id", "job_id", "replay"]);
 const jobLookupKeys = new Set(["schema_version", "plan_id", "job_id"]);
 const scanPendingKeys = new Set(["schema_version", "status", "poll_after_seconds"]);
 const MAX_SCAN_POLL_SECONDS = 30;
+const splitDeliveryKeys = [
+  "database_target_node_id",
+  "database_absolute_destination",
+  "database_files_published",
+  "database_phase",
+  "database_connection_verified",
+] as const;
 const deliveryKeys = new Set([
-  "schema_version", "job_id", "phase", "files_published", "start_requested", "destination", "absolute_destination",
-  "failure_code", "progress", "finished_at", "stopped_stage", "app_started", "management", "project_name", "services",
-  "last_check", "guided_readiness", "recheck_available",
+  "schema_version", "job_id", "phase", "files_published", ...splitDeliveryKeys, "database_status", "database_reason",
+  "database_container_ids", "business_status", "fidelity_limited", "start_requested", "destination",
+  "absolute_destination", "failure_code", "progress", "finished_at", "stopped_stage", "app_started", "management",
+  "project_name", "services", "last_check", "guided_readiness", "recheck_available",
 ]);
 const recheckKeys = new Set(["schema_version", "checked_at", "status"]);
 const checkStatuses = ["ready", "not_ready", "unknown"] as const;
 const managementKinds = ["engine", "compose"] as const;
+const databaseScopes = ["database", "cluster"] as const;
+const databaseStatuses = ["not_requested", "pending", "imported", "failed", "unknown"] as const;
 const progressStages = ["preparing", "uploading", "verifying", "publishing", "starting", "checking"] as const;
 const operations = [
   "inspect", "prepare", "publish", "describe", "resolve_image", "create_network", "create_container", "connect",
@@ -264,6 +312,7 @@ const operations = [
 ] as const satisfies readonly GuidedOperation[];
 const MAX_STAGE_EVENTS = 64;
 const MAX_SERVICES = 64;
+const MAX_DATABASE_CONTAINER_IDS = 128;
 const MAX_SERVICE_PARTS = 64;
 const MAX_LABEL_BYTES = 512;
 const networkIssues = ["slow_connection", "disconnected", "timeout"] as const;
@@ -328,59 +377,6 @@ function isRootId(value: string): boolean {
     utf8.encode(value).byteLength <= MAX_ROOT_ID_BYTES;
 }
 
-/**
- * Mirrors the server's canonical approved-root-relative locator and additionally rejects control
- * characters so the label is always safe to display. The workspace directory is server-reserved.
- */
-export function isGuidedDestination(value: unknown): value is string {
-  if (typeof value !== "string" || value.length === 0 || !isWellFormedText(value) ||
-    utf8.encode(value).byteLength > MAX_DESTINATION_BYTES ||
-    value.startsWith("/") || value.endsWith("/") || value.includes("\\") ||
-    /\p{Cc}/u.test(value) || /^[A-Za-z]:/.test(value)) {
-    return false;
-  }
-  const components = value.split("/");
-  return components[0] !== WORKSPACE_DIRECTORY &&
-    components.every((component) => component !== "" && component !== "." && component !== "..");
-}
-
-/**
- * Why a value is not a strict, already-normalized POSIX absolute folder below an existing non-root parent;
- * null when it is one. Nothing is trimmed or cleaned. The last component is the folder the restore creates
- * and must itself be a valid guided destination outside the server's reserved workspace names. No folder
- * on the path may be the server's private restore workspace, whose contents another job's cleanup removes.
- */
-export type GuidedAbsoluteDestinationProblem =
-  | "empty" | "relative" | "characters" | "trailing" | "segments" | "too_long" | "top_level" | "workspace"
-  | "reserved" | "invalid";
-
-export function guidedAbsoluteDestinationProblem(value: string): GuidedAbsoluteDestinationProblem | null {
-  if (value.length === 0) return "empty";
-  if (!value.startsWith("/")) return "relative";
-  if (!isWellFormedText(value) || value.includes("\\") || /\p{Cc}/u.test(value)) return "characters";
-  if (value === "/") return "top_level";
-  if (value.endsWith("/")) return "trailing";
-  const components = value.slice(1).split("/");
-  if (components.some((component) => component === "" || component === "." || component === "..")) return "segments";
-  if (utf8.encode(value).byteLength > MAX_DESTINATION_BYTES ||
-    components.some((component) => utf8.encode(component).byteLength > MAX_COMPONENT_BYTES)) {
-    return "too_long";
-  }
-  if (components.length < 2) return "top_level";
-  const leaf = components.at(-1)!;
-  if (components.slice(0, -1).includes(PATH_WORKSPACE_DIRECTORY)) return "workspace";
-  if (leaf === WORKSPACE_DIRECTORY || leaf === PATH_WORKSPACE_DIRECTORY) return "reserved";
-  return isGuidedDestination(leaf) ? null : "invalid";
-}
-
-export function isGuidedAbsoluteDestination(value: unknown): value is string {
-  return typeof value === "string" && guidedAbsoluteDestinationProblem(value) === null;
-}
-
-/** The folder an absolute destination creates; call only with a valid absolute destination. */
-export function guidedAbsoluteLeaf(value: string): string {
-  return value.slice(value.lastIndexOf("/") + 1);
-}
 
 function isFailureCode(value: unknown): value is string {
   return typeof value === "string" && /^[a-z][a-z0-9_]{0,63}$/.test(value);
@@ -412,6 +408,7 @@ export function mapGuidedDeliveryProgress(value: unknown): GuidedDeliveryProgres
   const itemIndex = optionalCount(value, "item_index");
   const itemBytes = optionalCount(value, "item_bytes");
   const transferredBytes = optionalCount(value, "transferred_bytes");
+  const transferConfirmedBytes = optionalCount(value, "transfer_confirmed_bytes");
   const bytesPerSecond = optionalCount(value, "bytes_per_second");
   const sshConnectMs = optionalCount(value, "ssh_connect_ms");
   const issue = value.network_issue;
@@ -420,8 +417,8 @@ export function mapGuidedDeliveryProgress(value: unknown): GuidedDeliveryProgres
     : networkIssues.find((candidate) => candidate === issue);
   if (stage === undefined || startedAt === null || deadlineAt === null || updatedAt === null ||
     deadlineAt <= startedAt || updatedAt < startedAt || itemIndex === undefined || itemIndex === 0 ||
-    itemBytes === undefined || transferredBytes === undefined || bytesPerSecond === undefined ||
-    sshConnectMs === undefined || networkIssue === undefined ||
+    itemBytes === undefined || transferredBytes === undefined || transferConfirmedBytes === undefined ||
+    bytesPerSecond === undefined || sshConnectMs === undefined || networkIssue === undefined ||
     (itemBytes !== null && transferredBytes !== null && transferredBytes > itemBytes)) {
     return null;
   }
@@ -432,7 +429,9 @@ export function mapGuidedDeliveryProgress(value: unknown): GuidedDeliveryProgres
   const operation = operations.find((candidate) => candidate === value.operation) ?? null;
   const attemptId = isOpaqueId(value.attempt_id) ? value.attempt_id : null;
   return {
-    attemptId, stage, startedAt, deadlineAt, updatedAt, itemIndex, itemBytes, transferredBytes, bytesPerSecond, sshConnectMs,
+    attemptId, stage, startedAt, deadlineAt, updatedAt, itemIndex, itemBytes, transferredBytes,
+    ...(transferConfirmedBytes !== null ? { transferConfirmedBytes } : {}),
+    bytesPerSecond, sshConnectMs,
     networkIssue, heartbeatAt, verifiedBytes, operation, checks, events: mapStageEvents(value.events),
   };
 }
@@ -482,8 +481,10 @@ function mapPort(value: unknown): GuidedPortBinding | null {
   return { hostPort: value.host_port, containerPort: value.container_port, hostIp: typeof hostIp === "string" ? hostIp : null };
 }
 
+const MAX_MOUNT_BYTES = 4096;
+
 function mapMount(value: unknown): GuidedMount | null {
-  return isRawObject(value) && isLabel(value.source, MAX_DESTINATION_BYTES) && isLabel(value.target, MAX_DESTINATION_BYTES)
+  return isRawObject(value) && isLabel(value.source, MAX_MOUNT_BYTES) && isLabel(value.target, MAX_MOUNT_BYTES)
     ? { source: value.source, target: value.target }
     : null;
 }
@@ -562,11 +563,15 @@ function sourceBody(input: GuidedSourceInput): RawObject {
 }
 
 function intentBody(input: GuidedIntentInput): RawObject {
-  const { management } = input;
+  const { management, databaseScope } = input;
+  const validDatabaseScope = databaseScope === undefined ||
+    (databaseScopes.includes(databaseScope) && input.startAfterRestore && management === "compose") ||
+    (databaseScope === "cluster" && !input.startAfterRestore && management === undefined);
   assertGuidedCall(isOpaqueId(input.planId) && isPlanRevision(input.expectedPlanRevision) &&
     isOpaqueId(input.preflightId) && isGuidedDestination(input.destination) &&
     typeof input.startAfterRestore === "boolean" && isIdempotencyKey(input.idempotencyKey) &&
-    (management === undefined || management === "engine" || (management === "compose" && input.startAfterRestore)));
+    (management === undefined || management === "engine" || (management === "compose" && input.startAfterRestore)) &&
+    validDatabaseScope);
   return {
     schema_version: 1,
     expected_plan_revision: input.expectedPlanRevision,
@@ -574,18 +579,24 @@ function intentBody(input: GuidedIntentInput): RawObject {
     destination: input.destination,
     start_after_restore: input.startAfterRestore,
     ...(management !== undefined ? { management } : {}),
+    ...(databaseScope !== undefined ? { database_scope: databaseScope } : {}),
   };
 }
 
 export function mapGuidedLaunchOptions(value: unknown): RecoveryProduct<GuidedLaunchOptions> {
   if (!isV1(value, launchOptionKeys, ["schema_version", "status"])) return unavailable();
   const hasMethod = Object.hasOwn(value, "method");
-  if (hasMethod && value.method !== "docker_compose") return unavailable();
   switch (value.status) {
     case "supported":
-      return hasMethod ? available({ status: "supported", method: "docker_compose" }) : unavailable();
+      if (value.method === "docker_compose" || value.method === "postgres_cluster") {
+        return available({ status: "supported", method: value.method });
+      }
+      return unavailable();
     case "unsupported":
-      return available({ status: "unsupported", method: hasMethod ? "docker_compose" : null });
+      if (!hasMethod) return available({ status: "unsupported", method: null });
+      return value.method === "docker_compose"
+        ? available({ status: "unsupported", method: "docker_compose" })
+        : unavailable();
     case "unrecognized":
       return hasMethod ? unavailable() : available({ status: "unrecognized" });
     default:
@@ -601,6 +612,11 @@ function mapGuidedPlan(value: unknown, input: CreateGuidedPlanInput): RecoveryPr
   return plan.repositoryId === input.repositoryId && plan.recoveryPointId === input.recoveryPointId &&
     plan.targetNodeId === input.targetNodeId &&
     (input.targetRootId === undefined || plan.targetRootId === input.targetRootId) &&
+    (input.databaseTarget === undefined || (input.entryIds === undefined && input.targetRootId === undefined)) &&
+    sameDatabaseTarget(plan.databaseTarget, input.databaseTarget) &&
+    (input.databaseTarget === undefined
+      ? plan.absoluteDestination === undefined
+      : plan.absoluteDestination === input.absoluteDestination) &&
     plan.targetMode === "isolated" && plan.conflictPolicy === "fail_on_conflict"
     ? product
     : unavailable();
@@ -632,19 +648,38 @@ export function mapGuidedStartReceipt(value: unknown, planId: string): RecoveryP
   return available({ planId, jobId: value.job_id, replay: value.replay });
 }
 
-const preflightStatusKeys = new Set(["schema_version", "plan_id", "plan_revision", "status", "remaining_ms"]);
-const readyKeys = new Set([...preflightStatusKeys, "preflight_id"]);
+const preflightStatusRequiredKeys = [
+  "schema_version", "plan_id", "plan_revision", "status", "remaining_ms",
+] as const;
+const preflightReadyRequiredKeys = [...preflightStatusRequiredKeys, "preflight_id"] as const;
+const preflightSplitKeys = ["database_target_node_id", "database_absolute_destination", "absolute_destination"] as const;
+const preflightStatusKeys = new Set([...preflightStatusRequiredKeys, ...preflightSplitKeys]);
+const readyKeys = new Set([...preflightReadyRequiredKeys, ...preflightSplitKeys]);
 
 /** Charge transit time against the remaining window. Never give a recovered snapshot a new TTL. */
 export async function readGuidedPreflight(token: string, plan: RecoveryPlan, signal: AbortSignal) {
   assertGuidedCall(isOpaqueId(plan.id) && isPlanRevision(plan.revision));
   const started = Date.now();
   const data = await request<unknown>(`/recovery-plans/${plan.id}/guided-preflight`, { method: "GET", token, signal });
-  if (!isRawObject(data) || !isV1(data, data.status === "ready" ? readyKeys : preflightStatusKeys) ||
+  if (!isRawObject(data) ||
+      !isV1(
+        data,
+        data.status === "ready" ? readyKeys : preflightStatusKeys,
+        data.status === "ready" ? preflightReadyRequiredKeys : preflightStatusRequiredKeys,
+      ) ||
       data.plan_id !== plan.id || data.plan_revision !== plan.revision ||
       plan.targetMode !== "isolated" || plan.conflictPolicy !== "fail_on_conflict" ||
       (plan.state !== "draft" && plan.state !== "preflight_ready") ||
       typeof data.remaining_ms !== "number" || !Number.isSafeInteger(data.remaining_ms) || data.remaining_ms < 0) return null;
+  const databaseTarget = mapDatabaseTargetPair(data, plan.targetNodeId);
+  const absoluteDestination = databaseTarget === undefined
+    ? undefined
+    : mapSplitAbsoluteDestination(data, databaseTarget);
+  if (databaseTarget === undefined || absoluteDestination === undefined ||
+      !sameDatabaseTarget(databaseTarget ?? undefined, plan.databaseTarget) ||
+      (absoluteDestination ?? undefined) !== plan.absoluteDestination) {
+    return null;
+  }
   if (data.status === "expired") return data.remaining_ms === 0 ? { status: "expired" as const } : null;
   if (data.remaining_ms === 0) return null;
   const validUntil = started + data.remaining_ms;
@@ -689,24 +724,96 @@ export function mapGuidedDelivery(value: unknown, jobId: string): RecoveryProduc
     return unavailable();
   }
   const appStarted = typeof rawStarted === "boolean" ? rawStarted : null;
+  const hasDatabaseStatus = Object.hasOwn(value, "database_status");
+  const databaseStatus = hasDatabaseStatus
+    ? databaseStatuses.find((candidate) => candidate === value.database_status)
+    : null;
+  const hasBusinessStatus = Object.hasOwn(value, "business_status");
+  if (hasDatabaseStatus && databaseStatus === undefined) return unavailable();
+  if (Object.hasOwn(value, "database_reason") && value.database_reason !== "pg_role_blocked") return unavailable();
+  let databaseContainerIds: string[] = [];
+  if (Object.hasOwn(value, "database_container_ids")) {
+    const rawIds = value.database_container_ids;
+    if (!Array.isArray(rawIds) || rawIds.length > MAX_DATABASE_CONTAINER_IDS || !rawIds.every((id) => isDigest(id)) ||
+      new Set(rawIds).size !== rawIds.length) {
+      return unavailable();
+    }
+    databaseContainerIds = [...rawIds];
+  }
+  if (hasBusinessStatus && value.business_status !== "unverified") return unavailable();
+  const presentSplitKeys = splitDeliveryKeys.filter((key) => Object.hasOwn(value, key)).length;
+  if (presentSplitKeys !== 0 && presentSplitKeys !== splitDeliveryKeys.length) return unavailable();
+  const isSplit = presentSplitKeys === splitDeliveryKeys.length;
+  const hasFidelityLimited = Object.hasOwn(value, "fidelity_limited");
+  if (hasFidelityLimited && typeof value.fidelity_limited !== "boolean") return unavailable();
+  const fidelityLimited = hasFidelityLimited ? value.fidelity_limited === true : (isSplit ? null : false);
+  let databaseTarget: RecoveryDatabaseTarget | null = null;
+  let databaseFilesPublished = false;
+  let databasePhase: GuidedDeliveryPhase | null = null;
+  let databaseConnectionVerified = false;
+  if (isSplit) {
+    const mappedTarget = mapDatabaseTargetPair(value);
+    const mappedPhase = deliveryPhases.find((candidate) => candidate === value.database_phase);
+    if (
+      mappedTarget === null ||
+      mappedTarget === undefined ||
+      typeof value.database_files_published !== "boolean" ||
+      mappedPhase === undefined ||
+      typeof value.database_connection_verified !== "boolean"
+    ) {
+      return unavailable();
+    }
+    databaseTarget = mappedTarget;
+    databaseFilesPublished = value.database_files_published;
+    databasePhase = mappedPhase;
+    databaseConnectionVerified = value.database_connection_verified;
+  }
   const guidedReadiness = mapGuidedReadiness(value.guided_readiness);
   const rawRecheck = value.recheck_available;
   if (guidedReadiness === undefined || (rawRecheck !== undefined && typeof rawRecheck !== "boolean")) return unavailable();
-  const coherent =
+  const baseCoherent =
     (terminalFailure || !hasFailureCode) &&
     (phase !== "awaiting_files" && phase !== "publishing" || !filesPublished) &&
     (phase !== "published" && phase !== "starting" && phase !== "checking" && phase !== "succeeded" ||
       filesPublished) &&
     (phase !== "starting" && phase !== "checking" || startRequested) &&
-    // A start receipt exists only for a requested start of delivered files.
-    (appStarted !== true || (startRequested && filesPublished)) &&
     // Readiness applies only to a finished restore whose files were delivered for a requested start.
     (guidedReadiness === null || (startRequested && filesPublished && (phase === "succeeded" || phase === "failed")));
-  if (!coherent) return unavailable();
+  const sideCoherent = isSplit
+    ? (databasePhase !== "awaiting_files" && databasePhase !== "publishing" || !databaseFilesPublished) &&
+      (databasePhase !== "published" && databasePhase !== "starting" && databasePhase !== "checking" &&
+        databasePhase !== "succeeded" || databaseFilesPublished) &&
+      (databaseStatus !== "imported" || databaseFilesPublished) &&
+      (databaseContainerIds.length === 0 || (databaseFilesPublished && databaseStatus === "imported")) &&
+      (databasePhase !== "succeeded" || (databaseFilesPublished && databaseStatus === "imported")) &&
+      (!databaseConnectionVerified || (databaseFilesPublished && databaseStatus === "imported")) &&
+      (phase !== "succeeded" || (databaseFilesPublished && databaseStatus === "imported" &&
+        databaseConnectionVerified && databasePhase === "succeeded")) &&
+      // A split app start requires verified connectivity to the imported database target.
+      (appStarted !== true || (startRequested && filesPublished && databaseFilesPublished &&
+        databaseStatus === "imported" && databaseConnectionVerified)) &&
+      (fidelityLimited !== true || filesPublished || databaseFilesPublished)
+    : (databaseStatus !== "imported" || filesPublished) &&
+      (databaseContainerIds.length === 0 || (filesPublished && databaseStatus === "imported")) &&
+      (fidelityLimited !== true || filesPublished) &&
+      // A start receipt exists only for a requested start of delivered files.
+      (appStarted !== true || (startRequested && filesPublished));
+  if (!baseCoherent || !sideCoherent) return unavailable();
   return available({
     jobId,
     phase,
     filesPublished,
+    ...(databaseTarget !== null && databasePhase !== null ? {
+      databaseTarget,
+      databaseFilesPublished,
+      databasePhase,
+      databaseConnectionVerified,
+    } : {}),
+    databaseStatus: databaseStatus ?? null,
+    ...(value.database_reason === "pg_role_blocked" ? { databaseReason: value.database_reason } : {}),
+    ...(databaseContainerIds.length > 0 ? { databaseContainerIds } : {}),
+    businessStatus: "unverified",
+    fidelityLimited,
     startRequested,
     destination,
     absoluteDestination: typeof value.absolute_destination === "string" ? value.absolute_destination : null,
@@ -753,16 +860,33 @@ export function createGuidedRecoveryApi(requester: GuidedRequester = coreGuidedR
     async createPlan(token, input) {
       const body = sourceBody(input);
       const byRoot = input.targetRootId !== undefined;
+      const dbTarget = input.databaseTarget;
       assertGuidedCall(Number.isSafeInteger(input.targetNodeId) && input.targetNodeId > 0 &&
         byRoot === (input.absoluteDestination === undefined) &&
         (byRoot ? isRootId(input.targetRootId) : isGuidedAbsoluteDestination(input.absoluteDestination)) &&
-        isIdempotencyKey(input.idempotencyKey));
+        isIdempotencyKey(input.idempotencyKey) &&
+        (dbTarget === undefined || (
+          input.entryIds === undefined &&
+          !byRoot &&
+          typeof dbTarget === "object" &&
+          dbTarget !== null &&
+          Number.isSafeInteger(dbTarget.targetNodeId) &&
+          dbTarget.targetNodeId > 0 &&
+          dbTarget.targetNodeId !== input.targetNodeId &&
+          isGuidedAbsoluteDestination(dbTarget.absoluteDestination)
+        )));
       return mapGuidedPlanCreation(await requester("/recovery-plans/guided", {
         method: "POST", token, idempotencyKey: input.idempotencyKey, signal: input.signal,
         body: {
           ...body,
           target_node_id: input.targetNodeId,
           ...(byRoot ? { target_root_id: input.targetRootId } : { absolute_destination: input.absoluteDestination }),
+          ...(dbTarget !== undefined ? {
+            database_target: {
+              target_node_id: dbTarget.targetNodeId,
+              absolute_destination: dbTarget.absoluteDestination,
+            },
+          } : {}),
         },
       }), input);
     },

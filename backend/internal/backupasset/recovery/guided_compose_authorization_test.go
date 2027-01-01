@@ -3,6 +3,7 @@ package recovery
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"xirang/backend/internal/model"
@@ -26,6 +27,15 @@ func TestComposeAuthorizationIsBoundAndPersistsManagement(t *testing.T) {
 	if err != nil || intent == engineIntent {
 		t.Fatal("compose was not bound to the intent")
 	}
+	changed := request
+	changed.LaunchManifestDigest = strings.Repeat("7", 64)
+	for _, mode := range []string{"engine", "compose"} {
+		changed.Management = mode
+		changedIntent, err := fixture.service.GuidedStartIntentDigest(ctx, changed)
+		if err != nil || changedIntent == engineIntent || changedIntent == intent {
+			t.Fatalf("%s accepted changed managed inputs with existing authorization", mode)
+		}
+	}
 	var user model.User
 	if err := fixture.db.Where("id = ?", request.RequesterID).Take(&user).Error; err != nil {
 		t.Fatal(err)
@@ -33,6 +43,10 @@ func TestComposeAuthorizationIsBoundAndPersistsManagement(t *testing.T) {
 	request.Proof, _, err = request.JWTManager.GenerateBoundStepUpToken(user, request.Session.JTI, intent)
 	if err != nil {
 		t.Fatal(err)
+	}
+	changed.Proof = request.Proof
+	if _, err := fixture.service.StartGuidedRecovery(ctx, changed); err == nil {
+		t.Fatal("authorization survived managed manifest drift")
 	}
 	result, err := fixture.service.StartGuidedRecovery(ctx, request)
 	if err != nil {

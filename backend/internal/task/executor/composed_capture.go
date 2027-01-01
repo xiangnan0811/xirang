@@ -34,9 +34,10 @@ func (c *ComposedBackupCapture) Close() error {
 }
 
 type ComposedSourceProbe struct {
-	ID     string `json:"id"`
-	Status string `json:"status"`
-	Code   string `json:"code,omitempty"`
+	ID      string            `json:"id"`
+	Status  string            `json:"status"`
+	Code    string            `json:"code,omitempty"`
+	Compose *ComposeDiscovery `json:"compose,omitempty"`
 }
 
 type composedResolver func(context.Context, uint) (model.AppCredential, error)
@@ -56,11 +57,19 @@ func composedConfig(task model.Task) (backupsource.Config, error) {
 
 // PrepareComposedBackup completes every source before returning a publishable tree.
 func PrepareComposedBackup(ctx context.Context, task model.Task, resolve func(context.Context, uint) (model.AppCredential, error), logf LogFunc, progressf ProgressFunc) (_ *ComposedBackupCapture, err error) {
+	return PrepareComposedBackupWithNodes(ctx, task, resolve, logf, progressf, nil)
+}
+
+// PrepareComposedBackupWithNodes requires fresh node authorization for every v2 source.
+func PrepareComposedBackupWithNodes(ctx context.Context, task model.Task, resolve composedResolver, logf LogFunc, progressf ProgressFunc, nodes ComposedNodeResolver) (_ *ComposedBackupCapture, err error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	cfg, err := composedConfig(task)
 	if err != nil {
+		return nil, err
+	}
+	if err := validateRecoverySources(ctx, task, cfg); err != nil {
 		return nil, err
 	}
 	policy, err := rsyncconfinement.LoadPolicyFromEnv()
@@ -82,9 +91,17 @@ func PrepareComposedBackup(ctx context.Context, task model.Task, resolve func(co
 	if err = os.Mkdir(capture.tree, 0700); err != nil {
 		return nil, err
 	}
-	inventory := backupsource.Inventory{Version: 1}
+	inventory := backupsource.Inventory{Version: cfg.Version}
 	stop := startRsyncCaptureHeartbeat(ctx, capture.tree, logf, progressf, rsyncCaptureHeartbeatInterval, rsyncCaptureProgressInterval)
 	defer stop()
+	batch := composedBatch{task: task, nodes: nodes, policy: policy, workspace: dir, capture: capture, resolve: resolve}
+	if cfg.Version == 2 {
+		defer func() { err = errors.Join(err, batch.resume()) }()
+		if err = batch.begin(ctx, cfg); err != nil {
+			return nil, err
+		}
+		ctx = withComposePGProof(ctx, batch.projects)
+	}
 	// Files precede SQLite replacements even when configured in the reverse order.
 	ordered := make([]backupsource.Source, 0, len(cfg.Sources))
 	for _, src := range cfg.Sources {
@@ -105,39 +122,92 @@ func PrepareComposedBackup(ctx context.Context, task model.Task, resolve func(co
 		if err = ensureComposedParents(capture.tree, src.Output); err != nil {
 			return nil, err
 		}
-		namespaceProbe := capture.namespace.before(ctx, src)
+		reader, err := batch.reader(ctx, src)
+		if err != nil {
+			return nil, err
+		}
+		item := backupsource.InventoryItem{ID: src.ID, Kind: src.Kind, Output: src.Output}
+		namespace := capture.namespace
+		if cfg.Version == 2 {
+			started := time.Now().UTC()
+			item.StartedAt = &started
+			namespace = newComposedNamespaceCapture(reader)
+		}
+		readerCtx := ctx
+		if src.Kind == backupsource.KindFiles {
+			_, recovered := ctx.Value(recoverySourceKey{}).(RecoverySourceEvidence)
+			src = composedFileSelection(src, cfg.Sources, batch.projects[src.ID], recovered)
+			if pgDirs := verifiedPGDataPaths(batch.projects[src.ID]); len(pgDirs) > 0 {
+				readerCtx = context.WithValue(ctx, pgNamespaceDirsKey{}, pgDirs)
+			}
+		}
+		namespaceProbe := namespace.before(readerCtx, src)
 		var remoteProof composedRemoteProof
 		switch src.Kind {
 		case "files":
-			src.Excludes = backupsource.FileExcludes(src, cfg.Sources)
-			err = captureComposedFiles(ctx, task, policy, src, output, dir, &remoteProof)
+			err = captureComposedFiles(readerCtx, reader, policy, src, output, dir, &remoteProof)
 		case "sqlite", "postgres":
 			if len(policy.SourceRoots) != 0 {
 				err = fmt.Errorf("database capture requires confined source helper")
 			} else {
-				err = captureComposedDatabase(ctx, task, src, resolve, output, &remoteProof)
+				err = captureComposedDatabase(ctx, reader, src, resolve, output, &remoteProof, &item)
 			}
 		}
 		if err != nil {
 			return nil, fmt.Errorf("composed source %q: %w", src.ID, err)
 		}
 		if remoteProof.valid {
-			capture.namespace.acceptRemote(&namespaceProbe, remoteProof.operands)
+			namespace.acceptRemote(&namespaceProbe, remoteProof.operands)
 		}
-		capture.namespace.after(ctx, namespaceProbe)
+		namespace.after(readerCtx, namespaceProbe)
+		if cfg.Version == 2 {
+			if err := capture.mergeSourceEvidence(namespace, src); err != nil {
+				return nil, err
+			}
+			if err := batch.completeSource(ctx, reader, src, output, &item); err != nil {
+				return nil, err
+			}
+		}
 		if err = ctx.Err(); err != nil {
 			return nil, err
 		}
-		inventory.Sources = append(inventory.Sources, backupsource.InventoryItem{ID: src.ID, Kind: src.Kind, Output: src.Output, CapturedAt: time.Now().UTC(), Verified: true})
+		item.CapturedAt, item.Verified = time.Now().UTC(), true
+		if item.StartedAt != nil && item.CapturedAt.Before(*item.StartedAt) {
+			return nil, fmt.Errorf("composed capture clock changed")
+		}
+		inventory.Sources = append(inventory.Sources, item)
+	}
+	if cfg.Version == 2 {
+		if err := batch.finish(ctx, cfg, &inventory); err != nil {
+			return nil, err
+		}
 	}
 	inventoryPath := filepath.Join(capture.tree, filepath.FromSlash(backupsource.InventoryPath))
 	if err = os.MkdirAll(filepath.Dir(inventoryPath), 0700); err != nil {
 		return nil, err
 	}
+	if cfg.Version == 2 {
+		var sealedTotal int64
+		for _, item := range inventory.Sources {
+			for _, name := range item.SealedConfigs {
+				info, statErr := os.Lstat(filepath.Join(capture.tree, name))
+				if statErr != nil || !info.Mode().IsRegular() || info.Size() > backupsource.MaxSealedConfigBytes {
+					return nil, errors.New("invalid sealed configuration")
+				}
+				sealedTotal += info.Size()
+			}
+		}
+		if sealedTotal > backupsource.MaxSealedTotalBytes {
+			return nil, errors.New("sealed configuration exceeds supported size")
+		}
+	}
 	var body []byte
 	body, err = json.Marshal(inventory)
 	if err != nil {
 		return nil, err
+	}
+	if cfg.Version == 2 && len(body) > backupsource.MaxInventoryBytes {
+		return nil, errors.New("composed source inventory exceeds supported size")
 	}
 	if err = os.WriteFile(inventoryPath, body, 0600); err != nil {
 		return nil, err
@@ -211,7 +281,7 @@ func captureComposedFiles(ctx context.Context, task model.Task, policy rsyncconf
 		nonce := composedProofNonce()
 		command := ""
 		if nonce != "" && len(policy.SourceRoots) == 0 {
-			candidate := composedRsyncProofCommand(task, src.Path, nonce)
+			candidate := composedRsyncProofCommand(task, src.Path, nonce, pgNamespaceDirs(ctx))
 			if pinned.preflightCommand(ctx, task.Node, candidate+" --version") {
 				command = candidate
 			}
@@ -246,9 +316,7 @@ func captureComposedFiles(ctx context.Context, task model.Task, policy rsyncconf
 		return err
 	}
 	args := []string{"-a", "--chmod=" + rsyncconfinement.ReadableOwnerChmod}
-	for _, rule := range src.Excludes {
-		args = append(args, "--exclude", rule)
-	}
+	args = appendRsyncExcludeArgs(args, src.Excludes)
 	args = append(args, transport...)
 	if bw := resolveBwLimit(task); bw > 0 {
 		args = append(args, "--bwlimit", fmt.Sprintf("%dk", bw*1000/8))

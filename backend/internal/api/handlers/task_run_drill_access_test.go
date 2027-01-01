@@ -94,7 +94,7 @@ func TestNonBackupRunsNeverExposeExactBackupPoint(t *testing.T) {
 
 func TestDrillRunRejectsMissingOrMismatchedOwnershipEvidence(t *testing.T) {
 	db := openTaskHandlerTestDB(t)
-	if err := db.AutoMigrate(&model.Node{}, &model.Task{}, &model.TaskRun{}, &model.TaskLog{}, &model.RestoreDrillEvidence{}, &model.NodeOwner{}); err != nil {
+	if err := db.AutoMigrate(&model.Node{}, &model.Task{}, &model.TaskRun{}, &model.TaskLog{}, &model.RestoreDrillEvidence{}, &model.NodeOwner{}, &model.TaskBackupSourceNode{}, &model.TaskRunSourceNode{}); err != nil {
 		t.Fatal(err)
 	}
 	entity := model.Task{Name: "task", NodeID: 1, ExecutorType: "rsync"}
@@ -161,7 +161,7 @@ func TestDrillRunRejectsMissingOrMismatchedOwnershipEvidence(t *testing.T) {
 
 func TestDrillRunAndTaskLogsRequireBothOwners(t *testing.T) {
 	db := openTaskHandlerTestDB(t)
-	if err := db.AutoMigrate(&model.Node{}, &model.Task{}, &model.TaskRun{}, &model.TaskLog{}, &model.RestoreDrillEvidence{}, &model.NodeOwner{}); err != nil {
+	if err := db.AutoMigrate(&model.Node{}, &model.Task{}, &model.TaskRun{}, &model.TaskLog{}, &model.RestoreDrillEvidence{}, &model.NodeOwner{}, &model.TaskBackupSourceNode{}, &model.TaskRunSourceNode{}); err != nil {
 		t.Fatal(err)
 	}
 	source := model.Node{Name: "source", Host: "source", Username: "root", AuthType: "key", BackupDir: "source"}

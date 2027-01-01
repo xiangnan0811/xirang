@@ -90,18 +90,23 @@ func OwnershipTaskCheck(db *gorm.DB) gin.HandlerFunc {
 			return
 		}
 
-		userID := CurrentUserID(c)
-		// 通过 task → node_id → node_owners 联查
-		var count int64
-		if err := db.Table("tasks").
-			Joins("JOIN node_owners ON node_owners.node_id = tasks.node_id").
-			Where("tasks.id = ? AND node_owners.user_id = ?", taskID, userID).
-			Count(&count).Error; err != nil {
+		var task model.Task
+		result := db.WithContext(c.Request.Context()).Select("id", "node_id", "executor_type", "backup_sources_json").Where("id = ?", taskID).Limit(1).Find(&task)
+		if result.Error != nil {
 			respondAPIError(c, http.StatusInternalServerError, "服务器内部错误")
 			c.Abort()
 			return
 		}
-		if count == 0 {
+		allowed := false
+		if result.RowsAffected != 0 {
+			allowed, err = model.TaskNodesOwned(db.WithContext(c.Request.Context()), task, CurrentUserID(c), false)
+			if err != nil {
+				respondAPIError(c, http.StatusInternalServerError, "服务器内部错误")
+				c.Abort()
+				return
+			}
+		}
+		if !allowed {
 			respondAPIError(c, http.StatusForbidden, "无权访问该任务")
 			c.Abort()
 			return

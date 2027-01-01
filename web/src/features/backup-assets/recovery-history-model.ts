@@ -43,6 +43,11 @@ const DELIVERED_FAILURE = new Map<string, RecoveryHistoryStatusKey>([
   ["execution_timeout", "deliveredUnknown"],
 ]);
 
+/** Whether a durable readiness recheck applies to this job's current status. */
+export function recoveryHistoryHasReadiness(item: GuidedHistoryItem): boolean {
+  return item.guidedReadiness !== null && !RUNNING_JOB[item.state] && item.state !== "canceled" && item.startRequested;
+}
+
 /**
  * One label per row from the persisted job state and delivery phase. Delivered files are never shown as a
  * plain failure: a later app start, check or timeout problem keeps the delivery visible as a warning.
@@ -59,13 +64,15 @@ export function recoveryHistoryStatus(item: GuidedHistoryItem): RecoveryHistoryS
         : item.phase === "publishing" ? "publishing" : "restoring";
     return { key, tone: "info", inProgress: true };
   }
-  switch (item.guidedReadiness?.status) {
-    case "ready":
-      return { key: "ready", tone: "success", inProgress: false };
-    case "not_ready":
-      return { key: "readinessFailed", tone: "warning", inProgress: false };
-    case "unknown":
-      return { key: "deliveredUnknown", tone: "warning", inProgress: false };
+  if (recoveryHistoryHasReadiness(item)) {
+    switch (item.guidedReadiness?.status) {
+      case "ready":
+        return { key: "ready", tone: "success", inProgress: false };
+      case "not_ready":
+        return { key: "readinessFailed", tone: "warning", inProgress: false };
+      case "unknown":
+        return { key: "deliveredUnknown", tone: "warning", inProgress: false };
+    }
   }
   const delivered = item.filesPublished && item.phase !== "succeeded" && item.failureCode !== null
     ? DELIVERED_FAILURE.get(item.failureCode)

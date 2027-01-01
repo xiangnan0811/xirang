@@ -19,6 +19,7 @@ import {
   guidedHistoryQueryBytes,
   type GuidedHistoryFilter,
   type GuidedHistoryItem,
+  type GuidedHistoryNode,
   type GuidedHistoryStatus,
 } from "@/lib/api/guided-recovery-history-api";
 import { formatTime, formatTimeOnly } from "@/lib/date-utils";
@@ -30,6 +31,7 @@ import {
   localDayBound,
   recoveryHistoryDetailHref,
   recoveryHistoryDurationParts,
+  recoveryHistoryHasReadiness,
   recoveryHistoryStatus,
   type RecoveryHistoryTone,
 } from "./recovery-history-model";
@@ -61,6 +63,24 @@ export interface RecoveryHistoryPanelProps {
 
 function shortId(value: string): string {
   return `${value.slice(0, 8)}…${value.slice(-8)}`;
+}
+
+function formatHistoryNodeLabel(
+  t: TFunction,
+  id: number,
+  rawName: string | null,
+  knownNode: GuidedHistoryNode | undefined,
+  duplicateNames: ReadonlySet<string>,
+  forceId = false,
+): string {
+  const name = rawName ?? knownNode?.name ?? null;
+  if (name === null) return t(`${H}.row.nodeFallback`, { id });
+  const withId = forceId || duplicateNames.has(name)
+    ? t(`${H}.row.nodeWithId`, { name, id })
+    : name;
+  return knownNode?.archived === true
+    ? t(`${H}.row.nodeArchived`, { name: withId })
+    : withId;
 }
 
 function formatDuration(t: TFunction, ms: number): string {
@@ -152,8 +172,16 @@ export function RecoveryHistoryPanel({
   const history = useRecoveryHistory({ token, enabled: true, filter, filterKey, refreshMs });
   const nodes = useRecoveryHistoryNodes(token, true);
   const view = history.view;
-  const nodeNames = new Map<number, string>(
-    nodes.status === "ready" ? nodes.items.map((node) => [node.id, node.name] as const) : [],
+  const nodeMap = new Map<number, GuidedHistoryNode>();
+  const nameCounts = new Map<string, number>();
+  if (nodes.status === "ready") {
+    for (const node of nodes.items) {
+      nodeMap.set(node.id, node);
+      nameCounts.set(node.name, (nameCounts.get(node.name) ?? 0) + 1);
+    }
+  }
+  const duplicateNodeNames = new Set<string>(
+    [...nameCounts.entries()].filter(([, count]) => count > 1).map(([name]) => name),
   );
 
   const clearFilters = () => {
@@ -182,6 +210,8 @@ export function RecoveryHistoryPanel({
   const searchHintId = `${ids}-search-hint`;
   const extraFiltersId = `${ids}-extra-filters`;
   const nodeSelectId = `${ids}-node`;
+  const nodeHintId = `${ids}-node-hint`;
+  const nodeUnavailableId = `${nodeSelectId}-hint`;
   const fromId = `${ids}-from`;
   const toId = `${ids}-to`;
   const rangeHintId = `${ids}-range-hint`;
@@ -311,18 +341,23 @@ export function RecoveryHistoryPanel({
                   value={nodeId}
                   onChange={(event) => setNodeId(event.target.value)}
                   disabled={nodes.status !== "ready"}
-                  aria-describedby={nodes.status === "error" ? `${nodeSelectId}-hint` : undefined}
+                  aria-describedby={nodes.status === "error" ? `${nodeHintId} ${nodeUnavailableId}` : nodeHintId}
                   className="min-h-11 lg:min-h-9"
                 >
                   <option value="">{t(`${H}.filters.allNodes`)}</option>
                   {nodes.status === "ready"
                     ? nodes.items.map((node) => (
-                      <option key={node.id} value={String(node.id)}>{node.name}</option>
+                      <option key={node.id} value={String(node.id)}>
+                        {formatHistoryNodeLabel(t, node.id, node.name, node, duplicateNodeNames)}
+                      </option>
                     ))
                     : null}
                 </Select>
+                <p id={nodeHintId} className="text-xs text-muted-foreground">
+                  {t(`${H}.filters.nodeHint`)}
+                </p>
                 {nodes.status === "error" ? (
-                  <p id={`${nodeSelectId}-hint`} className="text-xs text-muted-foreground">
+                  <p id={nodeUnavailableId} className="text-xs text-muted-foreground">
                     {t(`${H}.filters.nodesUnavailable`)}
                   </p>
                 ) : null}
@@ -467,7 +502,8 @@ export function RecoveryHistoryPanel({
                     <RecoveryHistoryRow
                       key={item.jobId}
                       item={item}
-                      nodeName={item.nodeName ?? nodeNames.get(item.targetNodeId) ?? null}
+                      nodeMap={nodeMap}
+                      duplicateNodeNames={duplicateNodeNames}
                       observedAt={view.loadedAt}
                     />
                   ))}
@@ -550,22 +586,36 @@ const STATUS_ICON_TONE: Record<RecoveryHistoryTone, string> = {
 
 function RecoveryHistoryRow({
   item,
-  nodeName,
+  nodeMap,
+  duplicateNodeNames,
   observedAt,
 }: {
   item: GuidedHistoryItem;
-  nodeName: string | null;
+  nodeMap: ReadonlyMap<number, GuidedHistoryNode>;
+  duplicateNodeNames: ReadonlySet<string>;
   /** When this row was read; elapsed time is measured to it, never to a clock the list did not observe. */
   observedAt: number;
 }) {
   const { t } = useTranslation();
   const status = recoveryHistoryStatus(item);
+  const hasReadiness = recoveryHistoryHasReadiness(item);
   const name = item.taskName ?? t(`${H}.row.pointFallback`, { id: shortId(item.recoveryPointId) });
   const started = formatTime(new Date(item.createdAt).toISOString());
   const href = recoveryHistoryDetailHref(item);
   const destination = item.absoluteDestination ?? item.destination;
+  const appNode = nodeMap.get(item.targetNodeId);
+  const dbNodeId = item.databaseTargetNodeId;
+  const dbNode = dbNodeId !== null ? nodeMap.get(dbNodeId) : undefined;
+  const isSplit = dbNodeId !== null;
+  const resolvedAppName = item.nodeName ?? appNode?.name ?? null;
+  const resolvedDbName = dbNodeId !== null ? (item.databaseNodeName ?? dbNode?.name ?? null) : null;
+  const sameNameInRow = isSplit && resolvedAppName !== null && resolvedAppName === resolvedDbName;
+  const appNodeLabel = formatHistoryNodeLabel(t, item.targetNodeId, item.nodeName, appNode, duplicateNodeNames, sameNameInRow);
+  const dbNodeLabel = dbNodeId !== null
+    ? formatHistoryNodeLabel(t, dbNodeId, item.databaseNodeName, dbNode, duplicateNodeNames, sameNameInRow)
+    : null;
   // A later readiness check supersedes the recorded failure; the detail keeps it in the execution record.
-  const showFailure = item.failureCode !== null && item.guidedReadiness === null &&
+  const showFailure = item.failureCode !== null && !hasReadiness &&
     (status.tone === "warning" || status.tone === "destructive");
   const percent = item.totalItems > 0 ? Math.min(100, Math.round((item.completedItems / item.totalItems) * 100)) : null;
 
@@ -587,11 +637,20 @@ function RecoveryHistoryRow({
         </Badge>
         <p className="min-w-0 break-words text-sm font-semibold text-foreground [overflow-wrap:anywhere]">{name}</p>
         <dl className="grid min-w-0 gap-x-4 gap-y-1 text-xs sm:grid-cols-[auto_minmax(0,1fr)]">
-          <dt className="text-muted-foreground">{t(`${H}.row.target`)}</dt>
-          <dd className="min-w-0 break-words text-foreground [overflow-wrap:anywhere]">
-            {nodeName ?? t(`${H}.row.nodeFallback`, { id: item.targetNodeId })}
-          </dd>
-          <dt className="text-muted-foreground">{t(`${H}.row.destination`)}</dt>
+          {isSplit ? (
+            <>
+              <dt className="text-muted-foreground">{t(`${H}.row.appTarget`)}</dt>
+              <dd className="min-w-0 break-words text-foreground [overflow-wrap:anywhere]">{appNodeLabel}</dd>
+              <dt className="text-muted-foreground">{t(`${H}.row.databaseTarget`)}</dt>
+              <dd className="min-w-0 break-words text-foreground [overflow-wrap:anywhere]">{dbNodeLabel}</dd>
+            </>
+          ) : (
+            <>
+              <dt className="text-muted-foreground">{t(`${H}.row.target`)}</dt>
+              <dd className="min-w-0 break-words text-foreground [overflow-wrap:anywhere]">{appNodeLabel}</dd>
+            </>
+          )}
+          <dt className="text-muted-foreground">{t(isSplit ? `${H}.row.appDestination` : `${H}.row.destination`)}</dt>
           <dd className="min-w-0">
             <code className="break-all font-mono text-foreground [overflow-wrap:anywhere]">{destination}</code>
           </dd>
@@ -604,7 +663,7 @@ function RecoveryHistoryRow({
                 ? t(`${H}.row.runningFor`, {
                   duration: formatDuration(t, Math.max(observedAt, item.updatedAt) - item.createdAt),
                 })
-                : item.guidedReadiness !== null
+                : hasReadiness && item.guidedReadiness !== null
                   ? t(`${H}.row.rechecked`, { time: formatTime(new Date(item.guidedReadiness.checkedAt).toISOString()) })
                   : t(`${H}.row.lastUpdate`, { time: formatTime(new Date(item.updatedAt).toISOString()) })}
             </span>

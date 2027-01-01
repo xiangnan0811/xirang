@@ -138,6 +138,9 @@ func composedSecurityFixture(t *testing.T, includeFile bool) (*gorm.DB, *managed
 
 func TestComposedSecurityAuthorizesBeforeResolvingManifest(t *testing.T) {
 	db, adapter, fake, selection, _ := composedSecurityFixture(t, false)
+	if err := db.AutoMigrate(&model.TaskBackupSourceNode{}, &model.TaskRunSourceNode{}); err != nil {
+		t.Fatal(err)
+	}
 	for _, statement := range []string{
 		"CREATE TABLE tasks (id integer primary key, node_id integer, archived_at datetime)",
 		"CREATE TABLE nodes (id integer primary key, archived boolean)",

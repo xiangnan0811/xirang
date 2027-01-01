@@ -544,6 +544,7 @@ type WorkerCapability interface {
 }
 
 type WorkerCapabilityJob struct {
+	managedImage     bool
 	Parameters       CanonicalParametersV1
 	EntryFingerprint string
 	Input            WorkerCapabilityInput
@@ -783,6 +784,12 @@ func (capability productionWorkerCapability) executeExternal(ctx context.Context
 		if err != nil {
 			return nil, err
 		}
+	}
+	if job.managedImage {
+		if capability.profile.Capability != capabilityspec.CapabilityMalwareScan || !job.Input.Info().FingerprintStrong {
+			return nil, workerCapabilities.ErrInvalidInvocation
+		}
+		invocation.Args = append(invocation.Args, "--managed-image")
 	}
 	if capability.profile.Capability == capabilityspec.CapabilityMalwareScan && job.Input.Info().FingerprintStrong {
 		toolInput, err = newMalwareVerifiedInput(toolInput, job.Input.Info().Size, job.EntryFingerprint)
@@ -2416,7 +2423,8 @@ func (runner *WorkerRunner) runAttempt(ctx context.Context, envelope WorkerJobEn
 		sessionID: input.SessionID, info: input.Source,
 	}
 	artifacts, err := capability.Execute(attemptCtx, WorkerCapabilityJob{
-		Parameters: envelope.Descriptor.Parameters, EntryFingerprint: envelope.Descriptor.EntryFingerprint, Input: inputPort,
+		managedImage: envelope.Descriptor.managedImageScan(),
+		Parameters:   envelope.Descriptor.Parameters, EntryFingerprint: envelope.Descriptor.EntryFingerprint, Input: inputPort,
 	})
 	if err != nil {
 		if attemptCtx.Err() != nil {

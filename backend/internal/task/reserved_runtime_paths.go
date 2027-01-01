@@ -30,7 +30,7 @@ func (m *Manager) validateReservedRuntimeTaskPaths(ctx context.Context, task mod
 	if m.reservedRuntimeSourceValidator == nil {
 		return nil
 	}
-	sources, err := localpaths.Sources(task)
+	sources, err := localpaths.Sources(ctx, task, m.composedNodes(task))
 	if err != nil {
 		return fmt.Errorf("备份源路径无效或无法证明归属")
 	}

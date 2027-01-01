@@ -50,6 +50,13 @@ func capturePersistedGuidedCredentialTx(ctx context.Context, tx *gorm.DB, planID
 	}
 	var plan model.BackupAssetRecoveryPlan
 	loaded := tx.WithContext(ctx).Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).Where("id = ?", planID).Limit(1).Find(&plan)
+	if loaded.Error == nil && loaded.RowsAffected == 1 && plan.ID == planID && plan.DatabaseTargetNodeID == nodeID && nodeID != plan.TargetNodeID {
+		split, err := readSplitTarget(ctx, tx, planID, nodeID)
+		if err != nil {
+			return guidedCredentialCandidate{}, err
+		}
+		return split.Y.credential(ctx, tx, planID, purpose, now)
+	}
 	if loaded.Error != nil || loaded.RowsAffected != 1 || plan.ID != planID || plan.TargetNodeID != nodeID {
 		return guidedCredentialCandidate{}, recoveryTargetUnavailableForContext(ctx)
 	}
@@ -63,6 +70,12 @@ func capturePersistedGuidedCredentialTx(ctx context.Context, tx *gorm.DB, planID
 	}
 	if candidate.revisions.NodeRevision != plan.TargetBaseRevision || candidate.revisions.CredentialRevision != plan.CredentialScopeRevision {
 		return guidedCredentialCandidate{}, ErrRecoveryTargetChanged
+	}
+	if purpose == TargetPurposeCleanup && plan.DatabaseTargetNodeID != 0 {
+		frozen, err := splitCleanupXRegistryTx(tx, plan)
+		if err != nil || checkSplitCleanupXRegistryTx(ctx, tx, plan, frozen) != nil {
+			return guidedCredentialCandidate{}, ErrRecoveryTargetChanged
+		}
 	}
 	candidate.planID = planID
 	candidate.rootRevision = plan.RootRevision

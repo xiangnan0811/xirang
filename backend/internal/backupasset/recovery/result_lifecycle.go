@@ -63,6 +63,7 @@ type RecoveryResultContentLifecycle interface {
 var _ RecoveryResultContentLifecycle = (*content.Broker)(nil)
 
 type ResultLifecycleService struct {
+	splitCleanup        func(context.Context, GuidedDeliveryPermit, GuidedDeliveryRequest, []byte, *splitDeliveryReceipt) error
 	db                  *gorm.DB
 	now                 func() time.Time
 	audit               RecoveryAPIAuditWriter
@@ -152,6 +153,10 @@ type RecoveryWorkspaceCleanupClaim struct {
 	NodeFence      uint64
 	LeaseExpiresAt time.Time
 	Phase          CleanupPhase
+
+	// Captured under the job lock before clearing the prior retry. An
+	// interrupted check loses this hint and requires a fresh observation.
+	recheckingMissing bool
 }
 
 type recoveryResultCleanupCandidate struct {
@@ -175,6 +180,8 @@ type ScheduledCleanupCandidate struct {
 }
 
 type recoveryCleanupTargetBinding struct {
+	// Non-nil even when the split target was authorized with no registry.
+	splitRegistry       *string
 	NodeID              uint
 	Object              TargetObjectRef
 	MarkerBindingDigest string `json:"-"`
@@ -195,7 +202,7 @@ func NewResultLifecycleService(dependencies ResultLifecycleDependencies) (*Resul
 	if dependencies.NewID == nil {
 		dependencies.NewID = backupasset.NewOpaqueID
 	}
-	return &ResultLifecycleService{
+	service := &ResultLifecycleService{
 		db: dependencies.DB, now: dependencies.Now, audit: dependencies.Audit,
 		workspaceKeys:       dependencies.WorkspaceKeys,
 		defaultPlaintextTTL: dependencies.DefaultPlaintextTTL, retainHardCap: dependencies.RetainHardCap,
@@ -203,7 +210,15 @@ func NewResultLifecycleService(dependencies ResultLifecycleDependencies) (*Resul
 		target:          dependencies.Target,
 		cleanupLeaseTTL: dependencies.CleanupLeaseTTL,
 		newID:           dependencies.NewID,
-	}, nil
+	}
+	if target, ok := dependencies.Target.(*recoverySFTPTarget); ok {
+		port, err := NewProductionGuidedDelivery(target)
+		if err != nil {
+			return nil, err
+		}
+		service.splitCleanup = port.(*guidedTransport).splitWorkspace
+	}
+	return service, nil
 }
 
 // RecoverySealedResultCursor is an opaque, process-local position in one bounded
@@ -1057,8 +1072,10 @@ func (service *ResultLifecycleService) ListScheduledCleanupCandidates(
 	var rows []scheduledCleanupRow
 	resultSetTable := (model.BackupAssetRecoveryResultSet{}).TableName()
 	jobTable := (model.BackupAssetRecoveryJob{}).TableName()
+	planTable := (model.BackupAssetRecoveryPlan{}).TableName()
 	nodeLeaseTable := (model.BackupAssetRecoveryNodeLease{}).TableName()
 	taskRunTable := service.db.NamingStrategy.TableName("TaskRun")
+	taskRunSourceTable := service.db.NamingStrategy.TableName("TaskRunSourceNode")
 	query := fmt.Sprintf(`
 		SELECT candidate.kind, candidate.id
 		FROM (
@@ -1068,9 +1085,11 @@ func (service *ResultLifecycleService) ListScheduledCleanupCandidates(
 					WHEN result_set.cleanup_lease_expires_at IS NOT NULL THEN result_set.cleanup_lease_expires_at
 					ELSE result_set.updated_at
 				END AS scheduled_at,
-				job.target_node_id AS target_node_id
+				job.target_node_id AS target_node_id,
+				COALESCE(plan.database_target_node_id, 0) AS database_target_node_id
 				FROM %s AS result_set
 				JOIN %s AS job ON job.id = result_set.job_id
+				LEFT JOIN %s AS plan ON plan.id = job.plan_id
 				WHERE length(result_set.id) = 32 AND lower(result_set.id) = result_set.id
 					AND length(result_set.job_id) = 32 AND lower(result_set.job_id) = result_set.job_id
 					AND job.target_node_id > 0 AND job.target_mode = ?
@@ -1102,12 +1121,15 @@ func (service *ResultLifecycleService) ListScheduledCleanupCandidates(
 					WHEN job.workspace_cleanup_lease_expires_at IS NOT NULL THEN job.workspace_cleanup_lease_expires_at
 					ELSE job.updated_at
 				END AS scheduled_at,
-				job.target_node_id AS target_node_id
+				job.target_node_id AS target_node_id,
+				COALESCE(plan.database_target_node_id, 0) AS database_target_node_id
 			FROM %s AS job
+			LEFT JOIN %s AS plan ON plan.id = job.plan_id
 				WHERE length(job.id) = 32 AND lower(job.id) = job.id
 					AND job.target_node_id > 0 AND job.target_mode = ?
 					AND job.state IN ? AND job.workspace_phase = ?
-					AND (job.workspace_cleanup_owner <> '' OR job.workspace_cleanup_retry_at IS NULL OR job.workspace_cleanup_retry_at <= ?)
+					AND (job.workspace_cleanup_owner <> '' OR job.workspace_cleanup_retry_at <= ?
+						OR (job.workspace_cleanup_retry_at IS NULL AND job.workspace_cleanup_reason <> 'workspace_missing'))
 					AND job.encrypted_workspace_relative_locator <> ''
 					AND length(job.workspace_binding_digest) = 64
 					AND length(job.workspace_marker_binding_digest) = 64
@@ -1142,19 +1164,22 @@ func (service *ResultLifecycleService) ListScheduledCleanupCandidates(
 		) AS candidate
 		WHERE NOT EXISTS (
 			SELECT 1 FROM %s AS node_lease
-			WHERE node_lease.node_id = candidate.target_node_id
-				AND node_lease.state = 'active' AND node_lease.lease_expires_at > ?
+			WHERE node_lease.state = 'active' AND node_lease.lease_expires_at > ?
+				AND ((node_lease.node_id > 0 AND node_lease.node_id IN (candidate.target_node_id, candidate.database_target_node_id))
+					OR (node_lease.database_node_id > 0 AND node_lease.database_node_id IN (candidate.target_node_id, candidate.database_target_node_id)))
 		)
 		AND NOT EXISTS (
 			SELECT 1 FROM %s AS task_run
-			WHERE task_run.node_id_snapshot = candidate.target_node_id
-				AND task_run.node_id_snapshot > 0
-				AND task_run.status IN ('pending', 'running', 'retrying')
+			WHERE task_run.status IN ('pending', 'running', 'retrying')
+				AND ((task_run.node_id_snapshot > 0 AND task_run.node_id_snapshot IN (candidate.target_node_id, candidate.database_target_node_id))
+					OR EXISTS (SELECT 1 FROM %s AS source_node
+						WHERE source_node.run_id = task_run.id AND source_node.pause_writers = ?
+							AND source_node.node_id > 0 AND source_node.node_id IN (candidate.target_node_id, candidate.database_target_node_id)))
 		)
 		ORDER BY candidate.scheduled_at ASC, candidate.kind ASC, candidate.id ASC
 		LIMIT ?`,
-		ScheduledCleanupResultSet, resultSetTable, jobTable,
-		ScheduledCleanupWorkspace, jobTable, nodeLeaseTable, taskRunTable,
+		ScheduledCleanupResultSet, resultSetTable, jobTable, planTable,
+		ScheduledCleanupWorkspace, jobTable, planTable, nodeLeaseTable, taskRunTable, taskRunSourceTable,
 	)
 	nonterminalCleanupPhases := []string{
 		string(CleanupPhaseClaimed), string(CleanupPhaseRevoked), string(CleanupPhaseDrained),
@@ -1172,7 +1197,7 @@ func (service *ResultLifecycleService) ListScheduledCleanupCandidates(
 			string(JobStateFailed), string(JobStateCanceled),
 		}, string(WorkspacePhaseCleanupDue), now, string(CleanupPhaseClaimed),
 		nonterminalCleanupPhases, nonterminalCleanupPhases, now,
-		now, limit,
+		now, true, limit,
 	).Scan(&rows).Error; err != nil {
 		return nil, err
 	}
@@ -1243,7 +1268,7 @@ func (service *ResultLifecycleService) claimCleanup(
 			return ErrRecoveryResultCleanupConflict
 		}
 		nodeLease, err := service.createRecoveryCleanupNodeLeaseTx(
-			ctx, tx, job.ID, job.TargetNodeID, request.WorkerID, nodeLeaseID, now,
+			ctx, tx, job, request.WorkerID, nodeLeaseID, now,
 		)
 		if err != nil {
 			return err
@@ -1389,7 +1414,7 @@ func (service *ResultLifecycleService) ClaimWorkspaceCleanup(
 		}
 
 		nodeLease, err := service.createRecoveryCleanupNodeLeaseTx(
-			ctx, tx, job.ID, job.TargetNodeID, request.WorkerID, nodeLeaseID, now,
+			ctx, tx, job, request.WorkerID, nodeLeaseID, now,
 		)
 		if err != nil {
 			return err
@@ -1463,7 +1488,8 @@ func (service *ResultLifecycleService) ClaimWorkspaceCleanup(
 
 		claim = RecoveryWorkspaceCleanupClaim{
 			JobID: job.ID, WorkerID: request.WorkerID,
-			CleanupFence: nextCleanupFence, CleanupAttempt: nextCleanupAttempt,
+			recheckingMissing: job.WorkspaceCleanupOwner == "" && job.WorkspaceCleanupReason == "workspace_missing" && job.WorkspaceCleanupRetryAt != nil,
+			CleanupFence:      nextCleanupFence, CleanupAttempt: nextCleanupAttempt,
 			NodeLeaseID: nodeLease.ID, NodeFence: nodeLease.Fence,
 			LeaseExpiresAt: nodeLease.LeaseExpiresAt, Phase: nextPhase,
 		}
@@ -1919,6 +1945,13 @@ func (service *ResultLifecycleService) AdvanceRecoveryWorkspaceCleanup(
 		if now.IsZero() {
 			return RecoveryCleanupProgress{}, ErrInvalidResultLifecycle
 		}
+		if err := service.confirmSplitCleanup(ctx, renewed); err != nil {
+			if releaseErr := service.releaseRecoveryWorkspaceCleanupFailure(ctx, renewed, CleanupPhaseDeleted, err); releaseErr != nil {
+				return RecoveryCleanupProgress{}, normalizeRecoveryCleanupAdvanceError(releaseErr)
+			}
+			return RecoveryCleanupProgress{}, normalizeRecoveryCleanupTargetError(err)
+		}
+		now = service.now().UTC()
 		if err := service.finalizeRecoveryWorkspaceCleanup(ctx, renewed, nodeID, binding, validation, now); err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return RecoveryCleanupProgress{}, ctxErr
@@ -2246,7 +2279,7 @@ func (service *ResultLifecycleService) issueRecoveryResultCleanupRemovalPermit(
 		MarkerBindingDigest: binding.MarkerBindingDigest, UseLatchID: RecoverySchemaUseLatchID,
 		MarkerCreatorID: binding.MarkerCreatorID, MarkerCreatorFence: binding.MarkerCreatorFence,
 		ExpiresAt: claim.LeaseExpiresAt,
-	}, service.validateLiveCleanupPermit, binding.SessionBinding)
+	}, service.cleanupLiveValidator(binding.splitRegistry), binding.SessionBinding)
 	request := RemoveOwnedJobDirRequest{Object: binding.Object, MarkerBindingDigest: binding.MarkerBindingDigest}
 	if permit.ValidateAt(service.now().UTC()) != nil || permit.proof == nil || permit.proof.validateLive == nil {
 		return TargetCleanupPermit{}, RemoveOwnedJobDirRequest{}, ErrRecoveryResultCleanupConflict
@@ -2269,7 +2302,7 @@ func (service *ResultLifecycleService) issueRecoveryWorkspaceCleanupRemovalPermi
 		MarkerBindingDigest: binding.MarkerBindingDigest, UseLatchID: RecoverySchemaUseLatchID,
 		MarkerCreatorID: binding.MarkerCreatorID, MarkerCreatorFence: binding.MarkerCreatorFence,
 		ExpiresAt: claim.LeaseExpiresAt,
-	}, service.validateLiveCleanupPermit, binding.SessionBinding)
+	}, service.cleanupLiveValidator(binding.splitRegistry), binding.SessionBinding)
 	request := RemoveOwnedJobDirRequest{Object: binding.Object, MarkerBindingDigest: binding.MarkerBindingDigest}
 	if permit.ValidateAt(service.now().UTC()) != nil || permit.proof == nil || permit.proof.validateLive == nil {
 		return TargetCleanupPermit{}, RemoveOwnedJobDirRequest{}, ErrRecoveryResultCleanupConflict
@@ -2461,6 +2494,9 @@ func (service *ResultLifecycleService) finalizeRecoveryWorkspaceCleanup(
 		if resultSetCount != 0 {
 			return ErrRecoveryResultCleanupConflict
 		}
+		if err := splitCleanupConfirmedTx(ctx, tx, job, nodeLease); err != nil {
+			return err
+		}
 		closingBinding, err := loadRecoveryCleanupTargetBindingTx(ctx, tx, job, false)
 		if err != nil {
 			return err
@@ -2501,9 +2537,16 @@ func (service *ResultLifecycleService) finalizeRecoveryWorkspaceCleanup(
 	})
 }
 
+func (service *ResultLifecycleService) cleanupLiveValidator(frozen *string) targetCleanupLiveValidator {
+	return func(ctx context.Context, permit TargetCleanupPermit) error {
+		return service.validateLiveCleanupPermit(ctx, permit, frozen)
+	}
+}
+
 func (service *ResultLifecycleService) validateLiveCleanupPermit(
 	ctx context.Context,
 	permit TargetCleanupPermit,
+	frozen *string,
 ) error {
 	ctx = nonNilRecoveryContext(ctx)
 	if err := ctx.Err(); err != nil {
@@ -2531,7 +2574,7 @@ func (service *ResultLifecycleService) validateLiveCleanupPermit(
 			if !currentPublishedRecoveryCleanupJob(job) {
 				return ErrRecoveryResultCleanupConflict
 			}
-			binding, err = loadRecoveryCleanupTargetBindingTx(ctx, tx, job, true)
+			binding, err = loadCleanupBindingWithRegistryTx(ctx, tx, job, true, frozen)
 			if err != nil {
 				return ErrRecoveryResultCleanupConflict
 			}
@@ -2564,7 +2607,7 @@ func (service *ResultLifecycleService) validateLiveCleanupPermit(
 			) {
 				return ErrRecoveryResultCleanupConflict
 			}
-			binding, err = loadRecoveryCleanupTargetBindingTx(ctx, tx, job, false)
+			binding, err = loadCleanupBindingWithRegistryTx(ctx, tx, job, false, frozen)
 			if err != nil {
 				return ErrRecoveryResultCleanupConflict
 			}
@@ -2746,6 +2789,11 @@ func (service *ResultLifecycleService) releaseRecoveryWorkspaceCleanupFailure(
 		}
 
 		reason := workspaceCleanupReason(cause)
+		var retryAt *time.Time
+		if expectedPhase != CleanupPhaseDrained || !claim.recheckingMissing || reason != "workspace_missing" || !emptyRecoveryMarkerValidation(job) {
+			next := now.Add(workspaceRetryDelay(reason, claim.CleanupAttempt))
+			retryAt = &next
+		}
 		updated := tx.WithContext(failureCtx).Model(&model.BackupAssetRecoveryJob{}).
 			Where(`id = ? AND state = ? AND target_mode = ? AND target_node_id = ?
 				AND workspace_phase = ? AND workspace_cleanup_phase = ?
@@ -2761,7 +2809,7 @@ func (service *ResultLifecycleService) releaseRecoveryWorkspaceCleanupFailure(
 				"workspace_phase":            string(WorkspacePhaseCleanupDue),
 				"workspace_cleanup_phase":    string(expectedPhase),
 				"workspace_cleanup_reason":   reason,
-				"workspace_cleanup_retry_at": now.Add(workspaceRetryDelay(reason, claim.CleanupAttempt)),
+				"workspace_cleanup_retry_at": retryAt,
 				"workspace_cleanup_owner":    "", "workspace_cleanup_lease_expires_at": nil,
 				"workspace_cleanup_node_lease_id": nil, "workspace_cleanup_node_fence": uint64(0),
 				"updated_at": now,
@@ -2930,6 +2978,10 @@ func loadRecoveryCleanupTargetBindingTx(
 	job model.BackupAssetRecoveryJob,
 	requireMarkerValidation bool,
 ) (recoveryCleanupTargetBinding, error) {
+	return loadCleanupBindingWithRegistryTx(ctx, tx, job, requireMarkerValidation, nil)
+}
+
+func loadCleanupBindingWithRegistryTx(ctx context.Context, tx *gorm.DB, job model.BackupAssetRecoveryJob, requireMarkerValidation bool, frozen *string) (recoveryCleanupTargetBinding, error) {
 	if tx == nil || !validOpaqueID(job.ID) || !validOpaqueID(job.PlanID) {
 		return recoveryCleanupTargetBinding{}, ErrRecoveryResultCleanupValidationFailed
 	}
@@ -2954,6 +3006,23 @@ func loadRecoveryCleanupTargetBindingTx(
 	}
 	sessionBinding, err := newRecoveryTargetSessionBindingTx(ctx, tx, plan)
 	if err != nil {
+		return recoveryCleanupTargetBinding{}, ErrRecoveryResultCleanupValidationFailed
+	}
+	if plan.DatabaseTargetNodeID != 0 {
+		// Reuse only the immutable digest across unlink permits, never the
+		// mutable registry decision or the lease. This also avoids decoding
+		// the entire allocation once per entry in a large workspace.
+		if frozen == nil {
+			registry, err := splitCleanupXRegistryTx(tx, plan)
+			if err != nil {
+				return recoveryCleanupTargetBinding{}, ErrRecoveryResultCleanupValidationFailed
+			}
+			frozen = &registry
+		}
+		if lockRecoveryTargetRootAuthorityNode(ctx, tx, plan.TargetNodeID) != nil || checkSplitCleanupXRegistryTx(ctx, tx, plan, *frozen) != nil {
+			return recoveryCleanupTargetBinding{}, ErrRecoveryResultCleanupValidationFailed
+		}
+	} else if frozen != nil {
 		return recoveryCleanupTargetBinding{}, ErrRecoveryResultCleanupValidationFailed
 	}
 
@@ -2985,6 +3054,7 @@ func loadRecoveryCleanupTargetBindingTx(
 	}
 	return recoveryCleanupTargetBinding{
 		NodeID: job.TargetNodeID, Object: object,
+		splitRegistry:       frozen,
 		MarkerBindingDigest: job.WorkspaceMarkerBindingDigest,
 		MarkerCreatorID:     job.WorkspaceOwner, MarkerCreatorFence: job.WorkspaceFence,
 		RootRevision: plan.RootRevision, SessionBinding: sessionBinding,
@@ -3274,6 +3344,20 @@ func lockRecoveryCleanupNodeLeaseTx(
 	if loaded.RowsAffected != 1 {
 		return model.BackupAssetRecoveryNodeLease{}, ErrRecoveryResultCleanupConflict
 	}
+	var job model.BackupAssetRecoveryJob
+	loaded = tx.WithContext(ctx).Where("id = ?", jobID).Limit(1).Find(&job)
+	if loaded.Error != nil {
+		return model.BackupAssetRecoveryNodeLease{}, loaded.Error
+	}
+	if loaded.RowsAffected != 1 {
+		return model.BackupAssetRecoveryNodeLease{}, ErrRecoveryResultCleanupConflict
+	}
+	if _, err := recoveryLeasePlanTx(ctx, tx, job, nodeLease); err != nil {
+		if errors.Is(err, ErrRecoveryWorkerFenceLost) {
+			return model.BackupAssetRecoveryNodeLease{}, ErrRecoveryResultCleanupConflict
+		}
+		return model.BackupAssetRecoveryNodeLease{}, err
+	}
 	return nodeLease, nil
 }
 
@@ -3367,19 +3451,43 @@ func nonNilRecoveryContext(ctx context.Context) context.Context {
 func (service *ResultLifecycleService) createRecoveryCleanupNodeLeaseTx(
 	ctx context.Context,
 	tx *gorm.DB,
-	jobID string,
-	nodeID uint,
+	job model.BackupAssetRecoveryJob,
 	workerID string,
 	nodeLeaseID string,
 	now time.Time,
 ) (model.BackupAssetRecoveryNodeLease, error) {
-	if err := service.nodeAdmission.AdmitRecoveryTx(ctx, tx, nodeID); err != nil {
+	var plan model.BackupAssetRecoveryPlan
+	loaded := tx.WithContext(ctx).Select("id", "target_node_id", "database_target_node_id").
+		Where("id = ?", job.PlanID).Limit(1).Find(&plan)
+	if loaded.Error != nil {
+		return model.BackupAssetRecoveryNodeLease{}, loaded.Error
+	}
+	if loaded.RowsAffected != 1 || plan.TargetNodeID != job.TargetNodeID ||
+		(plan.DatabaseTargetNodeID != 0 && plan.DatabaseTargetNodeID == plan.TargetNodeID) {
+		return model.BackupAssetRecoveryNodeLease{}, ErrRecoveryResultCleanupConflict
+	}
+	var err error
+	if plan.DatabaseTargetNodeID != 0 {
+		loaded = tx.WithContext(ctx).Where("id = ?", job.PlanID).Limit(1).Find(&plan)
+		if loaded.Error != nil {
+			return model.BackupAssetRecoveryNodeLease{}, loaded.Error
+		}
+		if loaded.RowsAffected != 1 || plan.TargetNodeID != job.TargetNodeID ||
+			plan.DatabaseTargetNodeID == 0 || plan.DatabaseTargetNodeID == plan.TargetNodeID {
+			return model.BackupAssetRecoveryNodeLease{}, ErrRecoveryResultCleanupConflict
+		}
+		err = service.admitCleanupNodesTx(ctx, tx, plan)
+	} else {
+		err = service.nodeAdmission.AdmitRecoveryTx(ctx, tx, job.TargetNodeID)
+	}
+	if err != nil {
 		if errors.Is(err, task.ErrNodeWriteConflict) {
 			return model.BackupAssetRecoveryNodeLease{}, ErrRecoveryResultCleanupBusy
 		}
 		return model.BackupAssetRecoveryNodeLease{}, err
 	}
 
+	nodeID := job.TargetNodeID
 	var maxFence int64
 	if err := tx.WithContext(ctx).Model(&model.BackupAssetRecoveryNodeLease{}).
 		Where("node_id = ?", nodeID).Select("COALESCE(MAX(fence), 0)").
@@ -3399,7 +3507,8 @@ func (service *ResultLifecycleService) createRecoveryCleanupNodeLeaseTx(
 		return model.BackupAssetRecoveryNodeLease{}, ErrRecoveryResultCleanupConflict
 	}
 	nodeLease := model.BackupAssetRecoveryNodeLease{
-		ID: nodeLeaseID, NodeID: nodeID, HolderKind: "recovery_cleanup", JobID: jobID,
+		ID: nodeLeaseID, NodeID: nodeID, DatabaseNodeID: plan.DatabaseTargetNodeID,
+		HolderKind: "recovery_cleanup", JobID: job.ID,
 		OwnerID: workerID, Fence: uint64(maxFence + 1), State: "active", LeaseExpiresAt: leaseExpiresAt,
 		CreatedAt: now, UpdatedAt: now,
 	}
@@ -3443,8 +3552,13 @@ func validRecoveryResultCleanupCandidate(resultSet model.BackupAssetRecoveryResu
 }
 
 func validRecoveryWorkspaceCleanupCandidate(job model.BackupAssetRecoveryJob, now time.Time) bool {
-	if job.WorkspaceCleanupOwner == "" && job.WorkspaceCleanupRetryAt != nil && job.WorkspaceCleanupRetryAt.After(now) {
-		return false
+	if job.WorkspaceCleanupOwner == "" {
+		if job.WorkspaceCleanupRetryAt != nil && job.WorkspaceCleanupRetryAt.After(now) {
+			return false
+		}
+		if workspaceRecheckStopped(job.WorkspaceCleanupReason, job.WorkspaceCleanupRetryAt) {
+			return false
+		}
 	}
 	if !validOpaqueID(job.ID) || now.IsZero() || job.TargetNodeID == 0 ||
 		TargetMode(job.TargetMode) != TargetModeIsolated ||

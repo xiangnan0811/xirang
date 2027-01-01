@@ -60,6 +60,8 @@ type WorkDescriptorV1 struct {
 	CatalogGenerationID        string                `json:"catalog_generation_id"`
 	SourceFingerprint          string                `json:"source_fingerprint"`
 	EntryFingerprint           string                `json:"entry_fingerprint"`
+	FinalSHA256V1              string                `json:"final_sha256_v1,omitempty"`
+	FinalSizeV1                int64                 `json:"final_size_v1,omitempty"`
 	ProviderCapabilityRevision int64                 `json:"provider_capability_revision"`
 	Capability                 string                `json:"capability"`
 	CapabilitySchema           string                `json:"capability_schema"`
@@ -88,6 +90,9 @@ func ValidateWorkDescriptorV1(value WorkDescriptorV1) error {
 	}
 	if len(value.EntryFingerprint) > 128 {
 		return fmt.Errorf("%w: invalid entry_fingerprint", ErrInvalidContract)
+	}
+	if err := validateFinalScanDescriptor(value, false); err != nil {
+		return err
 	}
 	return ValidateCanonicalParametersV1(value.Parameters)
 }

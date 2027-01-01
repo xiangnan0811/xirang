@@ -26,7 +26,9 @@ const (
 )
 
 type BackupConfidenceHandler struct {
-	db *gorm.DB
+	db                *gorm.DB
+	hiddenTasks       []uint
+	hiddenTasksLoaded bool
 }
 
 func NewBackupConfidenceHandler(db *gorm.DB) *BackupConfidenceHandler {
@@ -209,6 +211,20 @@ func (h *BackupConfidenceHandler) loadPolicyContext(c *gin.Context, policy model
 	} else {
 		taskQuery = taskQuery.Where("1 = 0")
 	}
+	if needFilter {
+		condition, args := model.TaskSourceOwnership("tasks.id", "", middleware.CurrentUserID(c))
+		taskQuery = taskQuery.Where(condition, args...)
+		if !h.hiddenTasksLoaded {
+			h.hiddenTasks, err = model.TaskIDsWithUnownedSources(h.db.WithContext(c.Request.Context()), ownedIDs)
+			if err != nil {
+				return ctx, err
+			}
+			h.hiddenTasksLoaded = true
+		}
+		if len(h.hiddenTasks) > 0 {
+			taskQuery = taskQuery.Where("tasks.id NOT IN ?", h.hiddenTasks)
+		}
+	}
 	if err := taskQuery.Find(&tasks).Error; err != nil {
 		return ctx, err
 	}
@@ -272,7 +288,8 @@ func (h *BackupConfidenceHandler) loadPolicyContext(c *gin.Context, policy model
 				repositories[row.ID] = row
 			}
 		}
-		runs, err := confidenceRelevantRuns(c.Request.Context(), h.db, taskIDs, ownedIDs, needFilter, fingerprints)
+		userID := middleware.CurrentUserID(c)
+		runs, err := confidenceRelevantRuns(c.Request.Context(), h.db, taskIDs, ownedIDs, needFilter, userID, fingerprints)
 		if err != nil {
 			return ctx, err
 		}
@@ -281,7 +298,7 @@ func (h *BackupConfidenceHandler) loadPolicyContext(c *gin.Context, policy model
 			return ctx, err
 		}
 		if !needFilter || len(ownedIDs) > 0 {
-			drills, obsoleteDrills, err = confidenceVisibleDrills(c.Request.Context(), h.db, policy.ID, taskIDs, ownedIDs, needFilter, taskByID, fingerprints)
+			drills, obsoleteDrills, err = confidenceVisibleDrills(c.Request.Context(), h.db, policy.ID, taskIDs, ownedIDs, needFilter, userID, taskByID, fingerprints)
 			if err != nil {
 				return ctx, err
 			}
@@ -311,7 +328,7 @@ func (h *BackupConfidenceHandler) loadPolicyContext(c *gin.Context, policy model
 				}
 			}
 		}
-		resolver := confidenceFactResolver{db: h.db, tasks: taskByID, fingerprints: fingerprints, resourceKeys: taskResourceKeys,
+		resolver := confidenceFactResolver{db: h.db, tasks: taskByID, fingerprints: fingerprints, resourceKeys: taskResourceKeys, needFilter: needFilter, userID: userID,
 			links: linksByTask, repairs: repairByTask, runs: visibleRuns, writers: writers, resourceWriters: resourceWriters,
 			repositories: repositories, bindings: make(map[uint]repositorypkg.ConfidenceManagedRsyncBinding),
 			bindingLoaded: make(map[uint]bool), bindingValid: make(map[uint]bool)}
@@ -324,7 +341,7 @@ func (h *BackupConfidenceHandler) loadPolicyContext(c *gin.Context, policy model
 			return ctx, err
 		}
 		assignConfidenceCompletions(&ctx, latestByTask)
-		ctx.FallbackRuns, err = confidenceFallbackRuns(c.Request.Context(), h.db, taskIDs, fingerprints)
+		ctx.FallbackRuns, err = confidenceFallbackRuns(c.Request.Context(), h.db, taskIDs, fingerprints, needFilter, userID)
 		if err != nil {
 			return ctx, err
 		}
@@ -432,7 +449,7 @@ func (h *BackupConfidenceHandler) loadPolicyContext(c *gin.Context, policy model
 		}
 		if len(projectionIDs) > 0 {
 			var rows []taskReadRow
-			query := taskReadQuery(h.db.WithContext(c.Request.Context()), true).Where("tasks.id IN ?", projectionIDs)
+			query := taskReadQuery(h.db.WithContext(c.Request.Context()), true, needFilter, middleware.CurrentUserID(c)).Where("tasks.id IN ?", projectionIDs)
 			if err := query.Find(&rows).Error; err != nil {
 				return ctx, err
 			}
@@ -524,6 +541,11 @@ func (h *BackupConfidenceHandler) loadOpenAlerts(c *gin.Context, policy model.Po
 	query := h.db.WithContext(c.Request.Context()).Model(&model.Alert{}).Where("status != ? AND node_id IN ?", "resolved", targetNodeIDs)
 	if middleware.CurrentRole(c) == "operator" {
 		query = middleware.DrillAlertVisibility(query, "alerts", middleware.CurrentUserID(c))
+		query = alertTaskVisibility(query, middleware.CurrentUserID(c))
+		condition, args := model.TaskSourceOwnership("source_evidence.task_id", "source_evidence.source_task_run_id", middleware.CurrentUserID(c))
+		query = query.Where(`NOT EXISTS (SELECT 1 FROM restore_drill_evidences AS source_evidence
+			WHERE source_evidence.task_run_id = alerts.task_run_id AND source_evidence.source_task_run_id IS NOT NULL
+			AND NOT (`+condition+`))`, args...)
 		ownedIDs, _, err := ownershipNodeFilter(c, h.db)
 		if err != nil {
 			return nil, nil, nil, err
@@ -531,6 +553,11 @@ func (h *BackupConfidenceHandler) loadOpenAlerts(c *gin.Context, policy model.Po
 		query = query.Where(`NOT EXISTS (SELECT 1 FROM restore_drill_evidences AS source_evidence
 			WHERE source_evidence.task_run_id = alerts.task_run_id AND source_evidence.source_task_run_id IS NOT NULL
 			AND source_evidence.source_task_run_id NOT IN (SELECT id FROM task_runs WHERE node_id_snapshot IN ?))`, ownedIDs)
+		if len(taskIDs) == 0 {
+			query = query.Where("alerts.task_id IS NULL")
+		} else {
+			query = query.Where("(alerts.task_id IS NULL OR alerts.task_id IN ?)", taskIDs)
+		}
 	}
 	if len(taskIDs) > 0 {
 		query = query.Where("task_id IN ? OR policy_name = ? OR error_code = ?", taskIDs, policy.Name, fmt.Sprintf("XR-INTG-%d", policy.ID))

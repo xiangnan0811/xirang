@@ -115,6 +115,11 @@ func (coordinator *WorkerCoordinator) executeClaim(
 				}
 			}
 			if resultErr != nil && !errors.Is(resultErr, ErrGuidedSourceFinalizationRetry) {
+				if snapshot.guidedRequest.DatabaseNodeID != 0 && ctx.Err() == nil && !errors.Is(resultErr, ErrGuidedDeliveryUnknown) && !errors.Is(resultErr, ErrRecoveryWorkerFenceLost) {
+					if err := coordinator.cleanupSplitWorkspace(ctx, claim, snapshot.guidedRequest); err != nil && !errors.Is(err, ErrRecoveryWorkerFenceLost) {
+						resultErr = errors.Join(resultErr, err)
+					}
+				}
 				settleErr := coordinator.SettleGuidedExecutionFailure(ctx, claim)
 				if settleErr != nil && !errors.Is(settleErr, ErrRecoveryWorkerFenceLost) &&
 					!errors.Is(settleErr, errRecoveryWorkerClaimConflict) {
@@ -222,6 +227,17 @@ func (coordinator *WorkerCoordinator) executeClaim(
 			return publicOrdinaryExecutionError(err)
 		}
 	}
+	if snapshot.guided && snapshot.guidedRequest.DatabaseNodeID != 0 {
+		if !snapshot.composed {
+			return ErrRecoveryWorkerFenceLost
+		}
+		if err := coordinator.checkSplitBeforeWrite(ctx, claim, materialized); err != nil {
+			if snapshot.pristine {
+				return coordinator.failPristineExecution(ctx, claim, err)
+			}
+			return publicOrdinaryExecutionError(err)
+		}
+	}
 	itemIDs := materialized.snapshot.pendingJobItemIDs
 	if len(itemIDs) == 0 {
 		return ErrRecoveryWorkerFenceLost
@@ -268,8 +284,20 @@ func (coordinator *WorkerCoordinator) executeClaim(
 			return fmt.Errorf("attach ordinary source materialization: %w", err)
 		}
 	}
+	// Shadow ctx only for the item loop. Finalization, publication and the
+	// deferred settlement closures always use the outer, unscoped context.
+	fileCtx := ordinaryFileContext(ctx, source, snapshot, targetMode)
+	transfers, err := coordinator.prepareSplitTransfers(fileCtx, claim, source, materialized)
+	if err != nil {
+		if errors.Is(err, ErrGuidedDeliveryUnknown) {
+			return ErrGuidedDeliveryUnknown
+		}
+		return publicOrdinaryExecutionError(err)
+	}
+	transfers.resumeApplication(ctx, materialized)
 	currentRevision := first.job.TargetChainRevision
 	for index, itemID := range itemIDs {
+		ctx := fileCtx
 		if revalidateErr := source.Revalidate(ctx); revalidateErr != nil {
 			if _, projectionErr := coordinator.tryProjectCompletedOperationSourceFailure(
 				ctx, claim, currentRevision, reconciledOverwriteCheckpointID, revalidateErr,
@@ -298,7 +326,7 @@ func (coordinator *WorkerCoordinator) executeClaim(
 			}
 			execution = executions[0]
 		}
-		if snapshot.guided {
+		if snapshot.guided && transfers == nil {
 			guidedItem(ctx, snapshot.pendingExecutionPositions[index], execution.entry.ExpectedSize)
 		}
 		if execution.handoff.operation.Kind == RecoveryOperationDelete && deleteGrantSecret == "" &&
@@ -324,10 +352,17 @@ func (coordinator *WorkerCoordinator) executeClaim(
 			return fmt.Errorf("validate ordinary item %d permit: %w", index, ErrRecoveryWorkerFenceLost)
 		}
 
-		operationResult, operationErr := coordinator.executeOrdinaryOperation(
-			ctx, claim, source, execution, writePermit, basePermit, currentRevision, deleteGrantSecret,
-			declaredWriter, declaredTarget,
-		)
+		operationResult, writeApplication, operationErr := transfers.route(execution)
+		splitUpload := transfers != nil && writeApplication && execution.structural.Kind == ""
+		if splitUpload {
+			transfers.startFile(ctx, execution.entry.ExpectedSize)
+		}
+		if writeApplication {
+			operationResult, operationErr = coordinator.executeOrdinaryOperation(
+				ctx, claim, source, execution, writePermit, basePermit, currentRevision, deleteGrantSecret,
+				declaredWriter, declaredTarget,
+			)
+		}
 		postRevalidateErr := source.Revalidate(ctx)
 		sourceOutcome := classifySourceRevalidationOutcome(postRevalidateErr)
 		if operationResult.sourceStreamCloseErr != nil {
@@ -384,6 +419,9 @@ func (coordinator *WorkerCoordinator) executeClaim(
 		)
 		if err != nil {
 			return publicOrdinaryExecutionError(fmt.Errorf("project ordinary item %d: %w", index, err))
+		}
+		if splitUpload {
+			transfers.confirmFile(ctx, execution.entry.ExpectedSize)
 		}
 		if execution.handoff.operation.Kind == RecoveryOperationOverwrite &&
 			targetMode == TargetModeInPlace {
@@ -453,6 +491,16 @@ func publicPristineExecutionError(err error) error {
 	default:
 		return ErrRecoveryWorkerUnavailable
 	}
+}
+
+// Only the production pinned source can scope a matching committed revision.
+// Keep both per-item Revalidate calls, stream checks, and the independent
+// before/after authority observations. Unscoped sources retain their full read.
+func ordinaryFileContext(ctx context.Context, source provider.RsyncRestoreSource, snapshot ordinarySourceDeclarationSnapshot, mode TargetMode) context.Context {
+	if snapshot.guided && snapshot.composed && mode == TargetModeIsolated {
+		return provider.WithPinnedRecoveryObservation(ctx, source)
+	}
+	return ctx
 }
 
 func directIsolatedCreate(handoff interruptedOperationHandoff) bool {
@@ -551,7 +599,8 @@ func (coordinator *WorkerCoordinator) refreshOrdinaryMutationPermit(
 		if loaded.Error != nil {
 			return loaded.Error
 		}
-		if loaded.RowsAffected != 1 || !matchesCurrentRecoveryNodeFence(node, claim, job, now) {
+		if loaded.RowsAffected != 1 || !matchesCurrentRecoveryNodeFence(node, claim, job, now) ||
+			!matchesRecoveryLeasePlan(plan, job, node) {
 			return ErrRecoveryWorkerFenceLost
 		}
 
@@ -922,6 +971,7 @@ func classifyOrdinaryDeleteDisposition(err error) ordinaryDeleteDisposition {
 }
 
 type ordinaryOperationResult struct {
+	splitRetainedRevision string
 	observation           TargetVerifyObservation
 	writeResult           TargetWriteResult
 	observationReturned   bool
@@ -1031,6 +1081,7 @@ type ordinarySourceDeclarationSnapshot struct {
 }
 
 type ordinarySourceMaterializedEntry struct {
+	composed    *provider.RsyncComposedEntry
 	declaration ordinarySourceDeclaration
 	entry       provider.RestoreEntry
 	structural  TargetStructuralExpectation
@@ -1249,6 +1300,7 @@ func validRecoveryRequestClock(facts recoveryAuthorityTargetFacts, claim Recover
 		!validRecoveryJobBinding(facts.plan, facts.job, facts.preflight, facts.grant, now, false, facts.extended && now.Before(claim.AbsoluteDeadline)) ||
 		!matchesCurrentRecoverySourceFence(facts.source, claim.SourceFence, facts.plan.RecoveryPointID, now) ||
 		!matchesCurrentRecoveryNodeFence(facts.node, claim, facts.job, now) ||
+		!matchesRecoveryLeasePlan(facts.plan, facts.job, facts.node) ||
 		!matchesCurrentRecoveryAttemptFence(facts.attempt, claim, now) {
 		return false
 	}
@@ -1371,7 +1423,8 @@ func (coordinator *WorkerCoordinator) loadOrdinarySourceDeclarationSnapshotTx(
 		if loaded.Error != nil {
 			return loaded.Error
 		}
-		if loaded.RowsAffected != 1 || !matchesCurrentRecoveryNodeFence(nodeLease, claim, job, now) {
+		if loaded.RowsAffected != 1 || !matchesCurrentRecoveryNodeFence(nodeLease, claim, job, now) ||
+			!matchesRecoveryLeasePlan(plan, job, nodeLease) {
 			return ErrRecoveryWorkerFenceLost
 		}
 
@@ -2082,7 +2135,8 @@ func (coordinator *WorkerCoordinator) validateOrdinaryDeletePermitAt(
 	}
 	var node model.BackupAssetRecoveryNodeLease
 	loaded = db.Where("id = ?", claim.NodeLeaseID).Limit(1).Find(&node)
-	if loaded.Error != nil || loaded.RowsAffected != 1 || !matchesCurrentRecoveryNodeFence(node, claim, job, now) {
+	if loaded.Error != nil || loaded.RowsAffected != 1 || !matchesCurrentRecoveryNodeFence(node, claim, job, now) ||
+		!matchesRecoveryLeasePlan(plan, job, node) {
 		return ErrInvalidTargetPermit
 	}
 	var source model.RecoveryPointLease
@@ -2256,6 +2310,7 @@ func (fence ordinaryExecutionFence) validAt(claim RecoveryWorkerClaim, now time.
 		fence.source.AbsoluteDeadline.Equal(claim.AbsoluteDeadline) &&
 		matchesCurrentRecoverySourceFence(fence.source, claim.SourceFence, fence.plan.RecoveryPointID, now) &&
 		matchesCurrentRecoveryNodeFence(fence.node, claim, fence.job, now) &&
+		matchesRecoveryLeasePlan(fence.plan, fence.job, fence.node) &&
 		matchesCurrentRecoveryAttemptFence(fence.attempt, claim, now) && now.Before(claim.AbsoluteDeadline)
 }
 
@@ -2376,7 +2431,8 @@ func (coordinator *WorkerCoordinator) lockOrdinaryExecutionFenceTx(
 	if loaded.Error != nil {
 		return fence, loaded.Error
 	}
-	if loaded.RowsAffected != 1 || !matchesCurrentRecoveryNodeFence(fence.node, claim, fence.job, now) {
+	if loaded.RowsAffected != 1 || !matchesCurrentRecoveryNodeFence(fence.node, claim, fence.job, now) ||
+		!matchesRecoveryLeasePlan(fence.plan, fence.job, fence.node) {
 		return fence, ErrRecoveryWorkerFenceLost
 	}
 	loaded = tx.WithContext(ctx).Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).
@@ -2489,7 +2545,7 @@ func (coordinator *WorkerCoordinator) validateOverwriteFinalizePermitAt(
 	var node model.BackupAssetRecoveryNodeLease
 	loaded = db.Where("id = ?", claim.NodeLeaseID).Limit(1).Find(&node)
 	if loaded.Error != nil || loaded.RowsAffected != 1 ||
-		!matchesCurrentRecoveryNodeFence(node, claim, job, now) {
+		!matchesCurrentRecoveryNodeFence(node, claim, job, now) || !matchesRecoveryLeasePlan(plan, job, node) {
 		return ErrInvalidTargetPermit
 	}
 	var source model.RecoveryPointLease
@@ -2840,7 +2896,13 @@ func (coordinator *WorkerCoordinator) projectOrdinaryOperation(
 	if !sourceOutcome.Valid() {
 		return expectedRevision, ErrInvalidRecoveryWorker
 	}
-	if !result.observationReturned || result.observation.ValidateAgainst(handoff.expectation) != nil {
+	retained := result.splitRetainedRevision != ""
+	if retained {
+		if !handoff.composed || handoff.operation.Kind != RecoveryOperationCreate || TargetMode(handoff.job.TargetMode) != TargetModeIsolated ||
+			result.observationReturned || result.writeResultReturned || sourceOutcome != SourceRevalidationMatched {
+			return expectedRevision, ErrRecoveryWorkerFenceLost
+		}
+	} else if !result.observationReturned || result.observation.ValidateAgainst(handoff.expectation) != nil {
 		return expectedRevision, ErrRecoveryWorkerFenceLost
 	}
 	observedAuthority, err := coordinator.observeRecoveryAuthority(ctx, handoff.plan, handoff.preflight, claim, recoveryAuthorityVerifiedTargetIntent(handoff))
@@ -2859,7 +2921,7 @@ func (coordinator *WorkerCoordinator) projectOrdinaryOperation(
 		}
 		now = fence.now
 		observation := result.observation
-		if !result.observationReturned || observation.ValidateAgainst(handoff.expectation) != nil {
+		if !retained && (!result.observationReturned || observation.ValidateAgainst(handoff.expectation) != nil) {
 			return ErrRecoveryWorkerFenceLost
 		}
 		if handoff.operation.Kind == RecoveryOperationDelete {
@@ -2894,14 +2956,27 @@ func (coordinator *WorkerCoordinator) projectOrdinaryOperation(
 		case RecoveryOperationSkip:
 			outcome = "skipped"
 		case RecoveryOperationCreate, RecoveryOperationOverwrite:
-			bytesWritten = fence.item.ExpectedPostBytes
+			if retained {
+				// Verified only against the authenticated source. Neither target
+				// received this item, so no target bytes can be credited.
+				verifiedSize, verifiedDigest = fence.item.ExpectedPostBytes, fence.item.ExpectedPostIdentityDigest
+			} else {
+				bytesWritten = fence.item.ExpectedPostBytes
+			}
+		}
+		values := map[string]any{
+			"outcome": outcome, "bytes_written": bytesWritten, "verified_size": verifiedSize,
+			"verified_digest": verifiedDigest, "updated_at": now,
+		}
+		if retained {
+			if fence.plan.DatabaseTargetNodeID == 0 {
+				return ErrRecoveryWorkerFenceLost
+			}
+			values["source_only"] = true
 		}
 		updated := tx.WithContext(ctx).Model(&model.BackupAssetRecoveryJobItem{}).
 			Where("id = ? AND job_id = ? AND outcome = '' AND failure_category = ''", fence.item.ID, fence.job.ID).
-			Updates(map[string]any{
-				"outcome": outcome, "bytes_written": bytesWritten, "verified_size": verifiedSize,
-				"verified_digest": verifiedDigest, "updated_at": now,
-			})
+			Updates(values)
 		if updated.Error != nil {
 			return updated.Error
 		}
@@ -2911,14 +2986,18 @@ func (coordinator *WorkerCoordinator) projectOrdinaryOperation(
 
 		switch handoff.operation.Kind {
 		case RecoveryOperationCreate, RecoveryOperationOverwrite:
-			if fence.item.PlanItemID == nil || observation.Present == nil {
+			if fence.item.PlanItemID == nil || (!retained && observation.Present == nil) {
 				return ErrRecoveryWorkerFenceLost
+			}
+			revision := observation.ObservedRevision
+			if retained {
+				revision = result.splitRetainedRevision
 			}
 			advance := TargetChainAdvance{
 				PriorRevision: expectedRevision, OperationDigest: handoff.operationDigest,
 				PlanItemID: *fence.item.PlanItemID, SourceRevisionDigest: fence.job.SourceRevisionDigest,
 				AttemptID: claim.AttemptID, AttemptFence: claim.AttemptFence, NodeFence: claim.NodeFence,
-				VerifiedIdentity: observation.Present.IdentityDigest, TargetRevision: observation.ObservedRevision,
+				VerifiedIdentity: verifiedDigest, TargetRevision: revision,
 			}
 			nextRevision, err = advance.NextRevision()
 		case RecoveryOperationDelete:
@@ -3403,7 +3482,8 @@ func (coordinator *WorkerCoordinator) projectSourceRevalidationFailureTx(
 	if loaded.Error != nil {
 		return model.BackupAssetRecoveryEvidence{}, loaded.Error
 	}
-	if loaded.RowsAffected != 1 || !matchesCurrentRecoveryNodeFence(node, claim, job, now) {
+	if loaded.RowsAffected != 1 || !matchesCurrentRecoveryNodeFence(node, claim, job, now) ||
+		!matchesRecoveryLeasePlan(plan, job, node) {
 		return model.BackupAssetRecoveryEvidence{}, ErrRecoveryWorkerFenceLost
 	}
 

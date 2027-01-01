@@ -364,6 +364,7 @@ func (sink *ArtifactSink) CommitManifest(ctx context.Context, request CommitMani
 		return CommitManifestResult{}, errors.Join(ErrManifestPipelineChanged, err)
 	}
 	currentPolicy, err := sink.policy(ctx)
+	currentPolicy = descriptor.activeScanPolicy(currentPolicy)
 	if err != nil || currentPolicy != request.SecurityPolicyRevision || job.SecurityPolicyRevision != request.SecurityPolicyRevision {
 		return CommitManifestResult{}, ErrManifestPolicyChanged
 	}
@@ -486,6 +487,7 @@ func (sink *ArtifactSink) ReconcilePendingProjections(ctx context.Context, batch
 		if err != nil {
 			return recovered, ErrManifestPolicyChanged
 		}
+		currentPolicy = descriptor.activeScanPolicy(currentPolicy)
 		if currentPolicy != pending.job.SecurityPolicyRevision {
 			if revokeErr := sink.lifecycle.RevokeSet(ctx, pending.set.ID, DerivedRevokePolicyChanged); revokeErr != nil {
 				return recovered, errors.Join(ErrManifestPolicyChanged, revokeErr)
@@ -1426,7 +1428,8 @@ func validateCapabilityPayloads(
 		}
 	case capabilityspec.CapabilityMalwareScan:
 		var value capabilityspec.MalwareResult
-		if metadata(0, &value) != nil || value.Validate() != nil {
+		if metadata(0, &value) != nil || value.Validate() != nil ||
+			(descriptor.FinalSHA256V1 != "" && value.ScannedBytes != descriptor.FinalSizeV1) {
 			return ErrInvalidManifest
 		}
 	case capabilityspec.CapabilityMediaProbe:

@@ -30,6 +30,7 @@ import {
   composedSetupPhase,
   draftsToConfig,
   hasComposedErrors,
+  hasValidPauseTargets,
   POSTGRES_CREDENTIAL_TYPES,
   sameComposedDrafts,
   validateComposedSources,
@@ -55,7 +56,7 @@ import {
   type TaskDraft,
   type TaskDraftErrors,
 } from "@/components/task-create-dialog.draft";
-import { TaskObject } from "@/components/task-create-dialog.object";
+import { TaskObject, type TaskObjectChoice } from "@/components/task-create-dialog.object";
 import { TaskSchedule } from "@/components/task-create-dialog.schedule";
 import { TaskVersions } from "@/components/task-create-dialog.versions";
 
@@ -174,6 +175,7 @@ export function TaskEditorDialog({
   const [scheduleConflictNotice, setScheduleConflictNotice] = useState(false);
   const [scheduleSyncNotice, setScheduleSyncNotice] = useState(false);
   const [composedValidation, setComposedValidation] = useState<ComposedValidation | null>(null);
+  const [pauseReprobePending, setPauseReprobePending] = useState(false);
   const [credentialReload, setCredentialReload] = useState(0);
   const [credentialLoad, setCredentialLoad] = useState<{ key: string; list: AppCredential[] | null } | null>(null);
   const dialogSessionRef = useRef<{ open: boolean; taskId: number | null; seq: number }>({
@@ -218,6 +220,7 @@ export function TaskEditorDialog({
     setCronBuilderValid(true);
     setErrors({});
     setComposedValidation(null);
+    setPauseReprobePending(false);
     // A prefill belongs to the identity it was issued to; only a fresh opening may use it.
     setPendingNodeId(previousOpen !== open && open ? initialNodeId : null);
     setDockerPrefill(previousOpen !== open && open ? makeInitialDockerPrefill(open) : null);
@@ -279,6 +282,53 @@ export function TaskEditorDialog({
     () => (effectiveEditingTask ? taskRecordToDraft(effectiveEditingTask) : null),
     [effectiveEditingTask],
   );
+  const effectiveComposedValidation = useMemo<ComposedValidation | null>(() => {
+    if (!composedValidation) return null;
+    if (draft.backupObject === "database" || draft.composedSourcesVersion !== 2) {
+      return composedValidation;
+    }
+    const sourceById = new Map(draft.composedSources.map((source) => [source.id, source]));
+    let changed = false;
+    const nextSourceErrors: ComposedValidation["sourceErrors"] = { ...composedValidation.sourceErrors };
+    for (const [id, rowErrors] of Object.entries(nextSourceErrors)) {
+      if (!rowErrors.pauseTargets) continue;
+      const source = sourceById.get(id);
+      if (!source || source.kind !== "files" || !source.pauseWriters || hasValidPauseTargets(source)) {
+        changed = true;
+        const rest = { ...rowErrors };
+        delete rest.pauseTargets;
+        if (Object.keys(rest).length === 0) {
+          delete nextSourceErrors[id];
+        } else {
+          nextSourceErrors[id] = rest;
+        }
+      }
+    }
+    if (!changed) return composedValidation;
+    return composedValidation.listError === null && Object.keys(nextSourceErrors).length === 0
+      ? null
+      : { listError: composedValidation.listError, sourceErrors: nextSourceErrors };
+  }, [composedValidation, draft.backupObject, draft.composedSources, draft.composedSourcesVersion]);
+  if (effectiveComposedValidation !== composedValidation) {
+    setComposedValidation(effectiveComposedValidation);
+  }
+  const currentComposedVersion = draft.backupObject === "database" ? 1 : draft.composedSourcesVersion;
+  const savedComposedVersion = savedDraft
+    ? (savedDraft.backupObject === "database" ? 1 : savedDraft.composedSourcesVersion)
+    : null;
+  const composedSourcesChanged = savedDraft === null
+    || currentComposedVersion !== savedComposedVersion
+    || !sameComposedDrafts(draft.composedSources, savedDraft.composedSources, currentComposedVersion);
+  const hasMissingPauseTargets = executor === "composed"
+    && currentComposedVersion === 2
+    && composedSourcesEditable
+    && draft.composedSources.some(
+      (source) => source.kind === "files" && source.pauseWriters && !hasValidPauseTargets(source),
+    );
+  const pauseConfirmationPending = executor === "composed"
+    && currentComposedVersion === 2
+    && composedSourcesEditable
+    && (pauseReprobePending || (hasMissingPauseTargets && composedSourcesChanged));
   const dirty = useMemo(() => {
     if (!open) return false;
     const unchanged = savedDraft ?? emptyDraft;
@@ -365,12 +415,45 @@ export function TaskEditorDialog({
     });
   }, [updateDraft]);
 
-  const validateComposedDraft = (): BackupSourcesConfig | null => {
-    const sources = draftSources(draftRef.current);
+  const handleComposedVersionChange = useCallback((nextVersion: 1 | 2) => {
+    setComposedValidation(null);
+    setPauseReprobePending(false);
+    updateDraft((prev) => ({
+      ...prev,
+      composedSourcesVersion: nextVersion,
+      composedSources: nextVersion === 2
+        ? prev.composedSources.map((source) => (source.nodeId === "" ? { ...source, nodeId: prev.nodeId } : source))
+        : prev.composedSources,
+    }));
+  }, [updateDraft]);
+
+  const handleSelectObject = useCallback((choice: TaskObjectChoice) => {
+    setComposedValidation(null);
+    setPauseReprobePending(false);
+    if (choice === "application") {
+      updateDraft((prev) => ({
+        ...prev,
+        backupObject: "composed",
+        composedSourcesVersion: 2,
+        composedSources: prev.composedSources.map((source) => (source.nodeId === "" ? { ...source, nodeId: prev.nodeId } : source)),
+      }));
+      return;
+    }
+    if (choice === "composed") {
+      updateDraft((prev) => ({ ...prev, backupObject: "composed", composedSourcesVersion: 1 }));
+      return;
+    }
+    updateDraft((prev) => ({ ...prev, backupObject: choice }));
+  }, [updateDraft]);
+
+  const validateComposedDraft = (sourcesOverride?: ComposedSourceDraft[]): BackupSourcesConfig | null => {
+    const current = draftRef.current;
+    const sources = sourcesOverride ?? draftSources(current);
+    const version = current.backupObject === "database" ? 1 : current.composedSourcesVersion;
     // Without the full list, a saved credential cannot be called unsupported.
-    const validation = validateComposedSources(sources, loadedCredentials && selectableCredentials);
+    const validation = validateComposedSources(sources, loadedCredentials && selectableCredentials, version);
     setComposedValidation(validation);
-    return hasComposedErrors(validation) ? null : draftsToConfig(sources);
+    return hasComposedErrors(validation) ? null : draftsToConfig(sources, version);
   };
 
   const handleBuilderValidityChange = useCallback((isValid: boolean) => {
@@ -474,7 +557,7 @@ export function TaskEditorDialog({
   };
 
   const handleSave = async () => {
-    if (saveInFlightRef.current || saving || reloading || refreshingOptions || createRecovery || wholeService || (!isEditing && optionsUnavailable) || needsReload || conflict || archived || effectiveEditingTask?.archived) return;
+    if (saveInFlightRef.current || saving || reloading || refreshingOptions || createRecovery || wholeService || pauseConfirmationPending || (!isEditing && optionsUnavailable) || needsReload || conflict || archived || effectiveEditingTask?.archived) return;
     const sourceManaged = policyManagedSource(effectiveEditingTask, draftRef.current, policies) !== null;
     // A source typed while another method was selected must not override the policy's.
     const currentDraft = sourceManaged
@@ -510,7 +593,11 @@ export function TaskEditorDialog({
     const scheduleInvalid = mode === "scheduled" && !cronBuilderValid;
     let composedInvalid = false;
     if (method === "composed") {
-      const sourcesChanged = saved === null || !sameComposedDrafts(currentDraft.composedSources, saved.composedSources);
+      const currentVersion = currentDraft.backupObject === "database" ? 1 : currentDraft.composedSourcesVersion;
+      const savedVersion = saved ? (saved.backupObject === "database" ? 1 : saved.composedSourcesVersion) : null;
+      const sourcesChanged = saved === null
+        || currentVersion !== savedVersion
+        || !sameComposedDrafts(currentDraft.composedSources, saved.composedSources, currentVersion);
       if (!sourcesChanged) {
         setComposedValidation(null);
       } else if (!composedSourcesEditable) {
@@ -695,10 +782,19 @@ export function TaskEditorDialog({
         description={isEditing ? t("taskCreate.descEdit") : t("taskCreate.descCreate")}
         saving={formBusy}
         lockWhileSaving
-        submitDisabled={wholeService || needsReload || conflict || taskArchived || Boolean(createRecovery) || (!isEditing && optionsUnavailable)}
+        submitDisabled={wholeService || needsReload || conflict || taskArchived || Boolean(createRecovery) || pauseConfirmationPending || (!isEditing && optionsUnavailable)}
         onSubmit={handleSave}
         submitLabel={isEditing ? t("taskCreate.submitEdit") : t("taskCreate.submitCreate")}
         savingLabel={isEditing ? t("taskCreate.savingEdit") : t("taskCreate.savingCreate")}
+        extraFooter={pauseConfirmationPending ? (
+          <p
+            id="task-editor-pause-submit-hint"
+            role="status"
+            className="order-first basis-full text-xs leading-relaxed text-[hsl(var(--warning-text))] [overflow-wrap:anywhere] sm:text-right"
+          >
+            {t("composedSources.v2.pauseSubmitBlockedHint")}
+          </p>
+        ) : undefined}
       >
         <div ref={formRef} className="space-y-5">
           {createRecovery ? (
@@ -792,6 +888,7 @@ export function TaskEditorDialog({
             editingTask={effectiveEditingTask}
             isAdmin={isAdmin}
             saving={fieldsDisabled}
+            onSelectObject={handleSelectObject}
             onCreatePolicy={onCreatePolicy && isAdmin
               ? () => {
                 if (onlyWholeServiceSelected) {
@@ -825,12 +922,16 @@ export function TaskEditorDialog({
                 <TaskComposedSources
                   key={draft.backupObject === "database" ? draft.databaseKind : draft.backupObject}
                   single={draft.backupObject === "database"}
+                  version={draft.backupObject === "database" ? 1 : draft.composedSourcesVersion}
+                  versionLocked={effectiveEditingTask?.backupSources?.version === 2}
+                  onVersionChange={isEditing ? handleComposedVersionChange : undefined}
+                  nodes={nodes}
                   sources={draftSources(draft)}
                   setSources={setComposedSources}
                   disabled={fieldsDisabled}
                   readOnly={!canEditComposedSources}
                   unreadable={composedUnreadable}
-                  validation={composedValidation}
+                  validation={effectiveComposedValidation}
                   onValidate={validateComposedDraft}
                   nodeId={toNumberOrNull(draft.nodeId)}
                   token={authToken}
@@ -841,6 +942,7 @@ export function TaskEditorDialog({
                     credentialCreatedRef.current = false;
                     setCredentialSourceId(sourceId);
                   } : undefined}
+                  onPauseConfirmationPendingChange={setPauseReprobePending}
                 />
               ) : (
                 <TaskContent

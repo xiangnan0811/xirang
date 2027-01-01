@@ -249,6 +249,19 @@ func TestParseSandboxInvocationUsesClosedClamAVPolicy(t *testing.T) {
 	if invocation.Executable != "/usr/bin/clamscan" || !slices.Equal(invocation.Args, want) {
 		t.Fatalf("ClamAV invocation=%+v, want executable=/usr/bin/clamscan args=%q", invocation, want)
 	}
+	managed, err := parseSandboxInvocation([]string{"--executable-id=clamscan", "--arg-profile=clam_scan_v1", "--managed-image"}, environment)
+	want[4] = "--max-scansize=2147483648"
+	if err != nil || managed.Executable != invocation.Executable || !slices.Equal(managed.Args, want) {
+		t.Fatalf("managed image changed more than cumulative scan budget: %+v, %v", managed, err)
+	}
+	for _, invalid := range [][]string{
+		{"--executable-id=clamscan", "--arg-profile=clam_scan_v1", "--max-scansize=4096"},
+		{"--executable-id=ffprobe", "--arg-profile=media_probe_v1", "--managed-image"},
+	} {
+		if _, err := parseSandboxInvocation(invalid, environment); err == nil {
+			t.Fatal("accepted unsupported scanner options")
+		}
+	}
 }
 
 func TestPrepareLibreOfficeProfileSeedsOnlyValidatedBuildID(t *testing.T) {

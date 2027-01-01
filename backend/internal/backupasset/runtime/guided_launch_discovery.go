@@ -9,6 +9,7 @@ import (
 	"io"
 	"path"
 	"reflect"
+	"slices"
 	"strings"
 
 	"xirang/backend/internal/backupasset"
@@ -17,10 +18,12 @@ import (
 	"xirang/backend/internal/backupasset/provider"
 	"xirang/backend/internal/backupasset/recovery"
 	"xirang/backend/internal/backupasset/recoverylaunch"
+	"xirang/backend/internal/backupasset/recoverytarget"
+	"xirang/backend/internal/backupsource"
 )
 
 const (
-	guidedLaunchMaxManifestBytes = 1 << 20
+	guidedLaunchMaxManifestBytes = backupsource.MaxSealedConfigBytes
 	guidedLaunchMaxItems         = 10000 // Recovery's exact selection ceiling.
 )
 
@@ -28,19 +31,25 @@ const (
 // to launch. The private fields are for binding the later launch to this exact
 // project; neither they nor manifest contents belong in an API response.
 type GuidedRecoveryLaunchDetection struct {
-	Status          recoverylaunch.Status `json:"status"`
-	Method          string                `json:"method,omitempty"`
-	Reason          string                `json:"reason,omitempty"`
-	ManifestDigest  string                `json:"-"`
-	ProjectRoot     string                `json:"-"` // Point-relative; empty is the point root.
-	ManifestPath    string                `json:"-"` // Point-relative.
+	SplitPlan       *recoverylaunch.SplitPlan     `json:"-"`
+	SplitEntries    []provider.RsyncComposedEntry `json:"-"`
+	SplitClients    []recoverytarget.PGClient     `json:"-"`
+	Status          recoverylaunch.Status         `json:"status"`
+	Method          string                        `json:"method,omitempty"`
+	Reason          string                        `json:"reason,omitempty"`
+	ManifestDigest  string                        `json:"-"`
+	ProjectRoot     string                        `json:"-"` // Point-relative; empty is the point root.
+	ManifestPath    string                        `json:"-"` // Point-relative.
 	previewServices []guidedPreviewService
 }
 
 type guidedPreviewService struct {
-	name  string
-	image string
-	ports []recoverylaunch.PortBinding
+	imageID, platform           string
+	importedPG                  bool
+	containerName, databaseName string
+	name                        string
+	image                       string
+	ports                       []recoverylaunch.PortBinding
 }
 
 func (result GuidedRecoveryLaunchDetection) String() string {
@@ -150,12 +159,22 @@ func detectGuidedRecoveryLaunch(
 		return GuidedRecoveryLaunchDetection{}, err
 	}
 	if !point.ComposedSource {
-		// The non-composed isolated Recovery freezer does not preserve a complete
-		// directory inventory, so it cannot establish a Compose project.
-		if _, err := checkPoint(); err != nil {
+		// Ordinary points can establish a standalone legacy cluster export only.
+		result := GuidedRecoveryLaunchDetection{Status: recoverylaunch.Unsupported, Reason: "Automatic start cannot be verified for this recovery point; restore files only."}
+		if point.SourceProofStored && point.Semantics == backupasset.PointXirangManifest && point.ProducingNodeID > 0 {
+			result, err = detectGuidedLegacyCluster(ctx, deps, actor, session, repositoryID, pointID, generationID, entryIDs, point.ManifestDigest)
+			if err != nil {
+				return GuidedRecoveryLaunchDetection{}, err
+			}
+		}
+		current, err := checkPoint()
+		if err != nil {
 			return GuidedRecoveryLaunchDetection{}, err
 		}
-		return GuidedRecoveryLaunchDetection{Status: recoverylaunch.Unsupported, Reason: "Automatic start cannot be verified for this recovery point; restore files only."}, nil
+		if current.ComposedSource || current.ManifestDigest != point.ManifestDigest || current.EntryCount != point.EntryCount || current.SourceProofStored != point.SourceProofStored || current.Semantics != point.Semantics || current.ProducingNodeID != point.ProducingNodeID {
+			return GuidedRecoveryLaunchDetection{}, fmt.Errorf("%w: guided launch source changed", backupasset.ErrConflict)
+		}
+		return result, nil
 	}
 	request := recovery.SourceSelectionRequest{RepositoryID: repositoryID, RecoveryPointID: pointID,
 		CatalogGenerationID: generationID, AssetRefs: refs, MaxItems: deps.maxItems, TargetMode: recovery.TargetModeIsolated}
@@ -246,38 +265,14 @@ func detectGuidedRecoveryLaunch(
 		return result, nil
 	}
 
-	var manifest *provider.RsyncComposedEntry
-	for i := range entries {
-		if !guidedComposeName(path.Base(entries[i].RelativePath)) {
-			continue
-		}
-		if manifest != nil {
-			return finish(GuidedRecoveryLaunchDetection{Status: recoverylaunch.Unsupported, Reason: "More than one Compose manifest was selected; restore files without starting them."})
-		}
-		manifest = &entries[i]
-	}
-	if manifest == nil {
-		return finish(GuidedRecoveryLaunchDetection{Status: recoverylaunch.Unrecognized, Reason: "No recognized Compose manifest was selected; restore files without starting them."})
-	}
-	if manifest.Type != backupasset.CatalogEntryFile {
-		return finish(GuidedRecoveryLaunchDetection{Status: recoverylaunch.Unsupported, Reason: "The Compose manifest is not a regular file; restore files only."})
-	}
-	if manifest.Size <= 0 || manifest.Size > guidedLaunchMaxManifestBytes {
-		return finish(GuidedRecoveryLaunchDetection{Status: recoverylaunch.Unsupported, Reason: "Provide a bounded Compose manifest; otherwise restore files only."})
-	}
-	root := path.Dir(manifest.RelativePath)
-	if root == "." {
-		root = ""
-	}
 	inventory := make([]recoverylaunch.Entry, 0, len(entries))
-	for _, entry := range entries {
-		relative := entry.RelativePath
-		if root != "" {
-			if !strings.HasPrefix(relative, root+"/") {
-				continue
-			}
-			relative = strings.TrimPrefix(relative, root+"/")
+	byPath := make(map[string]*provider.RsyncComposedEntry, len(entries))
+	for i := range entries {
+		entry := &entries[i]
+		if entry.ManagedInputsMissing {
+			return finish(GuidedRecoveryLaunchDetection{Status: recoverylaunch.Unsupported, Reason: "Select the complete project image bundle to start the application."})
 		}
+		byPath[entry.RelativePath] = entry
 		var kind recoverylaunch.EntryType
 		switch entry.Type {
 		case backupasset.CatalogEntryFile:
@@ -287,70 +282,126 @@ func detectGuidedRecoveryLaunch(
 		case backupasset.CatalogEntrySymlink:
 			kind = recoverylaunch.Symlink
 		}
-		inventory = append(inventory, recoverylaunch.Entry{Path: relative, Type: kind})
+		inventory = append(inventory, recoverylaunch.Entry{Path: entry.RelativePath, Type: kind})
 	}
-	asset, err := deps.authorize.Authorize(ctx, actor, manifest.AssetRef, content.DeliveryPreview)
-	if err != nil {
-		return GuidedRecoveryLaunchDetection{}, guidedLaunchError(ctx, err)
-	}
-	if asset.Ref != manifest.AssetRef || asset.RepositoryID != repositoryID || asset.CatalogGenerationID != generationID ||
-		asset.Provider != backupasset.ProviderRsync || asset.ProviderCapabilityRevision <= 0 || asset.SourceFingerprint == "" ||
-		asset.EntryFingerprint != manifest.ContentDigest || asset.FingerprintStrength != "strong" || asset.Size != manifest.Size ||
-		asset.Path != manifest.RelativePath {
-		return GuidedRecoveryLaunchDetection{}, fmt.Errorf("%w: guided launch manifest changed", backupasset.ErrConflict)
-	}
-	source, err := deps.source.OpenContentSource(ctx, content.SourceRequest{Ref: asset.Ref, CatalogGenerationID: generationID,
-		ExpectedSource: asset.SourceFingerprint, ExpectedEntry: asset.EntryFingerprint, Mode: content.SourceModeSequential, MaxBytes: asset.Size})
-	if err != nil || source == nil {
-		if source != nil {
-			_ = source.Close()
+	read := func(name string) ([]byte, error) {
+		manifest := byPath[name]
+		if manifest == nil || manifest.Type != backupasset.CatalogEntryFile || manifest.Size > guidedLaunchMaxManifestBytes {
+			return nil, guidedLaunchUnavailable()
 		}
-		return GuidedRecoveryLaunchDetection{}, guidedLaunchError(ctx, err)
+		asset, err := deps.authorize.Authorize(ctx, actor, manifest.AssetRef, content.DeliveryPreview)
+		if err != nil {
+			return nil, guidedLaunchError(ctx, err)
+		}
+		if asset.Ref != manifest.AssetRef || asset.RepositoryID != repositoryID || asset.CatalogGenerationID != generationID ||
+			asset.Provider != backupasset.ProviderRsync || asset.ProviderCapabilityRevision <= 0 || asset.SourceFingerprint == "" ||
+			asset.EntryFingerprint != manifest.ContentDigest || asset.FingerprintStrength != "strong" || asset.Size != manifest.Size ||
+			asset.Path != manifest.RelativePath {
+			return nil, fmt.Errorf("%w: guided launch manifest changed", backupasset.ErrConflict)
+		}
+		source, err := deps.source.OpenContentSource(ctx, content.SourceRequest{Ref: asset.Ref, CatalogGenerationID: generationID,
+			ExpectedSource: asset.SourceFingerprint, ExpectedEntry: asset.EntryFingerprint, Mode: content.SourceModeSequential, MaxBytes: asset.Size})
+		if err != nil || source == nil {
+			if source != nil {
+				_ = source.Close()
+			}
+			return nil, guidedLaunchError(ctx, err)
+		}
+		stat := source.Stat()
+		reader := source.Reader()
+		if reader == nil || !source.Capabilities().Sequential || source.Capabilities().Provider != backupasset.ProviderRsync ||
+			stat.Size != asset.Size || stat.SourceFingerprint != asset.SourceFingerprint || stat.EntryFingerprint != asset.EntryFingerprint || !stat.FingerprintStrong {
+			_ = source.Close()
+			return nil, fmt.Errorf("%w: guided launch manifest changed", backupasset.ErrConflict)
+		}
+		data, readErr := io.ReadAll(io.LimitReader(reader, asset.Size+1))
+		closeErr := source.Close()
+		if readErr != nil || closeErr != nil || int64(len(data)) != asset.Size {
+			return nil, guidedLaunchError(ctx, errors.Join(readErr, closeErr))
+		}
+		digest := sha256.Sum256(data)
+		if hex.EncodeToString(digest[:]) != manifest.ContentDigest {
+			return nil, fmt.Errorf("%w: guided launch manifest changed", backupasset.ErrConflict)
+		}
+		if err := deps.authorize.Reauthorize(ctx, actor, asset, content.DeliveryPreview); err != nil {
+			return nil, guidedLaunchError(ctx, err)
+		}
+		plain, err := backupsource.OpenConfig(name, data)
+		if err != nil {
+			return nil, guidedLaunchUnavailable()
+		}
+		return plain, nil
 	}
-	stat := source.Stat()
-	reader := source.Reader()
-	if reader == nil || !source.Capabilities().Sequential || source.Capabilities().Provider != backupasset.ProviderRsync ||
-		stat.Size != asset.Size || stat.SourceFingerprint != asset.SourceFingerprint || stat.EntryFingerprint != asset.EntryFingerprint || !stat.FingerprintStrong {
-		_ = source.Close()
-		return GuidedRecoveryLaunchDetection{}, fmt.Errorf("%w: guided launch manifest changed", backupasset.ErrConflict)
+	detected, spec, err := recoverylaunch.CompileProjects(inventory, read)
+	if err != nil {
+		return GuidedRecoveryLaunchDetection{}, err
 	}
-	data, readErr := io.ReadAll(io.LimitReader(reader, asset.Size+1))
-	closeErr := source.Close()
-	defer clear(data)
-	if readErr != nil || closeErr != nil || int64(len(data)) != asset.Size {
-		return GuidedRecoveryLaunchDetection{}, guidedLaunchError(ctx, errors.Join(readErr, closeErr))
-	}
-	digest := sha256.Sum256(data)
-	if hex.EncodeToString(digest[:]) != manifest.ContentDigest {
-		return GuidedRecoveryLaunchDetection{}, fmt.Errorf("%w: guided launch manifest changed", backupasset.ErrConflict)
-	}
-	if err := deps.authorize.Reauthorize(ctx, actor, asset, content.DeliveryPreview); err != nil {
-		return GuidedRecoveryLaunchDetection{}, guidedLaunchError(ctx, err)
-	}
-	detected, spec := recoverylaunch.CompileCompose(path.Base(manifest.RelativePath), data, inventory)
 	result := GuidedRecoveryLaunchDetection{Status: detected.Status, Method: detected.Method, Reason: detected.Reason}
 	if detected.Status == recoverylaunch.Supported {
 		if spec == nil {
 			return GuidedRecoveryLaunchDetection{}, guidedLaunchUnavailable()
 		}
-		result.ManifestDigest = manifest.ContentDigest
-		result.ProjectRoot = root
-		result.ManifestPath = manifest.RelativePath
+		result.ManifestDigest = detected.ManifestSHA256
+		result.ProjectRoot = spec.Root
+		result.ManifestPath = spec.Manifests[0]
+		if plan, ok := recoverylaunch.PlanSplit(spec); ok && registeredSplitBridges(spec, byPath) {
+			if clients, err := recoverytarget.SplitPGClients(spec); err == nil && len(clients) > 0 {
+				result.SplitPlan, result.SplitEntries, result.SplitClients = plan, entries, clients
+			}
+		}
 		result.previewServices = make([]guidedPreviewService, 0, len(spec.Services))
+		logicalPG := selectedPostgresExport(entries, byPath)
 		for _, service := range spec.Services {
-			result.previewServices = append(result.previewServices, guidedPreviewService{name: service.Name, image: service.Image, ports: service.Ports})
+			preview := guidedPreviewService{name: service.Name, image: service.Image, platform: service.Platform, ports: service.Ports, containerName: service.ContainerName, databaseName: service.Environment["POSTGRES_DB"], importedPG: service.RequiresPGImport || logicalPG && recoverylaunch.IsPostgres(service.Image)}
+			if service.Copy != nil {
+				preview.imageID = service.Copy.ID
+			}
+			result.previewServices = append(result.previewServices, preview)
 		}
 	}
 	return finish(result)
 }
 
-func guidedComposeName(name string) bool {
-	switch name {
-	case "compose.yml", "compose.yaml", "docker-compose.yml", "docker-compose.yaml":
-		return true
-	default:
+// Only authenticated capture metadata may introduce egress eligibility. In
+// particular an ordinary user file in an older point is never a bridge grant.
+func registeredSplitBridges(spec *recoverylaunch.ComposeSpec, entries map[string]*provider.RsyncComposedEntry) bool {
+	for _, s := range spec.Services {
+		if !s.DefaultBridge {
+			continue
+		}
+		name := path.Join(s.ProjectDir, ".xirang-images/bridge.json")
+		entry := entries[name]
+		if entry == nil || entry.Inventory == nil || entry.Inventory.Version != 2 || entry.Type != backupasset.CatalogEntryFile {
+			return false
+		}
+		found := false
+		for _, source := range entry.Inventory.Sources {
+			if source.Verified && source.Kind == backupsource.KindFiles && strings.HasPrefix(name, source.Output+"/") && slices.Contains(source.Generated, name) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
+// Historical points can contain a verified logical export without a per-project
+// marker. The import helper requires every PostgreSQL service to be bound.
+func selectedPostgresExport(entries []provider.RsyncComposedEntry, selected map[string]*provider.RsyncComposedEntry) bool {
+	if len(entries) == 0 || entries[0].Inventory == nil {
 		return false
 	}
+	for _, source := range entries[0].Inventory.Sources {
+		if source.Kind == backupsource.KindPostgres && source.Verified {
+			if file := selected[source.Output]; file != nil && file.Type == backupasset.CatalogEntryFile && file.Size > 0 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func guidedLaunchUnavailable() error {
@@ -374,6 +425,8 @@ func guidedLaunchError(ctx context.Context, err error) error {
 		return fmt.Errorf("%w: guided launch source", backupasset.ErrNotFound)
 	case errors.Is(err, recovery.ErrExactSelectionLimit):
 		return recovery.ErrExactSelectionLimit
+	case errors.Is(err, recovery.ErrEmptyRecoveryTree):
+		return recovery.ErrEmptyRecoveryTree
 	case errors.Is(err, recovery.ErrInvalidExactSelection):
 		return recovery.ErrInvalidExactSelection
 	case errors.Is(err, backupasset.ErrConflict), errors.Is(err, catalog.ErrCatalogSourceChanged), errors.Is(err, recovery.ErrRecoverySourceChanged):

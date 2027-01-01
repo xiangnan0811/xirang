@@ -54,6 +54,28 @@ const COMPOSED_SOURCES_KEYS = ["schema_version", "recovery_point_id", "catalog_g
 const COMPOSED_SOURCE_KEYS = [
   "id", "kind", "output", "captured_at", "verified", "output_ref", "output_type", "parent_ref",
 ];
+const COMPOSED_SOURCE_OPTIONAL_KEYS = ["started_at"];
+const UTC_RFC3339_PATTERN = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?(?:Z|\+00:00|-00:00)$/;
+
+function isNotAfterUTC(earlier: string, later: string): boolean {
+  const earlierMs = Date.parse(earlier);
+  const laterMs = Date.parse(later);
+  if (!Number.isFinite(earlierMs) || !Number.isFinite(laterMs)) return false;
+  if (earlierMs !== laterMs) return earlierMs < laterMs;
+  const earlierFrac = (UTC_RFC3339_PATTERN.exec(earlier)?.[2] ?? "").padEnd(9, "0").slice(0, 9);
+  const laterFrac = (UTC_RFC3339_PATTERN.exec(later)?.[2] ?? "").padEnd(9, "0").slice(0, 9);
+  return earlierFrac <= laterFrac;
+}
+
+function hasClosedKeysWithOptional(
+  value: Record<string, unknown>,
+  required: readonly string[],
+  optional: readonly string[],
+): boolean {
+  const allowed = new Set([...required, ...optional]);
+  return required.every((key) => hasOwn(value, key))
+    && Object.keys(value).every((key) => allowed.has(key));
+}
 const ASSET_REF_KEYS = ["recovery_point_id", "entry_id"];
 const COMPOSED_INVENTORY_PATH = ".xirang-sources.json";
 
@@ -560,7 +582,7 @@ export function isComposedSourceOutput(value: unknown): value is string {
 }
 
 function mapComposedSource(value: unknown, recoveryPointId: string): ComposedRecoveryPointSource | null {
-  if (!isRawBackupAssetObject(value) || !hasExactKeys(value, COMPOSED_SOURCE_KEYS)) return null;
+  if (!isRawBackupAssetObject(value) || !hasClosedKeysWithOptional(value, COMPOSED_SOURCE_KEYS, COMPOSED_SOURCE_OPTIONAL_KEYS)) return null;
   const kind = value.kind;
   const outputType = value.output_type;
   const capturedAt = mapUTCInstant(value.captured_at);
@@ -576,10 +598,22 @@ function mapComposedSource(value: unknown, recoveryPointId: string): ComposedRec
     (parentRef !== null && parentRef.entryId === outputRef.entryId)) {
     return null;
   }
+  let startedAt: string | undefined;
+  if (hasOwn(value, "started_at")) {
+    if (typeof value.started_at !== "string" || !UTC_RFC3339_PATTERN.test(value.started_at) ||
+      typeof value.captured_at !== "string" || !UTC_RFC3339_PATTERN.test(value.captured_at) ||
+      !isNotAfterUTC(value.started_at, value.captured_at)) {
+      return null;
+    }
+    const mappedStartedAt = mapUTCInstant(value.started_at);
+    if (mappedStartedAt === null) return null;
+    startedAt = mappedStartedAt;
+  }
   return {
     id: value.id,
     kind,
     output: value.output,
+    ...(startedAt !== undefined ? { startedAt } : {}),
     capturedAt,
     verified: true,
     outputRef,

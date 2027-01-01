@@ -88,6 +88,9 @@ func migrateConfigAssetGraphDB(t *testing.T, db *gorm.DB) {
 
 func migrateAutoLinkGrants(t *testing.T, db *gorm.DB) {
 	t.Helper()
+	if err := db.Exec("CREATE TABLE IF NOT EXISTS task_backup_source_nodes (task_id BIGINT NOT NULL, node_id BIGINT NOT NULL, PRIMARY KEY (task_id, node_id))").Error; err != nil {
+		t.Fatalf("migrate source node references: %v", err)
+	}
 	if err := db.Exec("CREATE TABLE IF NOT EXISTS backup_asset_auto_links (task_id BIGINT PRIMARY KEY, fingerprint VARCHAR(64) NOT NULL, actor_id BIGINT NOT NULL, target_identity TEXT NOT NULL DEFAULT '')").Error; err != nil {
 		t.Fatalf("migrate auto-link grants: %v", err)
 	}

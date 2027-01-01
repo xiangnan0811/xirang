@@ -310,8 +310,8 @@ func (runner *Runner) RunInput(ctx context.Context, invocation ToolInvocation, i
 		ExitCode: exitCode, Stdout: stdout.String(), Stderr: stderr.String(),
 		StdoutTruncated: stdout.Truncated(), StderrTruncated: stderr.Truncated(), Outputs: outputs,
 	}
-	if invocation.ExecutableID == ExecutableClamScan && invocation.ArgProfile == ArgsClamScan && exitCode == 1 {
-		result.Stdout, err = canonicalClamFindingOutput(result, inputPath)
+	if invocation.ExecutableID == ExecutableClamScan && invocation.ArgProfile == ArgsClamScan {
+		result.Stdout, err = canonicalClamOutput(invocation, result, inputPath)
 		if err != nil {
 			return ToolResult{}, err
 		}
@@ -505,6 +505,25 @@ func allowedExitCode(invocation ToolInvocation, code int) bool {
 		}
 	}
 	return false
+}
+
+// ClamAV 1.4.4 compares the process's single-file write ceiling with its
+// cumulative recursion budget at startup. Only the managed image profile
+// intentionally has those distinct limits. A real limit hit is a finding and
+// must still reach the normal parser, even after the startup diagnostic.
+func canonicalClamOutput(invocation ToolInvocation, result ToolResult, inputPath string) (string, error) {
+	const imageStartup = "WARNING: System limit for file size is lower than engine->maxscansize\n"
+	if invocation.InputMode == ToolInputPath && invocation.Limits.MaxFileBytes == 1<<30 && invocation.Limits.MaxInputBytes == 1<<30 &&
+		len(invocation.Args) == 1 && invocation.Args[0] == "--managed-image" {
+		result.Stdout = strings.TrimPrefix(result.Stdout, imageStartup)
+	}
+	if result.ExitCode == 0 {
+		if result.Stdout != "" || result.StdoutTruncated || result.StderrTruncated || result.Stderr != "" || len(result.Outputs) != 0 {
+			return "", ErrInvalidToolOutput
+		}
+		return "", nil
+	}
+	return canonicalClamFindingOutput(result, inputPath)
 }
 
 func canonicalClamFindingOutput(result ToolResult, inputPath string) (string, error) {

@@ -135,8 +135,28 @@
           "required_paths": ["TestConfigImportSettingsActivationProtectsLegacyTasks/postgres"]
         },
         {
+          "name": "TestOverviewMultinodeScopeBeforeAggregationAndLimits",
+          "required_paths": ["TestOverviewMultinodeScopeBeforeAggregationAndLimits/postgres"]
+        },
+        {
+          "name": "TestHealthIncidentImpactMultinodeFiltersAndDeduplicatesBeforeCap",
+          "required_paths": ["TestHealthIncidentImpactMultinodeFiltersAndDeduplicatesBeforeCap/postgres"]
+        },
+        {
+          "name": "TestAlertMultisourceOwnershipPostgres",
+          "required_paths": ["TestAlertMultisourceOwnershipPostgres"]
+        },
+        {
+          "name": "TestConfidenceHidesHistoricalRunSourcesPostgres",
+          "required_paths": ["TestConfidenceHidesHistoricalRunSourcesPostgres"]
+        },
+        {
           "name": "TestConfigImportRevokesAffectedTaskGrant",
           "required_paths": ["TestConfigImportRevokesAffectedTaskGrant/postgres"]
+        },
+        {
+          "name": "TestConfigImportRevokesSecondarySourceGrants",
+          "required_paths": ["TestConfigImportRevokesSecondarySourceGrants/postgres/node", "TestConfigImportRevokesSecondarySourceGrants/postgres/key"]
         },
         {
           "name": "TestPolicyTaskImportRetainsExistingTarget",
@@ -828,6 +848,10 @@
           "required_paths": []
         },
         {
+          "name": "TestConfigMultinodeImportRejectsUnmappedNodeIDs",
+          "required_paths": ["TestConfigMultinodeImportRejectsUnmappedNodeIDs/postgres"]
+        },
+        {
           "name": "TestConfigImportPreviewHTTPBodyValidationBothEngines",
           "required_paths": [
             "TestConfigImportPreviewHTTPBodyValidationBothEngines/postgres",
@@ -1388,6 +1412,10 @@
           ]
         },
         {
+          "name": "TestNodeDeleteSourceDependenciesSQLitePostgres",
+          "required_paths": ["TestNodeDeleteSourceDependenciesSQLitePostgres/postgres"]
+        },
+        {
           "name": "TestNodeBatchDeleteAssociationsSQLitePostgres",
           "required_paths": [
             "TestNodeBatchDeleteAssociationsSQLitePostgres/postgres"
@@ -1555,6 +1583,10 @@
           "required_paths": [
             "TestTaskFailureSummaryPostgres"
           ]
+        },
+        {
+          "name": "TestSourceHistoryAndTaskProjectionSQLitePostgres",
+          "required_paths": ["TestSourceHistoryAndTaskProjectionSQLitePostgres/postgres/snapshot", "TestSourceHistoryAndTaskProjectionSQLitePostgres/postgres/projection", "TestSourceHistoryAndTaskProjectionSQLitePostgres/postgres/cache"]
         },
         {
           "name": "TestTaskReadLatestOrdinaryRunCurrentNodeSQLitePostgres",
@@ -2121,6 +2153,17 @@
     },
     {
       "shard": 2,
+      "package": "./internal/backupasset/recoverytarget",
+      "timeout": "5m",
+      "tests": [
+        {
+          "name": "TestPGImportGroupOnlyPostgres",
+          "required_paths": ["TestPGImportGroupOnlyPostgres"]
+        }
+      ]
+    },
+    {
+      "shard": 2,
       "package": "./internal/backupasset/recovery",
       "timeout": "20m",
       "tests": [
@@ -2493,6 +2536,57 @@
           "required_paths": [
             "TestRecoveryVerifyOperationProductMatrix/exact-mirror_multi-delete_honors_production_PostgreSQL_000069"
           ]
+        },
+        {
+          "name": "TestMissingWorkspaceStopPostgres",
+          "required_paths": ["TestMissingWorkspaceStopPostgres"]
+        },
+        {
+          "name": "TestSplitCancellationJoinsWriterPostgres",
+          "required_paths": ["TestSplitCancellationJoinsWriterPostgres"]
+        },
+        {
+          "name": "TestSplitWorkspaceBoundariesPostgres",
+          "required_paths": [
+            "TestSplitWorkspaceBoundariesPostgres/pg_import",
+            "TestSplitWorkspaceBoundariesPostgres/pg_verify",
+            "TestSplitWorkspaceBoundariesPostgres/compose_up",
+            "TestSplitWorkspaceBoundariesPostgres/unregistered",
+            "TestSplitWorkspaceBoundariesPostgres/moved",
+            "TestSplitWorkspaceBoundariesPostgres/replaced",
+            "TestSplitWorkspaceBoundariesPostgres/revoked_during_delete",
+            "TestSplitWorkspaceBoundariesPostgres/rotated_y"
+          ]
+        },
+        {
+          "name": "TestSplitWorkspaceCleanupPostgres",
+          "required_paths": [
+            "TestSplitWorkspaceCleanupPostgres/success",
+            "TestSplitWorkspaceCleanupPostgres/published",
+            "TestSplitWorkspaceCleanupPostgres/lost",
+            "TestSplitWorkspaceCleanupPostgres/unattempted",
+            "TestSplitWorkspaceCleanupPostgres/already-cleaned",
+            "TestSplitWorkspaceCleanupPostgres/cleaned-credential-changed",
+            "TestSplitWorkspaceCleanupPostgres/pending-write",
+            "TestSplitWorkspaceCleanupPostgres/pending-cleanup",
+            "TestSplitWorkspaceCleanupPostgres/credential-changed"
+          ]
+        },
+        {
+          "name": "TestSplitGuidedReadyPlanPostgresRepositoryBeforeNodes",
+          "required_paths": ["TestSplitGuidedReadyPlanPostgresRepositoryBeforeNodes"]
+        },
+        {
+          "name": "TestSplitCleanupCandidatesPostgres",
+          "required_paths": ["TestSplitCleanupCandidatesPostgres"]
+        },
+        {
+          "name": "TestSplitCleanupCandidateSkipsBusyAndClaimsUnrelatedPostgres",
+          "required_paths": ["TestSplitCleanupCandidateSkipsBusyAndClaimsUnrelatedPostgres"]
+        },
+        {
+          "name": "TestSplitCleanupCandidateClaimRechecksAdmissionPostgres",
+          "required_paths": ["TestSplitCleanupCandidateClaimRechecksAdmissionPostgres"]
         },
         {
           "name": "TestRecoveryWorkspaceRetryPostgres",
@@ -3110,6 +3204,14 @@
           ]
         },
         {
+          "name": "TestSplitNodeAdmissionPostgres",
+          "required_paths": ["TestSplitNodeAdmissionPostgres"]
+        },
+        {
+          "name": "TestPauseNodeAdmissionPostgres",
+          "required_paths": ["TestPauseNodeAdmissionPostgres"]
+        },
+        {
           "name": "TestComposedRecoveryPointProjectionPostgres",
           "required_paths": [
             "TestComposedRecoveryPointProjectionPostgres"
@@ -3251,6 +3353,52 @@
             "TestManualBackupOnlyMigrationPostgres/effect",
             "TestManualBackupOnlyMigrationPostgres/historical",
             "TestManualBackupOnlyMigrationPostgres/drift"
+          ]
+        },
+        {
+          "name": "TestRecoverySplitMigrationPostgres",
+          "required_paths": [
+            "TestRecoverySplitMigrationPostgres/UpgradeAndUnusedDown",
+            "TestRecoverySplitMigrationPostgres/PlanTargetAndUsedDown",
+            "TestRecoverySplitMigrationPostgres/LeaseBindingsAndOverlap",
+            "TestRecoverySplitMigrationPostgres/PersistedBindingDrift",
+            "TestRecoverySplitMigrationPostgres/IndexDrift",
+            "TestRecoverySplitMigrationPostgres/SourceOnlyProjection",
+            "TestRecoverySplitMigrationPostgres/SourceOnlyGuardDrift",
+            "TestRecoverySplitMigrationPostgres/GuardDrift"
+          ]
+        },
+        {
+          "name": "TestTaskBackupSourceNodesMigrationPostgres",
+          "required_paths": [
+            "TestTaskBackupSourceNodesMigrationPostgres/CacheOwnership",
+            "TestTaskBackupSourceNodesMigrationPostgres/WholeTree",
+            "TestTaskBackupSourceNodesMigrationPostgres/WholeTreeGuard",
+            "TestTaskBackupSourceNodesMigrationPostgres/UnusedDownAndReupgrade",
+            "TestTaskBackupSourceNodesMigrationPostgres/RunSourcesConstraintsAndUsedDown",
+            "TestTaskBackupSourceNodesMigrationPostgres/RunSourcesWithoutMarkerBlocked",
+            "TestTaskBackupSourceNodesMigrationPostgres/RetainedEvidence/Alert",
+            "TestTaskBackupSourceNodesMigrationPostgres/RetainedEvidence/Sample",
+            "TestTaskBackupSourceNodesMigrationPostgres/RetainedEvidenceUnmarked/Alert",
+            "TestTaskBackupSourceNodesMigrationPostgres/RetainedEvidenceUnmarked/Sample",
+            "TestTaskBackupSourceNodesMigrationPostgres/SchemaDrift/alert_marker",
+            "TestTaskBackupSourceNodesMigrationPostgres/SchemaDrift/sample_marker",
+            "TestTaskBackupSourceNodesMigrationPostgres/SchemaDrift/alert_table",
+            "TestTaskBackupSourceNodesMigrationPostgres/SchemaDrift/sample_table",
+            "TestTaskBackupSourceNodesMigrationPostgres/SchemaDrift/alert_foreign_key",
+            "TestTaskBackupSourceNodesMigrationPostgres/SchemaDrift/sample_foreign_key",
+            "TestTaskBackupSourceNodesMigrationPostgres/SchemaDrift/run_marker",
+            "TestTaskBackupSourceNodesMigrationPostgres/SchemaDrift/run_index",
+            "TestTaskBackupSourceNodesMigrationPostgres/SchemaDrift/run_table",
+            "TestTaskBackupSourceNodesMigrationPostgres/ConstraintsAndUsedDown",
+            "TestTaskBackupSourceNodesMigrationPostgres/FollowupUsedDown",
+            "TestTaskBackupSourceNodesMigrationPostgres/PreparationUsedDown",
+            "TestTaskBackupSourceNodesMigrationPostgres/SchemaDrift/preparation_marker",
+            "TestTaskBackupSourceNodesMigrationPostgres/SchemaDrift/preparation_index",
+            "TestTaskBackupSourceNodesMigrationPostgres/SchemaDrift/guard",
+            "TestTaskBackupSourceNodesMigrationPostgres/SchemaDrift/marker",
+            "TestTaskBackupSourceNodesMigrationPostgres/SchemaDrift/followup_marker",
+            "TestTaskBackupSourceNodesMigrationPostgres/SchemaDrift/index"
           ]
         },
         {
@@ -4514,6 +4662,14 @@
           ]
         },
         {
+          "name": "TestActualTaskCacheWriterPostgres",
+          "required_paths": ["TestActualTaskCacheWriterPostgres/manual", "TestActualTaskCacheWriterPostgres/auto", "TestActualTaskCacheWriterPostgres/retry"]
+        },
+        {
+          "name": "TestTaskRunRetentionPreservesSourceAuthorizationPostgres",
+          "required_paths": ["TestTaskRunRetentionPreservesSourceAuthorizationPostgres", "TestTaskRunRetentionPreservesSourceAuthorizationPostgres/task-cache"]
+        },
+        {
           "name": "TestTaskRunRetentionCleanupIsAtomicPostgres",
           "required_paths": [
             "TestTaskRunRetentionCleanupIsAtomicPostgres"
@@ -5100,6 +5256,16 @@
       "package": "./internal/backupasset/repository",
       "name": "TestRcloneIncompleteManifestReconciliationDoesNotPromote",
       "reason": "backend/internal/backupasset/repository/rclone_publication_reconcile_test.go:571 calls runRcloneIncompleteManifestReconciliation with literal false, selecting only SQLite; the Postgres sibling passes true and is required."
+    },
+    {
+      "package": "./internal/api/handlers",
+      "name": "TestComposedDockerPreflightEvidence",
+      "reason": "backend/internal/api/handlers/task_composed_docker_linux_test.go checks invalid SQLite and revoked postgres source kinds before capture on a local Docker fixture. The strings are source types, not a database engine loop."
+    },
+    {
+      "package": "./internal/backupasset/repository",
+      "name": "TestRecoveryApplicationAcceptance",
+      "reason": "backend/internal/backupasset/repository/recovery_application_acceptance_linux_test.go invokes openProducerRetentionIntegrationDB with literal sqlite. Its isolated Docker application uses a separate PostgreSQL container and does not exercise TEST_POSTGRES_DSN."
     },
     {
       "package": "./internal/backupasset/repository",

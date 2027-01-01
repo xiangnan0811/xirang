@@ -56,7 +56,7 @@ const (
 	backupAssetPlainTextContentVersion          = 73
 	drillDurableRecoveryVersion                 = 74
 	rcloneNativeVersionEvidenceMigrationVersion = 75
-	latestMigrationVersion                      = 109
+	latestMigrationVersion                      = 111
 	recoveryEmptyDeleteSetDigest                = "3f5a5d5213612b170da6ce2f2f90775a31d4e40269bb785042589af64011b7cf"
 	recoveryClaimSchedulerRowID                 = "0000000000000000000000000000006a"
 	recoveryTakeoverSchedulerRowID              = "0000000000000000000000000000006b"
@@ -11504,25 +11504,43 @@ func assertBackupAssetRecoveryIndexesForeignKeysAndUTCTypes(t *testing.T, fixtur
 
 func backupAssetRecoveryModels() map[string]any {
 	return map[string]any{
-		"backup_asset_recovery_plans":       model.BackupAssetRecoveryPlan{},
-		"backup_asset_recovery_plan_items":  model.BackupAssetRecoveryPlanItem{},
-		"backup_asset_recovery_preflights":  model.BackupAssetRecoveryPreflight{},
-		"backup_asset_recovery_grants":      model.BackupAssetRecoveryGrant{},
-		"backup_asset_recovery_jobs":        model.BackupAssetRecoveryJob{},
-		"backup_asset_recovery_job_items":   model.BackupAssetRecoveryJobItem{},
-		"backup_asset_recovery_attempts":    model.BackupAssetRecoveryAttempt{},
-		"backup_asset_recovery_checkpoints": model.BackupAssetRecoveryCheckpoint{},
-		"backup_asset_recovery_evidence":    model.BackupAssetRecoveryEvidence{},
-		"backup_asset_recovery_result_sets": model.BackupAssetRecoveryResultSet{},
-		"backup_asset_recovery_results":     model.BackupAssetRecoveryResult{},
-		"backup_asset_recovery_node_leases": model.BackupAssetRecoveryNodeLease{},
+		"backup_asset_recovery_plans":         model.BackupAssetRecoveryPlan{},
+		"backup_asset_recovery_plan_items":    model.BackupAssetRecoveryPlanItem{},
+		"backup_asset_recovery_preflights":    model.BackupAssetRecoveryPreflight{},
+		"backup_asset_recovery_grants":        model.BackupAssetRecoveryGrant{},
+		"backup_asset_recovery_jobs":          model.BackupAssetRecoveryJob{},
+		"backup_asset_recovery_job_items":     model.BackupAssetRecoveryJobItem{},
+		"backup_asset_recovery_attempts":      model.BackupAssetRecoveryAttempt{},
+		"backup_asset_recovery_checkpoints":   model.BackupAssetRecoveryCheckpoint{},
+		"backup_asset_recovery_evidence":      model.BackupAssetRecoveryEvidence{},
+		"backup_asset_recovery_result_sets":   model.BackupAssetRecoveryResultSet{},
+		"backup_asset_recovery_results":       model.BackupAssetRecoveryResult{},
+		"backup_asset_recovery_node_leases":   model.BackupAssetRecoveryNodeLease{},
+		"backup_asset_recovery_split_targets": model.BackupAssetRecoverySplitTarget{},
 	}
 }
 
 func assertBackupAssetRecoveryModelParity(t *testing.T, fixture migrationFixture, db *sql.DB, version uint) {
 	t.Helper()
 	for table, persistentModel := range backupAssetRecoveryModels() {
+		if table == "backup_asset_recovery_split_targets" && version < 111 {
+			continue
+		}
 		want := gormColumnNames(t, persistentModel)
+		if table == "backup_asset_recovery_plans" && version < 110 {
+			want = filterStrings(want, "whole_tree")
+		}
+		if version < 111 {
+			if table == "backup_asset_recovery_job_items" {
+				want = filterStrings(want, "source_only")
+			}
+			if table == "backup_asset_recovery_plans" {
+				want = filterStrings(want, "database_target_node_id")
+			}
+			if table == "backup_asset_recovery_node_leases" {
+				want = filterStrings(want, "database_node_id")
+			}
+		}
 		if table == "backup_asset_recovery_jobs" && version < 109 {
 			want = filterStrings(want, "workspace_cleanup_reason", "workspace_cleanup_retry_at")
 		}
@@ -11619,6 +11637,9 @@ type recoveryMigrationSeedOptions struct {
 	migrateBeforeFirstWrite *migrate.Migrate
 	decryptableWorkspace    bool
 	workspacePhase          string
+	splitDatabaseNodeID     int64
+	composedSource          bool
+	wholeTree               bool
 }
 
 func (fixture migrationFixture) seedRecoveryMigrationAggregate(
@@ -11715,7 +11736,7 @@ func (fixture migrationFixture) seedRecoveryMigrationAggregateWithOptions(
 	if existingCatalogRepository != 0 {
 		t.Fatalf("%s recovery catalog marker %q collides for sequence %d", fixture.engine, catalogMarker, sequence)
 	}
-	aggregate.PointID, aggregate.CatalogID, aggregate.EntryID = fixture.insertSearchMigrationCatalog(t, db, catalogMarker, now)
+	aggregate.PointID, aggregate.CatalogID, aggregate.EntryID = fixture.insertSearchMigrationCatalog(t, db, catalogMarker, now, options.composedSource)
 	fixture.insertSearchMigrationUser(t, db, aggregate.UserID, "recovery-user-"+marker, now)
 	fixture.mustExec(t, db, `INSERT INTO nodes
 		(id, name, host, username, backup_dir, created_at, updated_at)
@@ -11920,7 +11941,7 @@ func (fixture migrationFixture) seedRecoveryMigrationAggregateWithOptions(
 			t.Fatalf("seal %s first-write target locator: %v", fixture.engine, err)
 		}
 	}
-	fixture.mustExec(t, db, `INSERT INTO backup_asset_recovery_plans
+	planInsert := `INSERT INTO backup_asset_recovery_plans
 		(id, requester_id, endpoint, idempotency_key_digest, repository_id, recovery_point_id,
 		 source_revision_digest, source_revision_kind, immutable_locator_digest, immutable_manifest_digest,
 		 observation_fingerprint, catalog_generation_id, observed_at, encrypted_source_locator,
@@ -11935,8 +11956,9 @@ func (fixture migrationFixture) seedRecoveryMigrationAggregateWithOptions(
 			 ?, ?, ?, ?, ?, ?, ?,
 			 ?, ?, ?, ?, ?, ?, ?, ?,
 			 'credential-v1', 'root-v1', 'filesystem-v1', ?, ?, ?, ?, ?, ?,
-			'allow_clean', ?, ?, ?, '', '', 'preflight-v1', ?, 1, 1, ?, 1, ?, ?)`,
-		aggregate.PlanID, aggregate.UserID, recoveryMigrationDigest(base+1),
+			'allow_clean', ?, ?, ?, '', '', 'preflight-v1', ?, 1, 1, ?, 1, ?, ?)`
+	planArgs := []any{
+		aggregate.PlanID, aggregate.UserID, recoveryMigrationDigest(base + 1),
 		aggregate.RepositoryID, aggregate.PointID, sourceRevisionDigest,
 		sourceRevisionKind, immutableLocatorDigest, immutableManifestDigest, observationFingerprint, aggregate.CatalogID, observedAt, encryptedSourceLocator,
 		targetMode, aggregate.NodeID, targetRootID, encryptedTargetRootLocator, encryptedTargetRelativePath,
@@ -11944,7 +11966,26 @@ func (fixture migrationFixture) seedRecoveryMigrationAggregateWithOptions(
 		selectionDigest, planBindingDigest, capabilityRevision,
 		conflictPolicy, operationSetDigest, deleteSetDigest, securityDecisionDigest, findingSetDigest,
 		securityPolicyRevision,
-		preflightExpiry, planState, now, now)
+		preflightExpiry, planState, now, now,
+	}
+	if options.wholeTree {
+		planInsert = strings.Replace(planInsert, "state, transition_revision, created_at, updated_at)", "state, transition_revision, whole_tree, created_at, updated_at)", 1)
+		planInsert = strings.Replace(planInsert, "1, ?, ?)", "1, TRUE, ?, ?)", 1)
+	}
+	if options.splitDatabaseNodeID != 0 {
+		planInsert = strings.Replace(planInsert, "created_at, updated_at)", "created_at, updated_at, database_target_node_id)", 1)
+		if options.wholeTree {
+			planInsert = strings.Replace(planInsert, "1, TRUE, ?, ?)", "1, TRUE, ?, ?, ?)", 1)
+		} else {
+			planInsert = strings.Replace(planInsert, "1, ?, ?)", "1, ?, ?, ?)", 1)
+		}
+		planInsert = strings.Replace(planInsert, "'recovery_plan_create'", "'/api/v1/recovery-plans/guided'", 1)
+		planArgs = append(planArgs, options.splitDatabaseNodeID)
+	}
+	fixture.mustExec(t, db, planInsert, planArgs...)
+	if options.splitDatabaseNodeID != 0 {
+		fixture.mustExec(t, db, `INSERT INTO backup_asset_recovery_split_targets (plan_id, target_node_id, binding_digest, evidence, created_at) VALUES (?, ?, ?, ?, ?)`, aggregate.PlanID, options.splitDatabaseNodeID, planBindingDigest, "encrypted-evidence", now)
+	}
 	if options.purgeablePlan {
 		return aggregate
 	}
@@ -12047,12 +12088,17 @@ func (fixture migrationFixture) seedRecoveryMigrationAggregateWithOptions(
 	if options.claimableAttempt {
 		nodeLeaseOwner = "recovery-authorization"
 	}
-	fixture.mustExec(t, db, `INSERT INTO backup_asset_recovery_node_leases
+	leaseInsert := `INSERT INTO backup_asset_recovery_node_leases
 		(id, node_id, holder_kind, job_id, attempt_id, owner_id, fence, state,
 		 lease_expires_at, created_at, updated_at)
-		VALUES (?, ?, 'recovery_job', ?, ?, ?, 1, 'active', ?, ?, ?)`,
-		aggregate.NodeLeaseID, aggregate.NodeID, aggregate.JobID, aggregate.AttemptID, nodeLeaseOwner,
-		now.Add(30*time.Minute), now, now)
+		VALUES (?, ?, 'recovery_job', ?, ?, ?, 1, 'active', ?, ?, ?)`
+	leaseArgs := []any{aggregate.NodeLeaseID, aggregate.NodeID, aggregate.JobID, aggregate.AttemptID, nodeLeaseOwner, now.Add(30 * time.Minute), now, now}
+	if options.splitDatabaseNodeID != 0 {
+		leaseInsert = strings.Replace(leaseInsert, "created_at, updated_at)", "created_at, updated_at, database_node_id)", 1)
+		leaseInsert = strings.Replace(leaseInsert, "?, ?, ?)", "?, ?, ?, ?)", 1)
+		leaseArgs = append(leaseArgs, options.splitDatabaseNodeID)
+	}
+	fixture.mustExec(t, db, leaseInsert, leaseArgs...)
 	if options.initialOperationHistory {
 		initialNextRevision := recoveryMigrationDigest(base + 33)
 		fixture.mustExec(t, db, `INSERT INTO backup_asset_recovery_checkpoints
@@ -14384,7 +14430,7 @@ func backupAssetSearchModels() map[string]any {
 	}
 }
 
-func (fixture migrationFixture) insertSearchMigrationCatalog(t *testing.T, db *sql.DB, marker string, now time.Time) (string, string, string) {
+func (fixture migrationFixture) insertSearchMigrationCatalog(t *testing.T, db *sql.DB, marker string, now time.Time, composed ...bool) (string, string, string) {
 	t.Helper()
 	repositoryID := strings.Repeat(marker, 32)
 	pointID := strings.Repeat(marker, 32)
@@ -14394,6 +14440,7 @@ func (fixture migrationFixture) insertSearchMigrationCatalog(t *testing.T, db *s
 	if err := fixture.insertRecoveryPoint(db, publicationPointSeed{
 		ID: pointID, RepositoryID: repositoryID, Semantics: "mutable_head",
 		State: "observed", SourceFingerprint: "search-source-" + marker,
+		Composed: len(composed) != 0 && composed[0],
 	}, now); err != nil {
 		t.Fatalf("insert %s search migration recovery point: %v", fixture.engine, err)
 	}
@@ -15291,6 +15338,7 @@ type publicationPointSeed struct {
 	Semantics         string
 	State             string
 	SourceFingerprint string
+	Composed          bool
 }
 
 func (fixture migrationFixture) insertRepository(t *testing.T, db *sql.DB, id, providerKind string, now time.Time) {
@@ -15347,13 +15395,19 @@ func (fixture migrationFixture) insertRecoveryPoint(db *sql.DB, seed publication
 		observedAt = now
 		immutability = "mutable"
 	}
-	_, err := db.Exec(fixture.bind(`INSERT INTO recovery_points
+	query := `INSERT INTO recovery_points
 		(id, repository_id, producing_task_id, producing_task_run_id, producing_task_name_snapshot, producing_node_id_snapshot, producing_node_name_snapshot,
 		lineage_json, encrypted_provider_locator, encrypted_rollback_locator, semantics, state, observed_at, source_fingerprint,
 		manifest_digest_algorithm, manifest_digest, entry_count, logical_bytes, consistency_json, fidelity_json, capability_revision, capabilities_json,
 		immutability_level, physical_availability, hold_state, created_at, updated_at)
-		VALUES (?, ?, ?, ?, '', 0, '', '{}', '', '', ?, ?, ?, ?, 'sha256', '', 0, 0, '{}', '{}', 1, '{}', ?, 'online', 'none', ?, ?)`),
-		seed.ID, seed.RepositoryID, taskID, taskRunID, seed.Semantics, seed.State, observedAt, seed.SourceFingerprint, immutability, now, now)
+		VALUES (?, ?, ?, ?, '', 0, '', '{}', '', '', ?, ?, ?, ?, 'sha256', '', 0, 0, '{}', '{}', 1, '{}', ?, 'online', 'none', ?, ?)`
+	args := []any{seed.ID, seed.RepositoryID, taskID, taskRunID, seed.Semantics, seed.State, observedAt, seed.SourceFingerprint, immutability, now, now}
+	if seed.Composed {
+		query = strings.Replace(query, "created_at, updated_at)", "created_at, updated_at, composed_source)", 1)
+		query = strings.Replace(query, "'none', ?, ?)", "'none', ?, ?, ?)", 1)
+		args = append(args, true)
+	}
+	_, err := db.Exec(fixture.bind(query), args...)
 	return err
 }
 

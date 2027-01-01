@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -380,7 +381,8 @@ func (service *Service) operatorRepositoryAuthorized(ctx context.Context, reposi
 		return false, fmt.Errorf("%w: Catalog ownership unavailable", backupasset.ErrInvalidState)
 	}
 	var activeLinks int64
-	if err := service.db.WithContext(ctx).Table("task_repository_links AS links").
+	condition, args := model.TaskSourceOwnership("links.task_id", "", scope.UserID)
+	if err := service.db.WithContext(ctx).Table("task_repository_links AS links").Where(condition, args...).
 		Joins("JOIN tasks AS link_tasks ON link_tasks.id = links.task_id AND link_tasks.archived_at IS NULL").
 		Joins("JOIN nodes AS link_nodes ON link_nodes.id = link_tasks.node_id AND link_nodes.archived = ?", false).
 		Joins("JOIN node_owners AS link_owners ON link_owners.node_id = link_nodes.id AND link_owners.user_id = ?", scope.UserID).
@@ -435,7 +437,8 @@ func (service *Service) loadLineages(ctx context.Context, repositoryID string, s
 	lineages := make([]LineageSummary, 0)
 	linkQuery := service.db.WithContext(ctx).Table("task_repository_links AS links").Where("links.repository_id = ?", repositoryID)
 	if scope.Role == "operator" {
-		linkQuery = linkQuery.
+		condition, args := model.TaskSourceOwnership("links.task_id", "", scope.UserID)
+		linkQuery = linkQuery.Where(condition, args...).
 			Joins("JOIN tasks AS link_tasks ON link_tasks.id = links.task_id AND link_tasks.archived_at IS NULL").
 			Joins("JOIN nodes AS link_nodes ON link_nodes.id = link_tasks.node_id AND link_nodes.archived = ?", false).
 			Joins("JOIN node_owners AS link_owners ON link_owners.node_id = link_nodes.id AND link_owners.user_id = ?", scope.UserID).
@@ -661,6 +664,7 @@ func (service *Service) ResolveRsyncRestoreSource(ctx context.Context, ref provi
 		ctx = context.Background()
 	}
 	return resolveRsyncRestoreSourceWithDependencies(ctx, ref, rsyncRestoreSourceResolverDependencies{
+		owner: service,
 		loadSnapshot: func(ctx context.Context, ref provider.RsyncRestoreSourceRef) (rsyncRestoreDurableSnapshot, error) {
 			var snapshot rsyncRestoreDurableSnapshot
 			err := service.withRepositorySourceSnapshot(ctx, func(tx *gorm.DB, mode repositorySourceReadMode) error {
@@ -689,7 +693,7 @@ func (service *Service) ObserveRecoverySource(
 		return nil, RecoveryRsyncSourceAuthorityObservation{}, fmt.Errorf("%w: Recovery source namespace authority unavailable", backupasset.ErrCapabilityUnavailable)
 	}
 	return observeRecoveryRsyncSourceWithDependencies(ctx, request, recoveryRsyncSourceAuthorityDependencies{
-		resolve:    service.ResolveRsyncRestoreSource,
+		resolve:    service.resolveObservationSource,
 		capture:    service.captureRecoveryRsyncAuthoritySnapshot,
 		revalidate: service.revalidateRecoveryRsyncAuthoritySnapshot,
 		observe: func(ctx context.Context, namespaceRequest RecoverySourceNamespaceRequest, pinned provider.RsyncRestoreSource) (provider.RsyncRestoreSource, error) {
@@ -744,6 +748,7 @@ func observeRecoveryRsyncSourceWithDependencies(
 			_ = pinned.Close()
 		}
 	}()
+	ctx = provider.WithPinnedRecoveryObservation(ctx, pinned)
 	if err := pinned.Revalidate(ctx); err != nil {
 		return nil, RecoveryRsyncSourceAuthorityObservation{}, recoveryRsyncAuthorityError(ctx, err)
 	}
@@ -876,6 +881,7 @@ type rsyncRestoreDeclaredEntry struct {
 }
 
 type rsyncRestoreDurableSnapshot struct {
+	requester                    uint
 	request                      provider.RsyncCommittedPointReadRequest
 	declared                     []rsyncRestoreDeclaredEntry
 	provider                     backupasset.ProviderKind
@@ -890,9 +896,12 @@ type rsyncRestoreDurableSnapshot struct {
 	sourceFingerprint            string
 	managedRootIdentity          string
 	composed                     bool
+	guided                       bool
+	wholeTree                    bool
 }
 
 type rsyncRestoreSourceResolverDependencies struct {
+	owner              *Service
 	loadSnapshot       func(context.Context, provider.RsyncRestoreSourceRef) (rsyncRestoreDurableSnapshot, error)
 	observeFilesystem  func(context.Context, rsyncRestoreDurableSnapshot) (fileaccess.PinnedStrictTree, map[provider.RestoreEntry]fileaccess.Entry, []provider.RestoreEntry, error)
 	revalidateSnapshot func(context.Context, provider.RsyncRestoreSourceRef, rsyncRestoreDurableSnapshot, map[provider.RestoreEntry]fileaccess.Entry) error
@@ -900,6 +909,10 @@ type rsyncRestoreSourceResolverDependencies struct {
 }
 
 type repositoryRsyncRestoreSource struct {
+	borrowedFrom       *repositoryRsyncRestoreSource
+	closed             atomic.Bool
+	owner              *Service
+	observation        *pinnedRsyncPoint
 	ref                provider.RsyncRestoreSourceRef
 	snapshot           rsyncRestoreDurableSnapshot
 	tree               fileaccess.PinnedStrictTree
@@ -920,7 +933,7 @@ func (*repositoryRsyncRestoreSource) GoString() string {
 }
 
 func (source *repositoryRsyncRestoreSource) OpenDeclaredRegular(ctx context.Context, requested provider.RestoreEntry) (provider.RsyncRestoreSourceStream, error) {
-	if source == nil || source.tree == nil || requested.Validate(requested.AssetRef.RecoveryPointID) != nil {
+	if source == nil || source.tree == nil || !source.live() || requested.Validate(requested.AssetRef.RecoveryPointID) != nil {
 		return nil, provider.ErrRsyncRestoreSourceDrift
 	}
 	entry, exists := source.entries[requested]
@@ -948,7 +961,7 @@ func (source *repositoryRsyncRestoreSource) MaterializeDeclaredEntries(ctx conte
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if source == nil || len(source.entries) == 0 || len(source.ordered) != len(source.entries) || len(requested) != len(source.entries) {
+	if source == nil || !source.live() || len(source.entries) == 0 || len(source.ordered) != len(source.entries) || len(requested) != len(source.entries) {
 		return nil, provider.ErrRsyncRestoreSourceDrift
 	}
 	strictByBinding := make(map[rsyncRestoreEntryBinding]provider.RestoreEntry, len(source.entries))
@@ -983,6 +996,9 @@ func (source *repositoryRsyncRestoreSource) Revalidate(ctx context.Context) erro
 	if source == nil || source.tree == nil || source.revalidateSnapshot == nil {
 		return provider.ErrRsyncRestoreSourceDrift
 	}
+	if source.observation != nil {
+		return source.revalidatePinnedPoint(ctx)
+	}
 	if err := source.revalidateSnapshot(ctx, source.ref, source.snapshot, source.entries); err != nil {
 		if contextErr := rsyncRestorePortContextError(ctx, err); contextErr != nil {
 			return contextErr
@@ -1003,7 +1019,10 @@ func (source *repositoryRsyncRestoreSource) Close() error {
 		return nil
 	}
 	source.closeOnce.Do(func() {
-		source.closeErr = source.tree.Close()
+		source.closed.Store(true)
+		if source.borrowedFrom == nil {
+			source.closeErr = source.tree.Close()
+		}
 	})
 	return source.closeErr
 }
@@ -1043,10 +1062,16 @@ func resolveRsyncRestoreSourceWithDependencies(
 		return nil, invalidRsyncRestoreSourceRef()
 	}
 	source := &repositoryRsyncRestoreSource{
-		ref: ref, snapshot: snapshot, tree: pinned, entries: entries, ordered: ordered,
+		owner: dependencies.owner, ref: ref, snapshot: snapshot, tree: pinned, entries: entries, ordered: ordered,
 		revalidateSnapshot: dependencies.revalidateSource,
 	}
-	if snapshot.composed {
+	if guarded, ok := pinned.(*pinnedRsyncPoint); ok {
+		source.observation = guarded
+		source.composed, err = composedEntriesFromProof(guarded.proof, snapshot.declared)
+		if err != nil {
+			return nil, invalidRsyncRestoreSourceRef()
+		}
+	} else if snapshot.composed {
 		source.composed, err = composedManifestEntries(ctx, snapshot.request, snapshot.declared)
 		if err != nil {
 			return nil, invalidRsyncRestoreSourceRef()
@@ -1072,18 +1097,36 @@ func observeRsyncRestoreSourceFilesystem(
 	ctx context.Context,
 	snapshot rsyncRestoreDurableSnapshot,
 ) (fileaccess.PinnedStrictTree, map[provider.RestoreEntry]fileaccess.Entry, []provider.RestoreEntry, error) {
-	access, err := provider.NewRsyncCommittedPointRuntimeAccess(ctx, snapshot.request)
+	guarded, err := pinComposedPoint(ctx, snapshot)
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	pinned, err := fileaccess.OpenPinnedStrictTree(ctx, access.Root, fileaccess.RootLocator())
-	if err != nil {
-		return nil, nil, nil, err
+	var pinned fileaccess.PinnedStrictTree
+	var fs fileaccess.Tree
+	var root fileaccess.Root
+	var access provider.RsyncCommittedPointRuntimeAccess
+	var fidelity map[string]*provider.RestoreFidelity
+	if guarded != nil {
+		pinned = guarded
+		fs, root = fileaccess.NewLocalTree(), fileaccess.Root{Path: guarded.tree.Root()}
+	} else {
+		access, err = provider.NewRsyncCommittedPointRuntimeAccess(ctx, snapshot.request)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		fs, root = access.Tree, access.Root
+		pinned, err = fileaccess.OpenPinnedStrictTree(ctx, root, fileaccess.RootLocator())
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		if snapshot.guided && !snapshot.composed {
+			fidelity = access.OrdinaryFidelity()
+		}
 	}
 	entries := make(map[provider.RestoreEntry]fileaccess.Entry, len(snapshot.declared))
 	ordered := make([]provider.RestoreEntry, 0, len(snapshot.declared))
 	for _, declaration := range snapshot.declared {
-		entry, statErr := access.Tree.Lstat(ctx, access.Root, declaration.locator, fileaccess.ProviderPolicy)
+		entry, statErr := fs.Lstat(ctx, root, declaration.locator, fileaccess.ProviderPolicy)
 		expectedPhysicalSize := declaration.restore.ExpectedSize
 		if snapshot.composed {
 			expectedPhysicalSize = declaration.physicalSize
@@ -1095,7 +1138,15 @@ func observeRsyncRestoreSourceFilesystem(
 		digest := ""
 		if entry.Type == fileaccess.EntryFile {
 			var digestErr error
-			digest, digestErr = digestPinnedRsyncRestoreEntry(ctx, pinned, entry)
+			if guarded != nil {
+				var ok bool
+				digest, ok = guarded.tree.RegularDigest(declaration.path, entry.Size)
+				if !ok {
+					return pinned, nil, nil, invalidRsyncRestoreSourceRef()
+				}
+			} else {
+				digest, digestErr = digestPinnedRsyncRestoreEntry(ctx, pinned, entry)
+			}
 			if digestErr != nil || declaration.restore.ExpectedDigest != "" && declaration.restore.ExpectedDigest != digest {
 				return pinned, nil, nil, invalidRsyncRestoreSourceRef()
 			}
@@ -1104,8 +1155,14 @@ func observeRsyncRestoreSourceFilesystem(
 		}
 		declared := declaration.restore
 		declared.ExpectedDigest = digest
+		declared.Fidelity = fidelity[declaration.path]
 		entries[declared] = entry
 		ordered = append(ordered, declared)
+	}
+	if snapshot.wholeTree && snapshot.guided && !snapshot.composed {
+		if err := access.BindWholeDirectories(ordered, fidelity); err != nil {
+			return pinned, nil, nil, invalidRsyncRestoreSourceRef()
+		}
 	}
 	return pinned, entries, ordered, nil
 }
@@ -1131,12 +1188,15 @@ func (service *Service) loadRsyncRestoreDurableSnapshot(
 		return rsyncRestoreDurableSnapshot{}, invalidRsyncRestoreSourceRef()
 	}
 	return rsyncRestoreDurableSnapshot{
-		request: request, declared: declared, provider: backupasset.ProviderRsync,
+		requester: plan.RequesterID, request: request, declared: declared, provider: backupasset.ProviderRsync,
 		repositoryID: plan.RepositoryID, recoveryPointID: point.ID, catalogGenerationID: plan.CatalogGenerationID,
 		sourceRevisionDigest: plan.SourceRevisionDigest, manifestDigest: point.ManifestDigest,
 		repositoryCapabilityRevision: runtime.repository.CapabilityRevision, capabilityRevision: point.CapabilityRevision,
 		sourceAccessIdentity: *runtime.repository.RepositoryIdentity, sourceFingerprint: point.SourceFingerprint,
 		managedRootIdentity: runtime.binding.ManagedRootIdentityDigest, composed: point.ComposedSource,
+		guided: plan.Endpoint == "/api/v1/recovery-plans/guided" && point.Semantics == string(backupasset.PointXirangManifest) &&
+			(point.ComposedSource && point.EncryptedSourceNamespace != "" || !point.ComposedSource && point.EncryptedRsyncNamespace != nil),
+		wholeTree: plan.WholeTree,
 	}, nil
 }
 
@@ -1513,8 +1573,14 @@ func (service *Service) loadRecoveryRsyncAuthoritySnapshotForMode(
 }
 
 func offlineRsyncForPlan(plan model.BackupAssetRecoveryPlan, point model.RecoveryPoint) bool {
-	return !point.ComposedSource && point.EncryptedRsyncNamespace != nil && plan.TargetMode == "isolated" && plan.TargetNodeID != 0 &&
-		point.ProducingNodeIDSnapshot != 0 && plan.TargetNodeID != point.ProducingNodeIDSnapshot
+	return OfflineRsyncEligible(plan, point.ComposedSource, point.EncryptedRsyncNamespace != nil, point.ProducingNodeIDSnapshot)
+}
+
+// OfflineRsyncEligible is shared by the batch gate and the final source check.
+// Only the server's captured producing node is relevant, never the live task.
+func OfflineRsyncEligible(plan model.BackupAssetRecoveryPlan, composed, proofStored bool, producingNodeID uint) bool {
+	return !composed && proofStored && plan.TargetMode == "isolated" && plan.TargetNodeID != 0 &&
+		producingNodeID != 0 && plan.TargetNodeID != producingNodeID
 }
 
 func repositoryRecoveryAuthorityRevision(domain string, values ...string) string {
@@ -1788,9 +1854,17 @@ type rsyncExecutionSource struct {
 	closed bool
 }
 
+func (source *rsyncExecutionSource) WithPinnedRecoveryObservation(ctx context.Context) context.Context {
+	return provider.WithPinnedRecoveryObservation(ctx, source.RsyncRestoreSource)
+}
+
 func (source *rsyncExecutionSource) FinalizeRecoverySource(ctx context.Context) error {
 	if source.closed {
 		return provider.ErrRsyncRestoreUnavailable
+	}
+	// Finalization must read the full tree even if a transfer context escaped.
+	if pinnedObservation(ctx) != nil {
+		ctx = context.WithValue(ctx, pinnedObservationKey{}, (*repositoryRsyncRestoreSource)(nil))
 	}
 	revalidateErr := source.Revalidate(ctx)
 	source.closed = true
@@ -2572,7 +2646,13 @@ func (service *Service) ResolveRsyncComposedSelection(ctx context.Context, reque
 		}
 		declared = append(declared, rsyncRestoreDeclaredEntry{restore: provider.RestoreEntry{AssetRef: ref, Type: backupasset.CatalogEntryType(entry.EntryType), ExpectedSize: entry.Size, ExpectedDigest: entry.Fingerprint}, path: entry.NormalizedPath, name: entry.Name, physicalSize: entry.Size})
 	}
-	result, err := composedManifestEntries(ctx, original.request, declared)
+	var result []provider.RsyncComposedEntry
+	var err error
+	if pinned := pinnedObservation(ctx); pinned != nil && pinned.owner == service {
+		result, err = pinned.resolveSelection(ctx, request, original.request, declared)
+	} else {
+		result, err = composedManifestEntries(ctx, original.request, declared)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -2599,6 +2679,7 @@ func composedManifestEntries(ctx context.Context, request provider.RsyncCommitte
 type composedSourceProof struct {
 	inventory backupsource.Inventory
 	byPath    map[string]provider.RsyncComposedManifestEntry
+	metadata  map[string]*backupsource.FileMetadata
 	roots     []string
 }
 
@@ -2614,13 +2695,18 @@ func validateComposedSourceProof(manifest []provider.RsyncComposedManifestEntry,
 	var inventory backupsource.Inventory
 	decoder := json.NewDecoder(bytes.NewReader(rawInventory))
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&inventory); err != nil || decoder.Decode(&struct{}{}) != io.EOF || inventory.Version != 1 || len(inventory.Sources) == 0 || len(inventory.Sources) > 128 {
+	if err := decoder.Decode(&inventory); err != nil || decoder.Decode(&struct{}{}) != io.EOF || (inventory.Version != 1 && inventory.Version != 2) || len(inventory.Sources) == 0 || len(inventory.Sources) > 128 {
 		return nil, invalidRsyncRestoreSourceRef()
 	}
 	roots := make([]string, 0, len(inventory.Sources))
 	ids := make(map[string]struct{}, len(inventory.Sources))
 	outputs := make(map[string]struct{}, len(inventory.Sources))
 	for _, item := range inventory.Sources {
+		if item.PGRoleEvidence != "" && (inventory.Version != 2 || item.Kind != backupsource.KindPostgres) ||
+			inventory.Version == 1 && (item.StartedAt != nil || item.Fidelity != nil || item.SealedConfigs != nil || item.Generated != nil) ||
+			inventory.Version == 2 && (item.StartedAt == nil || item.StartedAt.IsZero() || item.StartedAt.After(item.CapturedAt)) {
+			return nil, invalidRsyncRestoreSourceRef()
+		}
 		if !validComposedSourceID(item.ID) || !item.Verified || item.CapturedAt.IsZero() ||
 			(item.Kind != backupsource.KindFiles && item.Kind != backupsource.KindSQLite && item.Kind != backupsource.KindPostgres) ||
 			!validComposedManifestPath(item.Output) || item.Output == backupsource.InventoryPath || strings.HasPrefix(item.Output, backupsource.InventoryPath+"/") {
@@ -2659,7 +2745,13 @@ func validateComposedSourceProof(manifest []provider.RsyncComposedManifestEntry,
 			}
 		}
 	}
-	return &composedSourceProof{inventory: inventory, byPath: byPath, roots: roots}, nil
+	proof := &composedSourceProof{inventory: inventory, byPath: byPath, roots: roots}
+	if inventory.Version == 2 {
+		if err := proof.bindSourceMetadata(); err != nil {
+			return nil, err
+		}
+	}
+	return proof, nil
 }
 
 func composedEntriesFromProof(proof *composedSourceProof, declared []rsyncRestoreDeclaredEntry) ([]provider.RsyncComposedEntry, error) {
@@ -2681,9 +2773,20 @@ func composedEntriesFromProof(proof *composedSourceProof, declared []rsyncRestor
 		if entry.Type != backupasset.CatalogEntryFile {
 			size = 0
 		}
-		result = append(result, provider.RsyncComposedEntry{AssetRef: declaration.restore.AssetRef, RelativePath: entry.RelativePath,
-			Type: entry.Type, Size: size, ContentDigest: entry.ContentDigest, LinkTarget: entry.LinkTarget, SourceRoot: root})
+		item := provider.RsyncComposedEntry{AssetRef: declaration.restore.AssetRef, RelativePath: entry.RelativePath,
+			Type: entry.Type, Size: size, ContentDigest: entry.ContentDigest, LinkTarget: entry.LinkTarget, SourceRoot: root,
+			Inventory: &proof.inventory}
+		if meta := proof.metadata[entry.RelativePath]; meta != nil {
+			item.Mode, item.UID, item.GID = &meta.Mode, &meta.UID, &meta.GID
+			item.MtimeNS, item.HardlinkGroup = &meta.MtimeNS, meta.HardlinkGroup
+		}
+		if entry.SealedConfig != "" {
+			item.SealedConfig = &backupsource.SealedConfig{Ciphertext: entry.SealedConfig, HardlinkGroup: item.HardlinkGroup}
+			item.HardlinkGroup = ""
+		}
+		result = append(result, item)
 	}
+	markMissingManagedInputs(proof, result)
 	return result, nil
 }
 
