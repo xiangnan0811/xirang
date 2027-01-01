@@ -122,6 +122,8 @@ for (const width of [390, 1440]) {
       const saved = page.waitForEvent("download");
       await page.getByRole("button", { name: zh.stepUp.verify }).click();
       const file = await saved;
+      // The download can finish while the verification dialog is still animating out.
+      await expect(page.getByRole("dialog", { name: zh.stepUp.title, exact: true })).toHaveCount(0);
       expect(file.suggestedFilename()).toBe("database-backup.sql");
       expect(ranges).toEqual(["bytes=0-67108863", "bytes=67108864-90674950"]);
       // SHA-256 of 67,108,864 bytes of 0x01 followed by 23,566,087 bytes of 0x02.
