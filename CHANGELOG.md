@@ -21,6 +21,13 @@
 - **保存计划就可能锁定降级。** 保存普通版本化 Rsync 整点快捷恢复计划，即使单机且仅恢复，也会触发 110 保护。新版来源节点记录、后续备份安排或迁移准备记录也会触发。首次保存双目标计划即触发 111 保护。无需启动作业，删除记录也不解除保护。
 - 保护生效后不能原地退回相应版本之前。先停写并保全升级后的新增数据，再用升级前副本、匹配密钥和旧版组件在隔离环境恢复。SQLite 离线还原，PostgreSQL 使用新建空数据库，禁止覆盖升级后的库。
 
+## [0.87.0](https://github.com/xiangnan0811/xirang/compare/v0.86.0...v0.87.0) (2027-01-01)
+
+
+### ✨ Features
+
+* **backup:** 支持多节点应用备份、批量恢复和应用与 PostgreSQL 分机恢复 ([#875](https://github.com/xiangnan0811/xirang/issues/875)) ([2aa8b8e](https://github.com/xiangnan0811/xirang/commit/2aa8b8e14f56358ea209f8928686b4259b844d9c))
+
 ## [0.86.0](https://github.com/xiangnan0811/xirang/compare/v0.85.1...v0.86.0) (2026-12-30)
 
 ### 备份核验与恢复
