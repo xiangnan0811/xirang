@@ -1,0 +1,4 @@
+{
+  "clamav-builder": ["sqlite-libs=3.54.1-r2"],
+  "worker-runtime": ["sqlite-libs=3.54.1-r2"]
+}
