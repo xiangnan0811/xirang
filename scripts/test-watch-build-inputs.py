@@ -75,7 +75,16 @@ class MonitorTests(unittest.TestCase):
         self.lock = watch.bi.read_json(baseline / 'lock.json')
         self.lock.pop('development_only', None)
         watch.bi.write_json(baseline / 'lock.json', self.lock)
-        self.spec = {'bases': watch.bi.read_json(baseline / 'spec.json')['bases'],
+        # A maintenance checkout has a candidate recipe alongside the adopted
+        # lock. Model main from the latter, retaining its original spec digest.
+        adopted = {
+            'schema_version': self.lock['schema_version'], 'registry': self.lock['registry'],
+            'bases': {name: base['source'] for name, base in self.lock['bases'].items()},
+            'profiles': {role: {key: value for key, value in profile.items() if key not in ('ref', 'platforms')}
+                         for role, profile in self.lock['profiles'].items()},
+        }
+        watch.bi.write_json(baseline / 'spec.json', adopted)
+        self.spec = {'bases': adopted['bases'],
                      'profiles': {'worker-runtime': {'roots': ['curl=1-r0']}}}
         self.env = {'GITHUB_SHA': 'c' * 40, 'GITHUB_RUN_ID': '8', 'GITHUB_STEP_SUMMARY': str(self.root / 'summary'), 'GITHUB_OUTPUT': str(self.root / 'output'), 'RUNNER_TEMP': str(self.root)}
         self.patch = mock.patch.object(watch, 'ROOT', self.root)
@@ -197,6 +206,18 @@ class MonitorTests(unittest.TestCase):
                 self.assertIn('INDEX_ERROR', summary)
                 self.assertIn('1.37.0-r43', summary)
                 self.assertIn('All applicable exact pins are available', summary)
+
+    def test_mismatched_main_recipe_stops_before_candidate_preflight(self):
+        path = self.baseline / 'spec.json'
+        recipe = watch.bi.load_spec(path)
+        roots = recipe['profiles']['core-runtime']['roots']
+        roots[0] = roots[0].split('=', 1)[0] + '=999.0-r0'
+        watch.bi.validate_spec(recipe)
+        watch.bi.write_json(path, recipe)
+        calls, _ = self.execute(FakeAPI(self.candidate), self.process())
+        self.assertFalse(self.success)
+        self.assertEqual(self.state()['kind'], 'error')
+        self.assertEqual(calls, [])
 
     def test_invalid_receipt_fails_before_lookup(self):
         path = self.restrict('arm64', 'worker-runtime', '1.37.0-r42')
