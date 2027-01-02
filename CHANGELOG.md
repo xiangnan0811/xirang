@@ -4,13 +4,18 @@
 
 ## [0.87.1](https://github.com/xiangnan0811/xirang/compare/v0.87.0...v0.87.1) (2027-01-01)
 
+### 依赖更新
 
-### 🐛 Bug Fixes
+- 后端更新 AWS SDK for Go、Gin、PostgreSQL 驱动 pgx 和 SQLite 驱动 go-sqlite3 等依赖，涉及对象存储访问、HTTP 请求处理和数据库连接。[#874](https://github.com/xiangnan0811/xirang/pull/874)
+- 控制台更新 React Router、Radix UI、TanStack Virtual 和 Recharts 等依赖，涉及页面导航、表单控件、长列表和图表。[#872](https://github.com/xiangnan0811/xirang/pull/872)
+- 开发与测试工具更新 Playwright、PostCSS 和 TypeScript ESLint。本地 typescript-estree 补丁同步到 8.79.0，继续锁定 minimatch 11.0.31。[#877](https://github.com/xiangnan0811/xirang/pull/877)
+- 发布流程更新 Release Please 和 Docker Hub 描述同步所用的 GitHub Actions。已有部署无需为此调整配置。[#871](https://github.com/xiangnan0811/xirang/pull/871)
 
-* **deps-dev:** bump the npm-development-minor-patch group across 1 directory with 27 updates ([#877](https://github.com/xiangnan0811/xirang/issues/877)) ([5dc1589](https://github.com/xiangnan0811/xirang/commit/5dc1589598746a5e838abf3ab5d8a222ddbe1b27))
-* **deps:** bump the actions-minor-patch group with 2 updates ([#871](https://github.com/xiangnan0811/xirang/issues/871)) ([1ce6bf2](https://github.com/xiangnan0811/xirang/commit/1ce6bf2266325c828442e4eee0d4fa19f911211d))
-* **deps:** bump the go-minor-patch group in /backend with 48 updates ([#874](https://github.com/xiangnan0811/xirang/issues/874)) ([d934220](https://github.com/xiangnan0811/xirang/commit/d9342202551d6ba8b1921893ed1b78338508a0bd))
-* **deps:** bump the npm-production-minor-patch group across 1 directory with 49 updates ([#872](https://github.com/xiangnan0811/xirang/issues/872)) ([d1caf4a](https://github.com/xiangnan0811/xirang/commit/d1caf4a58e9eaa71414fa7f13245551a080b2008))
+### 升级与回退
+
+- 从 0.87.0 升级沿用数据库迁移 111，无新增迁移、公开 API 或运行时配置。切换前停止接单、排空在途任务并保全数据、配置、密钥和旧版制品。更早版本跨版升级仍须遵循 [0.87.0 的迁移与回退要求](https://github.com/xiangnan0811/xirang/releases/tag/v0.87.0)。
+- 同版替换 Core、内置控制台和 Worker。独立 Worker 使用同一发行源码、匹配架构的运行时闭包和签名运行包。切换完成后，在线重新加载已打开的控制台，确认已加载新版资源。开发环境按锁文件重新安装依赖并重启相关进程，浏览器测试使用与 Playwright 配套的浏览器。
+- 回退至 0.87.0 前排空新版写入并保全新增数据，成套恢复旧版镜像、前端资源和匹配的 Worker 签名制品，依赖也随之回退。无需降级数据库，既有迁移保护仍然有效。
 
 ## [0.87.0](https://github.com/xiangnan0811/xirang/compare/v0.86.0...v0.87.0) (2027-01-01)
 
